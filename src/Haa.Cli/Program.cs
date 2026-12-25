@@ -1,9 +1,11 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Haa.Engine;
 using Haa.Engine.Abstractions;
 using Haa.Engine.Ipc;
 using Haa.Engine.Maa;
+using Haa.Engine.Planner;
 
 namespace Haa.Cli;
 
@@ -37,6 +39,8 @@ public static class Program
                 "cancel" => await RunCancelAsync(rest),
                 "events" => await RunEventsAsync(rest),
                 "inventory" => await RunInventoryAsync(rest),
+                "doctor" => await RunDoctorAsync(rest),
+                "plan" => await RunPlanAsync(rest),
                 _ => Fail($"Unknown command '{cmd}'. Run 'haa --help' for usage.")
             };
         }
@@ -363,12 +367,181 @@ public static class Program
         return res.Ok ? 0 : 2;
     }
 
+    private static async Task<int> RunDoctorAsync(string[] args)
+    {
+        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var assets = GetOption(args, "--assets");
+        var pipe = GetOption(args, "--pipe");
+        var standaloneOnly = HasFlag(args, "--standalone");
+        var demoDevices = HasFlag(args, "--demo-devices");
+        var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var maaOptions = ReadMaaOptions(args, assets);
+
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
+            rootDirectory: root,
+            assetsDirectory: assets,
+            pipeName: pipe,
+            preferPipe: !standaloneOnly && string.Equals(backendMode, "dry-run", StringComparison.Ordinal),
+            includeDemoDevices: demoDevices,
+            backendMode: backendMode,
+            maaOptions: maaOptions);
+
+        var report = await client.InspectDiagnosticsAsync();
+        Console.WriteLine(JsonSerializer.Serialize(report, EngineJsonContext.Default.DiagnosticReport));
+        return report.Ok ? 0 : 2;
+    }
+
+    private static async Task<int> RunPlanAsync(string[] args)
+    {
+        if (args.Length == 0)
+            return Fail("Usage: haa plan ap [options]");
+
+        var sub = args[0].Trim().ToLowerInvariant();
+        var rest = args.Skip(1).ToArray();
+        return sub switch
+        {
+            "ap" => await RunPlanApAsync(rest),
+            _ => Fail("Usage: haa plan ap [options]")
+        };
+    }
+
+    private static async Task<int> RunPlanApAsync(string[] args)
+    {
+        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var assets = GetOption(args, "--assets");
+        var pipe = GetOption(args, "--pipe");
+        var standaloneOnly = HasFlag(args, "--standalone");
+        var requestFile = GetOption(args, "--request");
+
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
+            rootDirectory: root,
+            assetsDirectory: assets,
+            pipeName: pipe,
+            preferPipe: !standaloneOnly);
+
+        ApPlanResult result;
+        if (!string.IsNullOrWhiteSpace(requestFile))
+        {
+            if (!File.Exists(requestFile))
+                return Fail($"Plan request file not found: '{requestFile}'.");
+            var obj = JsonNode.Parse(File.ReadAllText(requestFile, Encoding.UTF8)) as JsonObject;
+            if (obj is null)
+                return Fail("Failed to parse ApPlanRequest JSON object.");
+            result = await ApPlanFacade.PlanFromJsonAsync(client, obj);
+        }
+        else
+        {
+            var hasCurrentAp = TryGetIntOption(args, "--current-ap", out var currentAp);
+            var hasMaxAp = TryGetIntOption(args, "--max-ap", out var maxAp);
+            TryGetIntOption(args, "--target-remaining-ap", out var targetRemainingAp);
+            TryGetIntOption(args, "--horizon-minutes", out var horizonMinutes);
+            int? targetSpendAp = TryGetIntOption(args, "--target-spend-ap", out var parsedTargetSpend)
+                ? parsedTargetSpend
+                : null;
+            var miniPotionAp = TryGetIntOption(args, "--mini-potion-ap", out var parsedMiniAp)
+                ? parsedMiniAp
+                : ApRegenCalculator.DefaultMiniPotionAp;
+
+            DateTimeOffset? observedAtUtc = null;
+            var obsRaw = GetOption(args, "--observed-at");
+            var hasObservedAt = false;
+            if (!string.IsNullOrWhiteSpace(obsRaw))
+            {
+                if (!DateTimeOffset.TryParse(obsRaw, out var parsedObs))
+                    return Fail($"Invalid --observed-at timestamp '{obsRaw}'.");
+                observedAtUtc = parsedObs.ToUniversalTime();
+                hasObservedAt = true;
+            }
+
+            var allowPotions = HasFlag(args, "--allow-potions");
+            PotionStock? stock = null;
+            var hasMini = TryGetIntOption(args, "--mini-potions", out var mini);
+            var hasHalf = TryGetIntOption(args, "--half-potions", out var half);
+            var hasFull = TryGetIntOption(args, "--full-potions", out var full);
+            if (hasMini || hasHalf || hasFull)
+                stock = new PotionStock(mini, half, full);
+
+            var stages = new List<ApStageOption>();
+            foreach (var rawStage in GetMultiOptions(args, "--stage"))
+            {
+                var parts = rawStage.Split(':');
+                if (parts.Length < 2 || !int.TryParse(parts[1], out var cost))
+                    return Fail($"Invalid --stage '{rawStage}'. Expected '<stageId>:<apCost>[:<label>[:<taskEntry>]]'.");
+                var stageId = parts[0].Trim();
+                var label = parts.Length >= 3 && !string.IsNullOrWhiteSpace(parts[2]) ? parts[2].Trim() : stageId;
+                var taskEntry = parts.Length >= 4 && !string.IsNullOrWhiteSpace(parts[3]) ? parts[3].Trim() : null;
+                stages.Add(new ApStageOption(stageId, label, cost, Utility: cost, TaskEntry: taskEntry));
+            }
+
+            Dictionary<string, int>? materialTargets = null;
+            foreach (var rawTarget in GetMultiOptions(args, "--material-target"))
+            {
+                var parts = rawTarget.Split(':');
+                if (parts.Length != 2 || !int.TryParse(parts[1], out var qty))
+                    return Fail($"Invalid --material-target '{rawTarget}'. Expected '<itemId>:<targetQty>'.");
+                materialTargets ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                materialTargets[parts[0].Trim()] = qty;
+            }
+
+            var req = new ApPlanRequest(
+                CurrentAp: currentAp,
+                MaxAp: maxAp,
+                ObservedAtUtc: observedAtUtc,
+                TargetRemainingAp: targetRemainingAp,
+                HorizonMinutes: horizonMinutes,
+                Stages: stages.Count > 0 ? stages : null,
+                AllowPotions: allowPotions,
+                PotionStock: stock,
+                MaterialTargets: materialTargets,
+                TargetSpendAp: targetSpendAp,
+                MiniPotionAp: miniPotionAp,
+                DeviceId: GetOption(args, "--device"),
+                PlayerSpaceId: GetOption(args, "--player-space") ?? GetOption(args, "--space"),
+                LanguageCode: GetOption(args, "--lang"));
+
+            result = await ApPlanFacade.PlanHydratedAsync(
+                client,
+                req,
+                hasExplicitCurrentAp: hasCurrentAp,
+                hasExplicitMaxAp: hasMaxAp,
+                hasExplicitObservedAt: hasObservedAt);
+        }
+
+        Console.WriteLine(JsonSerializer.Serialize(result, PlannerJsonContext.Default.ApPlanResult));
+        return 0;
+    }
+
+    private static bool TryGetIntOption(string[] args, string name, out int value)
+    {
+        value = 0;
+        var raw = GetOption(args, name);
+        return !string.IsNullOrWhiteSpace(raw) && int.TryParse(raw, out value);
+    }
+
+    private static IReadOnlyList<string> GetMultiOptions(string[] args, string name)
+    {
+        var list = new List<string>();
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                list.Add(args[i + 1]);
+                i++;
+            }
+            else if (args[i].StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add(args[i][(name.Length + 1)..]);
+            }
+        }
+        return list;
+    }
+
     private static MaaBackendOptions ReadMaaOptions(string[] args, string? assets)
     {
         return new MaaBackendOptions(
-            MaaRuntimeDirectory: GetOption(args, "--maa-dir"),
+            MaaRuntimeDirectory: GetOption(args, "--maa-dir") ?? GetOption(args, "--maa-root"),
             AssetsDirectory: assets,
-            AdbPath: GetOption(args, "--adb-path"),
+            AdbPath: GetOption(args, "--adb-path") ?? GetOption(args, "--adb"),
             PythonExecutable: GetOption(args, "--python-exe"),
             AgentScriptPath: GetOption(args, "--agent-script"));
     }
@@ -410,8 +583,10 @@ public static class Program
             haa - HAA-engine CLI and stdio MCP server
 
             Commands:
-              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--adb-path <path>] [--maa-dir <dir>] [--demo-devices]
-              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--adb <path>] [--maa-dir <dir>] [--demo-devices]
+              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|maa] [--adb <path>] [--maa-dir <dir>] [--standalone]
+              haa plan ap [--root <dir>] [--assets <dir>] [--request <plan.json>] [--current-ap <n>] [--max-ap <n>] [--stage <id:cost[:label[:entry]]>] [--allow-potions] [--mini-potions <n>] [--half-potions <n>] [--full-potions <n>] [--material-target <itemId:qty>]
               haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>]
               haa state [--root <dir>] [--assets <dir>]
               haa preview --root <dir> [--assets <dir>] --draft <file.json>

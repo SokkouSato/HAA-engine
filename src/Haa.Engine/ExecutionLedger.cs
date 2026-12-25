@@ -116,6 +116,95 @@ public sealed class ExecutionLedger
         }
     }
 
+    public LedgerDiagnosticSummary GetDiagnosticSummary(int recentReceiptLimit = 5, int recentErrorLimit = 10)
+    {
+        var receiptCap = Math.Clamp(recentReceiptLimit, 1, 50);
+        var errorCap = Math.Clamp(recentErrorLimit, 1, 100);
+
+        lock (_lock)
+        {
+            var active = 0;
+            var unknown = 0;
+            var failed = 0;
+            var succeeded = 0;
+            var stopped = 0;
+            var cancelled = 0;
+
+            foreach (var intent in _doc.Intents)
+            {
+                switch (intent.State)
+                {
+                    case RunState.DispatchMarked:
+                    case RunState.Running:
+                        active++;
+                        break;
+                    case RunState.OutcomeUnknown:
+                        unknown++;
+                        break;
+                    case RunState.Failed:
+                        failed++;
+                        break;
+                    case RunState.Succeeded:
+                        succeeded++;
+                        break;
+                    case RunState.Stopped:
+                        stopped++;
+                        break;
+                    case RunState.Cancelled:
+                        cancelled++;
+                        break;
+                }
+            }
+
+            var recentReceipts = _doc.Intents
+                .Where(i => i.Receipt is not null)
+                .Select(i => i.Receipt!)
+                .OrderByDescending(r => r.FinishedAtUtc)
+                .Take(receiptCap)
+                .ToList();
+
+            var recentErrors = _events
+                .Where(IsDiagnosticErrorEvent)
+                .OrderByDescending(e => e.Seq)
+                .Take(errorCap)
+                .ToList();
+
+            return new LedgerDiagnosticSummary(
+                TotalIntents: _doc.Intents.Count,
+                ActiveCount: active,
+                OutcomeUnknownCount: unknown,
+                FailedCount: failed,
+                SucceededCount: succeeded,
+                StoppedCount: stopped,
+                CancelledCount: cancelled,
+                LastEventSeq: _doc.LastEventSeq,
+                RecentTerminalReceipts: recentReceipts,
+                RecentErrorEvents: recentErrors);
+        }
+    }
+
+    private static bool IsDiagnosticErrorEvent(RunEventRecord evt)
+    {
+        if (evt.State is RunState.Failed or RunState.OutcomeUnknown)
+            return true;
+
+        if (evt.EventType.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+            evt.EventType.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
+            evt.EventType.Contains("stderr", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return evt.ReasonCode.Contains("FAIL", StringComparison.OrdinalIgnoreCase) ||
+               evt.ReasonCode.Contains("ERROR", StringComparison.OrdinalIgnoreCase) ||
+               evt.ReasonCode.Contains("UNKNOWN", StringComparison.OrdinalIgnoreCase) ||
+               evt.ReasonCode.Contains("TIMEOUT", StringComparison.OrdinalIgnoreCase) ||
+               evt.ReasonCode.Contains("NOT_FOUND", StringComparison.OrdinalIgnoreCase) ||
+               evt.ReasonCode.Contains("OFFLINE", StringComparison.OrdinalIgnoreCase) ||
+               evt.ReasonCode.Contains("FORBIDDEN", StringComparison.OrdinalIgnoreCase) ||
+               evt.ReasonCode.Contains("BLOCKED", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
     /// Atomically persists DispatchMarked BEFORE invoking any backend execution path.
     /// Returns null if the intent is no longer Pending (e.g., cancelled before dispatch).

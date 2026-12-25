@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Haa.Engine.Maa;
@@ -36,11 +37,17 @@ public interface IAdbEnvironment
     IReadOnlyList<string> DiscoverCandidateAdbPaths(string? configuredAdbPath);
 }
 
-public sealed class DefaultAdbEnvironment : IAdbEnvironment
+public sealed partial class DefaultAdbEnvironment : IAdbEnvironment
 {
+    private static readonly nint HkeyCurrentUser = unchecked((nint)0x80000001);
+    private static readonly nint HkeyLocalMachine = unchecked((nint)0x80000002);
+    private const uint RrfRtRegSz = 0x00000002;
+    private const uint RrfRtRegExpandSz = 0x00000004;
+
     private static readonly (string ProcessName, string[] RelativeAdbPaths)[] EmulatorProcessRules =
     [
         ("dnplayer", ["adb.exe"]),
+        ("adb", ["adb.exe"]),
         ("MuMuPlayer", ["adb.exe", @"..\shell\adb.exe", @"..\..\shell\adb.exe", @"nx_main\adb.exe"]),
         ("MuMuNxDevice", ["adb.exe", @"..\nx_main\adb.exe", @"..\shell\adb.exe"]),
         ("MuMuVMMHeadless", ["adb.exe", @"..\shell\adb.exe", @"..\..\shell\adb.exe"]),
@@ -53,8 +60,13 @@ public sealed class DefaultAdbEnvironment : IAdbEnvironment
     [
         @"C:\LDPlayer\LDPlayer9\adb.exe",
         @"D:\LDPlayer\LDPlayer9\adb.exe",
+        @"E:\LDPlayer\LDPlayer9\adb.exe",
         @"C:\leidian\LDPlayer9\adb.exe",
         @"D:\leidian\LDPlayer9\adb.exe",
+        @"E:\leidian\LDPlayer9\adb.exe",
+        @"C:\雷电模拟器\LDPlayer9\adb.exe",
+        @"D:\雷电模拟器\LDPlayer9\adb.exe",
+        @"E:\雷电模拟器\LDPlayer9\adb.exe",
         @"C:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
         @"C:\Program Files\Netease\MuMuPlayer-12.0\nx_main\adb.exe",
         @"D:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
@@ -91,7 +103,7 @@ public sealed class DefaultAdbEnvironment : IAdbEnvironment
         TryAdd(configuredAdbPath);
         TryAdd(Environment.GetEnvironmentVariable("HAA_ADB_PATH"));
 
-        // 2. Running emulator processes (LDPlayer, MuMu 12, BlueStacks, Nox, MEmu).
+        // 2. Running emulator & adb processes (LDPlayer, MuMu 12, BlueStacks, Nox, MEmu).
         if (OperatingSystem.IsWindows())
         {
             foreach (var (procName, relPaths) in EmulatorProcessRules)
@@ -128,16 +140,37 @@ public sealed class DefaultAdbEnvironment : IAdbEnvironment
                     }
                 }
             }
-        }
 
-        // 3. Known Windows LDPlayer / MuMu / BlueStacks installation paths.
-        if (OperatingSystem.IsWindows())
-        {
+            // 3. Windows Registry installation paths (LDPlayer 14/9, MuMu 12, BlueStacks) via advapi32.dll.
+            foreach (var subKey in new[] { @"Software\leidian\ldplayer14", @"Software\leidian\ldplayer9", @"Software\ChangZhi\dnplayer2" })
+            {
+                var installDir = TryReadRegistryString(HkeyCurrentUser, subKey, "InstallDir");
+                if (!string.IsNullOrWhiteSpace(installDir))
+                    TryAdd(Path.Combine(installDir, "adb.exe"));
+            }
+
+            foreach (var (rootKey, subKey, valName) in new[]
+            {
+                (HkeyLocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0", "InstallLocation"),
+                (HkeyLocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayerGlobal-12.0", "InstallLocation"),
+                (HkeyCurrentUser, @"SOFTWARE\Netease\MuMuPlayer-12.0", "InstallDir")
+            })
+            {
+                var dir = TryReadRegistryString(rootKey, subKey, valName);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    TryAdd(Path.Combine(dir, "shell", "adb.exe"));
+                    TryAdd(Path.Combine(dir, "nx_main", "adb.exe"));
+                    TryAdd(Path.Combine(dir, "adb.exe"));
+                }
+            }
+
+            // 4. Known Windows LDPlayer / MuMu / BlueStacks installation paths.
             foreach (var path in KnownWindowsAdbPaths)
                 TryAdd(path);
         }
 
-        // 4. ANDROID_HOME / ANDROID_SDK_ROOT platform-tools.
+        // 5. ANDROID_HOME / ANDROID_SDK_ROOT platform-tools.
         var adbFile = OperatingSystem.IsWindows() ? "adb.exe" : "adb";
         foreach (var envVar in new[] { "ANDROID_HOME", "ANDROID_SDK_ROOT" })
         {
@@ -146,7 +179,7 @@ public sealed class DefaultAdbEnvironment : IAdbEnvironment
                 TryAdd(Path.Combine(sdk, "platform-tools", adbFile));
         }
 
-        // 5. PATH search.
+        // 6. PATH search.
         var pathEnv = Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrWhiteSpace(pathEnv))
         {
@@ -156,6 +189,62 @@ public sealed class DefaultAdbEnvironment : IAdbEnvironment
 
         return results;
     }
+
+    private static string? TryReadRegistryString(nint rootKey, string subKey, string valueName)
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+
+        try
+        {
+            uint sizeBytes = 0;
+            var rc = RegGetValueW(
+                rootKey,
+                subKey,
+                valueName,
+                RrfRtRegSz | RrfRtRegExpandSz,
+                out _,
+                nint.Zero,
+                ref sizeBytes);
+            if (rc != 0 || sizeBytes < 2 || sizeBytes > 32768)
+                return null;
+
+            var charCount = (int)(sizeBytes / sizeof(char));
+            var buffer = new char[charCount];
+            unsafe
+            {
+                fixed (char* ptr = buffer)
+                {
+                    rc = RegGetValueW(
+                        rootKey,
+                        subKey,
+                        valueName,
+                        RrfRtRegSz | RrfRtRegExpandSz,
+                        out _,
+                        (nint)ptr,
+                        ref sizeBytes);
+                }
+            }
+            if (rc != 0)
+                return null;
+
+            return new string(buffer).TrimEnd('\0').Trim();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [LibraryImport("advapi32.dll", EntryPoint = "RegGetValueW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int RegGetValueW(
+        nint hkey,
+        string? lpSubKey,
+        string? lpValue,
+        uint dwFlags,
+        out uint pdwType,
+        nint pvData,
+        ref uint pcbData);
 }
 
 public sealed class DefaultAdbCommandRunner : IAdbCommandRunner

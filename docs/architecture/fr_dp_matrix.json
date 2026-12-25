@@ -6,6 +6,7 @@
     "abstractions",
     "core",
     "adapter",
+    "tool",
     "cli"
   ],
   "items": [
@@ -49,8 +50,8 @@
       "layer": "core",
       "project": "src/Haa.Engine/Haa.Engine.csproj",
       "allow_external_packages": false,
-      "fr": "FR-4 Preview commitment, atomic JSON ledger, crash-safe serialized execution, and device gating",
-      "dp": "DP-4 RunPreviewService, ExecutionLedger, RunCoordinator, DeviceService, EngineRuntime (Haa.Engine)",
+      "fr": "FR-4 Preview commitment, atomic JSON ledger, crash-safe serialized execution, device gating, and diagnostics",
+      "dp": "DP-4 RunPreviewService, ExecutionLedger, RunCoordinator, DeviceService, DiagnosticsService, EngineRuntime (Haa.Engine)",
       "depends_on": [
         "engine_abstractions",
         "catalog_compiler",
@@ -76,11 +77,23 @@
       "layer": "adapter",
       "project": "src/Haa.Engine.Maa/Haa.Engine.Maa.csproj",
       "allow_external_packages": false,
-      "fr": "FR-6 Real MaaFramework native P/Invoke execution backend, Job-Object agent lifecycle, and ADB device provider",
-      "dp": "DP-6 MaaExecutionBackend, MaaNativeInterop, WindowsJobObject, AdbDeviceProvider (Haa.Engine.Maa)",
+      "fr": "FR-6 Real MaaFramework native P/Invoke execution backend, runtime/ADB probe, Job-Object agent lifecycle, and ADB device provider",
+      "dp": "DP-6 MaaExecutionBackend, MaaNativeInterop, MaaDiagnosticsProvider, WindowsJobObject, AdbDeviceProvider (Haa.Engine.Maa)",
       "depends_on": [
         "engine_abstractions",
         "execution_kernel"
+      ]
+    },
+    {
+      "id": "haa_planner",
+      "kind": "tool",
+      "layer": "tool",
+      "project": "src/Haa.Engine.Planner/Haa.Engine.Planner.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-7 Pure deterministic AP regeneration projection, fragmented AP 1D knapsack solver, potion budgeting, and RunDraft suggestion",
+      "dp": "DP-7 ApRegenCalculator, FragmentedApSolver, ApPlannerService (Haa.Engine.Planner, depends ONLY on Abstractions)",
+      "depends_on": [
+        "engine_abstractions"
       ]
     },
     {
@@ -89,13 +102,14 @@
       "layer": "cli",
       "project": "src/Haa.Cli/Haa.Cli.csproj",
       "allow_external_packages": false,
-      "fr": "FR-7 Orthogonal CLI commands, permission-gated stdio MCP server, and backend-selectable host runner",
-      "dp": "DP-7 Program, PermissionPolicy, McpProtocol, CliEngineClient (Haa.Cli)",
+      "fr": "FR-8 Orthogonal CLI commands (serve, mcp, doctor, plan ap, catalog, state, preview, submit, cancel, events, inventory) and 12-tool permission-gated stdio MCP server",
+      "dp": "DP-8 Program, PermissionPolicy, McpProtocol, CliEngineClient, ApPlanFacade (Haa.Cli)",
       "depends_on": [
         "engine_abstractions",
         "execution_kernel",
         "ipc_transport",
-        "maa_adapter"
+        "maa_adapter",
+        "haa_planner"
       ]
     }
   ]

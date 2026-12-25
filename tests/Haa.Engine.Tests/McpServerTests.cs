@@ -80,7 +80,7 @@ public static class McpServerTests
             var roServer = new McpServer(client, PermissionPolicy.ReadOnly, log);
             var listRes = await RunSessionAsync(roServer, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""");
             var tools = listRes[0]["result"]!["tools"]!.AsArray();
-            Assert.Equal(10, tools.Count);
+            Assert.Equal(12, tools.Count);
             foreach (var t in tools.OfType<JsonObject>())
             {
                 Assert.NotNull(t["annotations"]);
@@ -89,11 +89,14 @@ public static class McpServerTests
                 Assert.False(desc.Contains('\u00B7'), "Tool description must not contain middle dot.");
             }
 
-            var invQueryDef = tools.OfType<JsonObject>().Single(t => t["name"]!.GetValue<string>() == "haa_inventory_query");
-            Assert.True(invQueryDef["annotations"]!["readOnlyHint"]!.GetValue<bool>());
-            Assert.False(invQueryDef["annotations"]!["destructiveHint"]!.GetValue<bool>());
-            Assert.True(invQueryDef["annotations"]!["idempotentHint"]!.GetValue<bool>());
-            Assert.False(invQueryDef["annotations"]!["openWorldHint"]!.GetValue<bool>());
+            foreach (var roToolName in new[] { "haa_inventory_query", "haa_diagnose_inspect", "haa_plan_ap" })
+            {
+                var def = tools.OfType<JsonObject>().Single(t => t["name"]!.GetValue<string>() == roToolName);
+                Assert.True(def["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+                Assert.False(def["annotations"]!["destructiveHint"]!.GetValue<bool>());
+                Assert.True(def["annotations"]!["idempotentHint"]!.GetValue<bool>());
+                Assert.False(def["annotations"]!["openWorldHint"]!.GetValue<bool>());
+            }
 
             // Read-only denies submit, inventory import, and screen capture
             var denied = await RunSessionAsync(roServer,
@@ -219,7 +222,9 @@ public static class McpServerTests
                 """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"haa_run_cancel","arguments":{"intentId":"run_1"}}}""",
                 """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"haa_inventory_import","arguments":{"snapshot":{"schemaVersion":1}}}}""",
                 """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"haa_device_capture_screen","arguments":{"deviceId":"emu-1"}}}""",
-                """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"haa_inventory_query","arguments":{"playerSpaceId":"ps-ro","nameContains":"salomon"}}}""");
+                """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"haa_inventory_query","arguments":{"playerSpaceId":"ps-ro","nameContains":"salomon"}}}""",
+                """{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"haa_diagnose_inspect","arguments":{}}}""",
+                """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"haa_plan_ap","arguments":{"currentAp":60,"maxAp":120,"stages":[{"stageId":"stage.coin.n3","label":"Coin N3","apCost":25,"utility":25,"taskEntry":"Combat.Entry","taskOptions":{"choose_stage_AP":{"value":"stage.coin.n3"}}}]}}}""");
 
             var byId = responses.ToDictionary(r => r["id"]!.GetValue<int>());
             foreach (var blockedId in new[] { 1, 2, 3, 4 })
@@ -228,13 +233,41 @@ public static class McpServerTests
                 Assert.Equal("PERMISSION_DENIED", byId[blockedId]["result"]!["structuredContent"]!["errorCode"]!.GetValue<string>());
             }
 
-            // haa_inventory_query succeeds under --read-only!
+            // haa_inventory_query, haa_diagnose_inspect, and haa_plan_ap all succeed under --read-only!
             Assert.False(byId[5]["result"]!["isError"]!.GetValue<bool>());
             var qStructured = byId[5]["result"]!["structuredContent"]!.AsObject();
             Assert.True(qStructured["ok"]!.GetValue<bool>());
             Assert.Equal(1, qStructured["returnedItemCount"]!.GetValue<int>());
 
-            // 3. CLI mutating commands respect --read-only precedence over --allow-* flags
+            Assert.False(byId[6]["result"]!["isError"]!.GetValue<bool>());
+            Assert.True(byId[6]["result"]!["structuredContent"]!["ok"]!.GetValue<bool>());
+
+            Assert.False(byId[7]["result"]!["isError"]!.GetValue<bool>());
+            var planStructured = byId[7]["result"]!["structuredContent"]!.AsObject();
+            Assert.True(planStructured["ok"]!.GetValue<bool>());
+            Assert.Equal(50, planStructured["totalSpentAp"]!.GetValue<int>());
+            Assert.NotNull(planStructured["suggestedDraft"]);
+
+            // Verify suggestedDraft returned by haa_plan_ap compiles cleanly in haa_run_preview!
+            var previewCall = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = 8,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "haa_run_preview",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["draft"] = planStructured["suggestedDraft"]!.DeepClone()
+                    }
+                }
+            };
+            var previewRes = await RunSessionAsync(server, previewCall.ToJsonString());
+            Assert.False(previewRes[0]["result"]!["isError"]!.GetValue<bool>());
+            Assert.True(previewRes[0]["result"]!["structuredContent"]!["ok"]!.GetValue<bool>());
+
+            // 3. CLI mutating commands respect --read-only precedence over --allow-* flags, while plan ap works
             var prevOut = Console.Out;
             try
             {
@@ -255,6 +288,12 @@ public static class McpServerTests
                 var queryCode = await Haa.Cli.Program.Main(["inventory", "query", "--root", ws.Root, "--player-space", "ps-ro", "--name-contains", "salomon", "--read-only"]);
                 Assert.Equal(0, queryCode);
                 Assert.Contains("Salomon Ticket", sw3.ToString());
+
+                using var sw4 = new StringWriter();
+                Console.SetOut(sw4);
+                var planCode = await Haa.Cli.Program.Main(["plan", "ap", "--root", ws.Root, "--assets", assets, "--standalone", "--current-ap", "60", "--max-ap", "120", "--stage", "stage.coin.n3:25:CoinN3:Combat.Entry"]);
+                Assert.Equal(0, planCode);
+                Assert.Contains("\"totalSpentAp\":50", sw4.ToString());
             }
             finally
             {

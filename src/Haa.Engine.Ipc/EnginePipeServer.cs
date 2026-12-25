@@ -180,6 +180,10 @@ public sealed class EnginePipeServer : IAsyncDisposable
 
                 "inventory.query" => HandleInventoryQuery(req.Params),
 
+                "diagnose.inspect" => ToNode(
+                    await _runtime.InspectDiagnosticsAsync(cancellationToken: ct).ConfigureAwait(false),
+                    EngineIpcJsonContext.Default.DiagnosticReport),
+
                 _ => null
             };
 

@@ -34,19 +34,48 @@ public enum MaaCtrlOption : int
     ScreenshotUseRawSize = 3
 }
 
+public enum MaaResOption : int
+{
+    Invalid = 0,
+    InferenceDevice = 1,
+    InferenceExecutionProvider = 2
+}
+
+public enum MaaInferenceExecutionProvider : int
+{
+    Auto = 0,
+    CPU = 1,
+    DirectML = 2,
+    WebGPU = 5
+}
+
+/// <summary>
+/// Raw UInt64 bitmask constants matching MaaFramework v6.x ABI.
+/// </summary>
 public static class MaaAdbScreencapMethods
 {
-    public const ulong All = ~0UL;
+    public const ulong Null = 0;
+    public const ulong EncodeToFileAndPull = 1UL << 0;
+    public const ulong Encode = 1UL << 1;
+    public const ulong RawWithGzip = 1UL << 2;
     public const ulong RawByNetcat = 1UL << 3;
     public const ulong MinicapDirect = 1UL << 4;
     public const ulong MinicapStream = 1UL << 5;
+    public const ulong EmulatorExtras = 1UL << 6;
+
+    public const ulong All = ~0UL;
     public const ulong Default = All & ~RawByNetcat & ~MinicapDirect & ~MinicapStream;
 }
 
 public static class MaaAdbInputMethods
 {
-    public const ulong All = ~0UL;
+    public const ulong Null = 0;
+    public const ulong AdbShell = 1UL << 0;
+    public const ulong MinitouchAndAdbKey = 1UL << 1;
+    public const ulong Maatouch = 1UL << 2;
     public const ulong EmulatorExtras = 1UL << 3;
+
+    public const ulong All = ~0UL;
     public const ulong Default = All & ~EmulatorExtras;
 }
 
@@ -62,10 +91,19 @@ public sealed record MaaRuntimeProbeResult(
     string? RuntimeDirectory,
     string? FrameworkLibraryPath,
     string? AgentClientLibraryPath,
-    IReadOnlyList<string> SearchedDirectories);
+    IReadOnlyList<string> SearchedDirectories,
+    bool NativeLibraryLoaded = false,
+    string? MaaVersion = null,
+    string? NativeLoadError = null,
+    string? AdbPath = null,
+    bool AdbFound = false,
+    int OnlineDeviceCount = 0,
+    IReadOnlyList<string>? OnlineDeviceIds = null,
+    string? AdbError = null);
 
 /// <summary>
-/// Locates native MaaFramework.dll and MaaAgentClient.dll without throwing unhandled DllNotFoundException.
+/// Locates and safely probes native MaaFramework.dll / MaaAgentClient.dll and ADB readiness
+/// without throwing unhandled DllNotFoundException.
 /// </summary>
 public static class MaaRuntimeLocator
 {
@@ -94,6 +132,11 @@ public static class MaaRuntimeLocator
         }
 
         AddDir(configuredRuntimeDir);
+        if (!string.IsNullOrWhiteSpace(configuredRuntimeDir))
+        {
+            AddDir(Path.Combine(configuredRuntimeDir, "bin"));
+            AddDir(Path.Combine(configuredRuntimeDir, "runtimes", "win-x64", "native"));
+        }
         AddDir(Environment.GetEnvironmentVariable("MAAFW_BINARY_PATH"));
         AddDir(Environment.GetEnvironmentVariable("HAA_MAA_RUNTIME_DIR"));
         if (!string.IsNullOrWhiteSpace(workspaceRoot))
@@ -101,6 +144,7 @@ public static class MaaRuntimeLocator
             AddDir(workspaceRoot);
             AddDir(Path.Combine(workspaceRoot, "bin"));
             AddDir(Path.Combine(workspaceRoot, "runtimes", "win-x64", "native"));
+            AddDir(Path.Combine(workspaceRoot, ".venv", "Lib", "site-packages", "maa", "bin"));
         }
         AddDir(AppContext.BaseDirectory);
 
@@ -126,10 +170,144 @@ public static class MaaRuntimeLocator
             AgentClientLibraryPath: null,
             SearchedDirectories: candidates);
     }
+
+    /// <summary>
+    /// Safely probes native MaaFramework.dll (loading via NativeLibrary.TryLoad and reading MaaVersion())
+    /// plus ADB binary presence and online device list.
+    /// </summary>
+    public static MaaRuntimeProbeResult ProbeRuntime(string? maaRoot, string? adbPath)
+        => ProbeRuntimeAsync(maaRoot, adbPath, workspaceRoot: null).GetAwaiter().GetResult();
+
+    public static async Task<MaaRuntimeProbeResult> ProbeRuntimeAsync(
+        string? maaRoot,
+        string? adbPath,
+        string? workspaceRoot = null,
+        IAdbCommandRunner? adbRunner = null,
+        IAdbEnvironment? adbEnv = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var fileProbe = Probe(maaRoot, workspaceRoot ?? "");
+        var nativeLoaded = false;
+        string? maaVersion = null;
+        string? nativeLoadError = null;
+
+        if (fileProbe.Found &&
+            !string.IsNullOrWhiteSpace(fileProbe.RuntimeDirectory) &&
+            !string.IsNullOrWhiteSpace(fileProbe.FrameworkLibraryPath))
+        {
+            (nativeLoaded, maaVersion, nativeLoadError) = TryLoadFrameworkAndReadVersion(
+                fileProbe.RuntimeDirectory,
+                fileProbe.FrameworkLibraryPath);
+        }
+
+        var env = adbEnv ?? new DefaultAdbEnvironment();
+        var runner = adbRunner ?? new DefaultAdbCommandRunner();
+        var adbCandidates = env.DiscoverCandidateAdbPaths(adbPath);
+        var primaryAdb = adbCandidates.Count > 0 ? adbCandidates[0] : null;
+        var adbFound = !string.IsNullOrWhiteSpace(primaryAdb);
+        var onlineIds = new List<string>();
+        string? adbError = null;
+
+        if (adbFound)
+        {
+            var seenSerials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var anySuccess = false;
+            string? lastErr = null;
+
+            foreach (var candidateAdb in adbCandidates)
+            {
+                var res = await runner.RunTextAsync(
+                        candidateAdb,
+                        ["devices", "-l"],
+                        TimeSpan.FromSeconds(3),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (res.TimedOut)
+                {
+                    lastErr = $"ADB devices query timed out for '{candidateAdb}'.";
+                    continue;
+                }
+                if (res.ExitCode != 0)
+                {
+                    lastErr = $"ADB exited with code {res.ExitCode}: {res.StdErr.Trim()}";
+                    continue;
+                }
+
+                anySuccess = true;
+                var parsed = AdbDeviceProvider.ParseAdbDevicesOutput(res.StdOut);
+                foreach (var dev in parsed)
+                {
+                    if (string.Equals(dev.State, "device", StringComparison.OrdinalIgnoreCase) &&
+                        seenSerials.Add(dev.Serial))
+                    {
+                        onlineIds.Add(dev.Serial);
+                        primaryAdb = candidateAdb;
+                    }
+                }
+            }
+
+            if (!anySuccess && !string.IsNullOrWhiteSpace(lastErr))
+                adbError = lastErr;
+        }
+        else
+        {
+            adbError = "No ADB executable found.";
+        }
+
+        return fileProbe with
+        {
+            NativeLibraryLoaded = nativeLoaded,
+            MaaVersion = maaVersion,
+            NativeLoadError = nativeLoadError,
+            AdbPath = primaryAdb,
+            AdbFound = adbFound,
+            OnlineDeviceCount = onlineIds.Count,
+            OnlineDeviceIds = onlineIds,
+            AdbError = adbError
+        };
+    }
+
+    internal static (bool Loaded, string? Version, string? Error) TryLoadFrameworkAndReadVersion(
+        string runtimeDirectory,
+        string frameworkLibraryPath)
+    {
+        try
+        {
+            MaaNativeInterop.RegisterNativeSearchPaths(runtimeDirectory);
+
+            if (!NativeLibrary.TryLoad(frameworkLibraryPath, out var handle))
+            {
+                return (false, null, $"NativeLibrary.TryLoad failed for '{frameworkLibraryPath}'.");
+            }
+
+            if (!NativeLibrary.TryGetExport(handle, "MaaVersion", out var versionExport))
+            {
+                return (true, null, "Loaded library does not export MaaVersion.");
+            }
+
+            string? version;
+            unsafe
+            {
+                var fn = (delegate* unmanaged[Cdecl]<nint>)versionExport;
+                var ptr = fn();
+                version = ptr == nint.Zero ? null : Marshal.PtrToStringUTF8(ptr);
+            }
+
+            return (true, string.IsNullOrWhiteSpace(version) ? null : version.Trim(), null);
+        }
+        catch (Exception ex)
+        {
+            return (false, null, ex.Message);
+        }
+    }
 }
 
 /// <summary>
-/// Thin NativeAOT-compatible P/Invoke bindings to MaaFramework.dll and MaaAgentClient.dll.
+/// Thin NativeAOT-compatible P/Invoke bindings to MaaFramework.dll and MaaAgentClient.dll,
+/// ABI-aligned with MaaFramework v6.x C API.
 /// </summary>
 public static partial class MaaNativeInterop
 {
@@ -215,6 +393,8 @@ public static partial class MaaNativeInterop
         return NativeLibrary.TryLoad(libraryName, assembly, searchPath, out var fallback) ? fallback : nint.Zero;
     }
 
+    // ---- Global & Version ----
+
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial nint MaaVersion();
@@ -222,6 +402,8 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaGlobalSetOption(MaaGlobalOption key, nint value, ulong valSize);
+
+    // ---- StringBuffer ----
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -242,6 +424,8 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaStringBufferSet(nint handle, string str);
+
+    // ---- Controller ----
 
     [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -275,6 +459,20 @@ public static partial class MaaNativeInterop
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial MaaStatus MaaControllerWait(nint ctrl, long id);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaControllerGetResolution(nint ctrl, out int width, out int height);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaControllerGetUuid(nint ctrl, nint stringBuffer);
+
+    // ---- Resource ----
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial nint MaaResourceCreate();
 
     [LibraryImport(FrameworkDll)]
@@ -287,7 +485,15 @@ public static partial class MaaNativeInterop
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceSetOption(nint res, MaaResOption key, nint value, ulong valSize);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial MaaStatus MaaResourceStatus(nint res, long id);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial MaaStatus MaaResourceWait(nint res, long id);
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -296,6 +502,8 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaResourceClear(nint res);
+
+    // ---- Tasker ----
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -313,6 +521,10 @@ public static partial class MaaNativeInterop
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaTaskerBindController(nint tasker, nint ctrl);
 
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaTaskerInited(nint tasker);
+
     [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial long MaaTaskerPostTask(nint tasker, string entry, string pipelineOverrideJson);
@@ -323,7 +535,19 @@ public static partial class MaaNativeInterop
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial MaaStatus MaaTaskerWait(nint tasker, long id);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial long MaaTaskerPostStop(nint tasker);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaTaskerRunning(nint tasker);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaTaskerStopping(nint tasker);
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -332,6 +556,12 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial void MaaTaskerRemoveSink(nint tasker, long sinkId);
+
+    // ---- AgentClient ----
+
+    [LibraryImport(AgentClientDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaAgentClientCreateV2(nint identifierStringBuffer);
 
     [LibraryImport(AgentClientDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -371,7 +601,17 @@ public static partial class MaaNativeInterop
 
     [LibraryImport(AgentClientDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaAgentClientConnected(nint client);
+
+    [LibraryImport(AgentClientDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaAgentClientAlive(nint client);
+
+    [LibraryImport(AgentClientDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaAgentClientSetTimeout(nint client, long milliseconds);
+
+    // ---- Helper wrappers ----
 
     public static string GetVersionString()
     {
@@ -392,11 +632,37 @@ public static partial class MaaNativeInterop
         }
     }
 
+    public static bool SetGlobalBoolOption(MaaGlobalOption option, bool value)
+    {
+        byte b = value ? (byte)1 : (byte)0;
+        unsafe
+        {
+            return MaaGlobalSetOption(option, (nint)(&b), sizeof(byte)) != 0;
+        }
+    }
+
     public static bool SetControllerIntOption(nint ctrl, MaaCtrlOption option, int value)
     {
         unsafe
         {
             return MaaControllerSetOption(ctrl, option, (nint)(&value), sizeof(int)) != 0;
+        }
+    }
+
+    public static bool SetControllerBoolOption(nint ctrl, MaaCtrlOption option, bool value)
+    {
+        byte b = value ? (byte)1 : (byte)0;
+        unsafe
+        {
+            return MaaControllerSetOption(ctrl, option, (nint)(&b), sizeof(byte)) != 0;
+        }
+    }
+
+    public static bool SetResourceIntOption(nint res, MaaResOption option, int value)
+    {
+        unsafe
+        {
+            return MaaResourceSetOption(res, option, (nint)(&value), sizeof(int)) != 0;
         }
     }
 

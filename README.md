@@ -1,32 +1,41 @@
 # HAA-engine
 
 HAA-engine is a minimal, Agent-friendly, strictly lower-triangular automation core for HAA.
-It provides zero-drift strict catalog compilation, content-addressed preview commitments, a crash-safe serialized execution kernel backed by an atomic JSON ledger, freshness-checked state reading, monotonic `haa.inventory.v1` snapshot merging and fine-grained read-only querying, a real MaaFramework / ADB adapter layer, path-scoped Named Pipe JSON-RPC 2.0 transport, and a permission-gated stdio MCP server.
+It provides zero-drift strict catalog compilation, content-addressed preview commitments, a crash-safe serialized execution kernel backed by an atomic JSON ledger, freshness-checked state reading, monotonic `haa.inventory.v1` snapshot merging and fine-grained read-only querying, engine diagnostics (`haa doctor`), a pure deterministic AP planner (`Haa.Engine.Planner` / `haa plan ap`), a real MaaFramework / ADB adapter layer, path-scoped Named Pipe JSON-RPC 2.0 transport, a 12-tool permission-gated stdio MCP server, and an operator agent skill (`skills/haa-operator/SKILL.md`).
 
 ## Architecture (Strict Lower-Triangular FR-DP)
 
-Every dependency flows strictly downward from outer adapters/CLI into the core engine and pure abstractions, with zero external NuGet `<PackageReference>` dependencies across the entire solution and zero core-to-adapter/tool back-edges.
+Every dependency flows strictly downward from outer adapters/tools/CLI into the core engine and pure abstractions, with zero external NuGet `<PackageReference>` dependencies across the entire solution and zero core-to-adapter/tool back-edges.
 
 ```text
 src/
   Haa.Engine.Abstractions/   Pure DTOs, schemas, interfaces, AOT JSON source-gen (0 deps)
   Haa.Engine/                Core engine: CatalogLoader, StrictOptionCompiler, RunPreviewService,
                              ExecutionLedger, RunCoordinator, AppStateReader, InventoryStore,
-                             DeviceService, EngineRuntime (depends ONLY on Abstractions)
+                             DeviceService, DiagnosticsService, EngineRuntime (depends ONLY on Abstractions)
   Haa.Engine.Ipc/            4-byte length-prefixed Named Pipe JSON-RPC 2.0 (CurrentUserOnly,
                              HAA_ENGINE_<hash>, pre-allocated next listener, up to 4 MiB frames)
-  Haa.Engine.Maa/            Real MaaFramework native P/Invoke adapter, Windows Job Object
-                             (KILL_ON_JOB_CLOSE) Python Agent lifecycle, budget.v1 injection,
-                             and AdbDeviceProvider with focused-window AUTH_SCREEN_BLOCKED guard
-  Haa.Cli/                   `haa` console CLI + `haa serve` + `haa mcp` stdio MCP server
-                             with `--backend dry-run|maa` selection
+  Haa.Engine.Maa/            Real MaaFramework native P/Invoke adapter, MaaRuntimeLocator.ProbeRuntime,
+                             MaaDiagnosticsProvider, Windows Job Object (KILL_ON_JOB_CLOSE) Python Agent
+                             lifecycle, budget.v1 injection, and AdbDeviceProvider with focused-window
+                             AUTH_SCREEN_BLOCKED guard
+  Haa.Engine.Planner/        Pure deterministic AP regen bounds, 1D knapsack fragmented-AP solver,
+                             potion budgeting, material-gap estimator, and RunDraft suggestion
+                             (depends ONLY on Abstractions; wired solely into Haa.Cli)
+  Haa.Cli/                   `haa` console CLI (`serve`, `mcp`, `doctor`, `plan ap`, `catalog`,
+                             `state`, `preview`, `submit`, `cancel`, `events`, `inventory`)
+                             and 12-tool stdio MCP server with `--backend dry-run|maa` selection
 tests/
-  Haa.Engine.Tests/          Zero-dependency console test runner
+  Haa.Engine.Tests/          Zero-dependency console test runner for core, IPC, Maa, diagnostics, CLI/MCP
+  Haa.Engine.Planner.Tests/  Zero-dependency console test runner for Haa.Engine.Planner
+skills/
+  haa-operator/SKILL.md      Operator workflow skill covering all 12 MCP tools and safety invariants
 docs/architecture/
   fr_dp_matrix.json          Declarative strict lower-triangular FR-DP matrix
 tools/
-  check_fr_dp_matrix.py      Pure Python stdlib gate verifying matrix + real .csproj edges
-  e2e_mcp_smoke.py           Official MCP Python SDK E2E smoke test against live `haa serve` + `haa mcp`
+  check_fr_dp_matrix.py      Pure Python stdlib gate verifying matrix + real .csproj edges + core decoupling
+  e2e_mcp_smoke.py           Official MCP Python SDK E2E smoke test covering all 12 MCP tools
+  live_device_smoke.py       Strictly read-only live verification against MaaFramework DLLs and LDPlayer9/ADB
 ```
 
 ## Key Safety Invariants
@@ -36,19 +45,21 @@ tools/
 - **Whitelist Execution Policy**: `PreRunScript`, `PostRunScript`, `RunProgram`, and `Shutdown` are stripped by the engine and permanently prohibited on the MCP boundary.
 - **Crash-Safe Atomic Ledger**: `ExecutionLedger` atomically persists `DispatchMarked` via flush-to-disk and `File.Replace` before backend invocation. On restart, any `DispatchMarked` or `Running` record transitions to `OUTCOME_UNKNOWN` and is never auto-retried.
 - **Two-Stage Stop and Job Object Containment**: `run.cancel` preserves graceful cancellation (`force=false`, invoking `MaaTaskerPostStop`) and forced termination (`force=true`, disconnecting AgentClient and terminating the Windows Job Object process tree).
-- **Freshness and Monotonic Inventory**: `AppStateReader` rejects future timestamps in `data/state.json`. `InventoryStore` merges `haa.inventory.v1` snapshots (compatible with `HAA-mitm-reader`) with `eventId` idempotent deduplication, monotonic `observedAtUtc` protection, and fine-grained read-only querying (`haa inventory query` / `haa_inventory_query`).
+- **Freshness, Monotonic Inventory, and Pure AP Planning**: `AppStateReader` rejects future timestamps in `data/state.json`. `InventoryStore` merges `haa.inventory.v1` snapshots (compatible with `HAA-mitm-reader`) with `eventId` idempotent deduplication, monotonic `observedAtUtc` protection, and fine-grained read-only querying (`haa inventory query` / `haa_inventory_query`). `Haa.Engine.Planner` (`haa plan ap` / `haa_plan_ap`) computes honest unknown-phase AP regen bounds (8 min/AP), optimal fragmented-AP runs, potion budgets (half potion = `ceil(maxAp / 2)`, `allowPremium=false`), material gaps, and ready-to-preview `SuggestedDraft`.
+- **Engine Diagnostics (`haa doctor` / `haa_diagnose_inspect`)**: Aggregates install identity, catalog status, `state.json` freshness, inventory summary, execution ledger health (`OUTCOME_UNKNOWN` / failed counts, recent receipts and error events), and optional MaaFramework/ADB runtime readiness via delegate callback without coupling `Haa.Engine` core to `Haa.Engine.Maa`.
 - **Real ADB / MaaFramework Adapter (`Haa.Engine.Maa`)**:
-  - `AdbDeviceProvider` discovers local ADB/emulator devices (`adb devices -l` plus known LDPlayer/MuMu paths) and captures PNG frames via `adb exec-out screencap -p` with strict timeouts and focused window/activity `AUTH_SCREEN_BLOCKED` protection.
+  - `MaaRuntimeLocator.ProbeRuntime` safely probes `MaaFramework.dll` via `NativeLibrary.TryLoad`, reads native `MaaVersion()`, checks ADB binary discovery (PATH, running processes, Windows Registry, standard LDPlayer9/MuMu paths, or `--adb`), and reports online device IDs without crashing when DLLs are absent.
+  - `AdbDeviceProvider` discovers local ADB/emulator devices (`adb devices -l`) and captures PNG frames via `adb exec-out screencap -p` with strict timeouts, PNG header validation, and focused window/activity `AUTH_SCREEN_BLOCKED` protection (supporting both `dumpsys window displays` and Android 9 `dumpsys window windows`).
   - `MaaExecutionBackend` loads `MaaFramework.dll` / `MaaAgentClient.dll`, wraps the Python Agent child process in a Windows Job Object (`KILL_ON_JOB_CLOSE`), injects `budget.v1`, forwards structured `EngineEvent` stage/log records into the execution ledger, and returns explicit structured error codes (`MAA_RUNTIME_NOT_FOUND`, `ADB_NOT_FOUND`, `DEVICE_OFFLINE`) when run without a live runtime/device.
 - **Standards-Compliant Stdio MCP Server (`haa mcp`)**:
   - Negotiates protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
   - Enforces JSON-RPC 2.0 semantics (notification vs `id: null`, `notifications/cancelled`, async non-blocking loop, stderr-only logging).
-  - Exposes 10 orthogonal tools (including read-only `haa_inventory_query`) with MCP `annotations`, `outputSchema`, and dual `content[0].text` + `structuredContent` + `isError`.
+  - Exposes 12 orthogonal tools (`haa_diagnose_inspect`, `haa_catalog_describe`, `haa_state_snapshot`, `haa_device_discover`, `haa_inventory_query`, `haa_inventory_import`, `haa_plan_ap`, `haa_run_preview`, `haa_run_submit`, `haa_run_cancel`, `haa_events_read`, `haa_device_capture_screen`) with MCP `annotations`, `outputSchema`, and dual `content[0].text` + `structuredContent` + `isError`.
   - 3-tier permission gates (`--read-only` default, `--allow-run`, `--allow-config-write`, plus `--allow-screen` which always blocks account/auth screens). Explicit `--read-only` always overrides any `--allow-*` flag on the same command line. Permanently prohibits `AuthKey`, shell scripts, and shutdown.
 
 ## Usage
 
-Verify architecture matrix, `.csproj` references, and zero external NuGet packages:
+Verify architecture matrix, `.csproj` references, core decoupling, and zero external NuGet packages:
 
 ```powershell
 python tools/check_fr_dp_matrix.py
@@ -60,13 +71,21 @@ Build and run unit tests:
 ```powershell
 dotnet build Haa.Engine.sln -c Release -warnaserror
 dotnet run --project tests/Haa.Engine.Tests/Haa.Engine.Tests.csproj -c Release --no-build
+dotnet run --project tests/Haa.Engine.Planner.Tests/Haa.Engine.Planner.Tests.csproj -c Release --no-build
+```
+
+Run diagnostics (`haa doctor`) or plan AP allocation (`haa plan ap`):
+
+```powershell
+haa doctor --root <workspace-dir> --assets <assets-dir> --backend maa --maa-dir <maa-bin-dir>
+haa plan ap --root <workspace-dir> --assets <assets-dir> --current-ap 90 --max-ap 120 --stage stage.coin.n3:25:CoinN3:Combat.Entry
 ```
 
 Run Named Pipe host (`--backend dry-run` default for safe offline operation, or `--backend maa` for live MaaFramework/ADB):
 
 ```powershell
 haa serve --root <workspace-dir> --assets <assets-dir> --backend dry-run
-haa serve --root <workspace-dir> --assets <assets-dir> --backend maa --adb-path <adb.exe> --maa-dir <maa-bin-dir>
+haa serve --root <workspace-dir> --assets <assets-dir> --backend maa --adb <adb.exe> --maa-dir <maa-bin-dir>
 ```
 
 Run stdio MCP server (attaches to active `haa serve` pipe if listening, or runs standalone headless):
@@ -81,3 +100,5 @@ Query stored inventory (read-only):
 ```powershell
 haa inventory query --root <workspace-dir> --player-space <id> --name-contains Seed --min-quantity 5 --limit 100
 ```
+
+See [skills/haa-operator/SKILL.md](skills/haa-operator/SKILL.md) for the complete AI agent operator guide.

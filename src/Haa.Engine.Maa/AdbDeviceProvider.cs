@@ -154,35 +154,64 @@ public sealed partial class AdbDeviceProvider : IDeviceProvider
                 now);
         }
 
-        var adbPath = ResolvePrimaryAdbPath();
-        if (string.IsNullOrWhiteSpace(adbPath))
+        var adbPaths = _env.DiscoverCandidateAdbPaths(_options.ConfiguredAdbPath);
+        if (adbPaths.Count == 0)
         {
             return FailCapture(
                 "ADB_NOT_FOUND",
-                "No ADB executable was found. Configure --adb-path or install Android platform-tools / emulator ADB.",
+                "No ADB executable was found. Configure --adb / --adb-path or install Android platform-tools / emulator ADB.",
                 serial,
                 null,
                 now);
         }
 
-        var devicesRes = await _runner.RunTextAsync(adbPath, ["devices", "-l"], _commandTimeout, cancellationToken)
-            .ConfigureAwait(false);
-        if (devicesRes.TimedOut)
+        string? adbPath = null;
+        ParsedAdbDeviceLine? target = null;
+        var anyTimedOut = false;
+        AdbTextCommandResult? lastFailedRes = null;
+
+        foreach (var candidateAdb in adbPaths)
         {
-            return FailCapture("ADB_TIMEOUT", "ADB device query timed out.", serial, null, now);
-        }
-        if (devicesRes.ExitCode != 0)
-        {
-            return FailCapture(
-                "ADB_COMMAND_FAILED",
-                $"ADB devices query failed (exit={devicesRes.ExitCode}): {devicesRes.StdErr.Trim()}",
-                serial,
-                null,
-                now);
+            var devicesRes = await _runner.RunTextAsync(candidateAdb, ["devices", "-l"], _commandTimeout, cancellationToken)
+                .ConfigureAwait(false);
+            if (devicesRes.TimedOut)
+            {
+                anyTimedOut = true;
+                continue;
+            }
+            if (devicesRes.ExitCode != 0)
+            {
+                lastFailedRes = devicesRes;
+                continue;
+            }
+
+            adbPath ??= candidateAdb;
+            var match = ParseAdbDevicesOutput(devicesRes.StdOut)
+                .FirstOrDefault(d => string.Equals(d.Serial, serial, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                adbPath = candidateAdb;
+                target = match;
+                if (string.Equals(match.State, "device", StringComparison.OrdinalIgnoreCase))
+                    break;
+            }
         }
 
-        var target = ParseAdbDevicesOutput(devicesRes.StdOut)
-            .FirstOrDefault(d => string.Equals(d.Serial, serial, StringComparison.OrdinalIgnoreCase));
+        if (adbPath is null)
+        {
+            if (anyTimedOut)
+                return FailCapture("ADB_TIMEOUT", "ADB device query timed out.", serial, null, now);
+            if (lastFailedRes is not null)
+            {
+                return FailCapture(
+                    "ADB_COMMAND_FAILED",
+                    $"ADB devices query failed (exit={lastFailedRes.ExitCode}): {lastFailedRes.StdErr.Trim()}",
+                    serial,
+                    null,
+                    now);
+            }
+            return FailCapture("DEVICE_NOT_FOUND", $"ADB device '{serial}' was not found.", serial, null, now);
+        }
 
         if (target is null)
         {
@@ -259,16 +288,30 @@ public sealed partial class AdbDeviceProvider : IDeviceProvider
 
     private async Task<string?> InspectCurrentScreenTagAsync(string adbPath, string serial, CancellationToken ct)
     {
-        var winRes = await _runner.RunTextAsync(
+        var winDisplaysRes = await _runner.RunTextAsync(
                 adbPath,
                 ["-s", serial, "shell", "dumpsys", "window", "displays"],
                 _commandTimeout,
                 ct)
             .ConfigureAwait(false);
 
-        if (!winRes.TimedOut && winRes.ExitCode == 0)
+        if (!winDisplaysRes.TimedOut && winDisplaysRes.ExitCode == 0)
         {
-            var tag = ParseFocusedActivityTag(winRes.StdOut);
+            var tag = ParseFocusedActivityTag(winDisplaysRes.StdOut);
+            if (!string.IsNullOrWhiteSpace(tag))
+                return tag;
+        }
+
+        var winWindowsRes = await _runner.RunTextAsync(
+                adbPath,
+                ["-s", serial, "shell", "dumpsys", "window", "windows"],
+                _commandTimeout,
+                ct)
+            .ConfigureAwait(false);
+
+        if (!winWindowsRes.TimedOut && winWindowsRes.ExitCode == 0)
+        {
+            var tag = ParseFocusedActivityTag(winWindowsRes.StdOut);
             if (!string.IsNullOrWhiteSpace(tag))
                 return tag;
         }

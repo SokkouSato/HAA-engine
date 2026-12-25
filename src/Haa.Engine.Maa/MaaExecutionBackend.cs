@@ -199,6 +199,18 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
     public string PrepareAgentClient(int timeoutMs)
     {
+        nint oldClient;
+        lock (_lock)
+        {
+            oldClient = _agentClient;
+            _agentClient = nint.Zero;
+        }
+        if (oldClient != nint.Zero)
+        {
+            try { MaaNativeInterop.MaaAgentClientDisconnect(oldClient); } catch { }
+            try { MaaNativeInterop.MaaAgentClientDestroy(oldClient); } catch { }
+        }
+
         var client = MaaNativeInterop.MaaAgentClientCreateTcp(0);
         if (client == nint.Zero)
             throw new InvalidOperationException("Failed to create MaaAgentClient.");
@@ -238,14 +250,18 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
         MaaNativeInterop.MaaAgentClientSetTimeout(client, (long)Math.Max(1000, timeout.TotalMilliseconds));
         var connectTask = Task.Run(() => MaaNativeInterop.MaaAgentClientConnect(client) != 0);
-        var delayTask = Task.Delay(timeout + TimeSpan.FromSeconds(2), ct);
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var delayTask = Task.Delay(timeout + TimeSpan.FromSeconds(2), delayCts.Token);
         var winner = await Task.WhenAny(connectTask, delayTask).ConfigureAwait(false);
         if (winner != connectTask)
         {
             DisconnectAgent();
+            try { await connectTask.ConfigureAwait(false); } catch { }
             ct.ThrowIfCancellationRequested();
             return false;
         }
+
+        delayCts.Cancel();
         return await connectTask.ConfigureAwait(false);
     }
 

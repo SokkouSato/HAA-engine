@@ -131,6 +131,14 @@ public sealed class EnginePipeClient
             EngineIpcJsonContext.Default.InventoryQueryResult,
             ct);
 
+    public Task<DiagnosticReport> InspectDiagnosticsAsync(CancellationToken ct = default)
+        => CallAsync<object?, DiagnosticReport>(
+            "diagnose.inspect",
+            null,
+            null,
+            EngineIpcJsonContext.Default.DiagnosticReport,
+            ct);
+
     public async Task<TResult> CallAsync<TParams, TResult>(
         string method,
         TParams? parameters,

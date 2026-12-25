@@ -7,5 +7,6 @@ InventoryAndStateTests.Register(runner);
 IpcTests.Register(runner);
 McpServerTests.Register(runner);
 MaaAdapterTests.Register(runner);
+DiagnosticsTests.Register(runner);
 
 return await runner.RunAsync();

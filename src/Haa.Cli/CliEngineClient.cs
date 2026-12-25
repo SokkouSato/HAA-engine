@@ -83,7 +83,12 @@ public sealed class CliEngineClient : IAsyncDisposable
                 options: resolvedMaaOptions,
                 deviceProvider: adbDevices);
 
-            return new EngineRuntime(fullRoot, effectiveAssets, backend: maaBackend, deviceProvider: adbDevices);
+            return new EngineRuntime(
+                fullRoot,
+                effectiveAssets,
+                backend: maaBackend,
+                deviceProvider: adbDevices,
+                diagnosticProbeAsync: ct => MaaDiagnosticsProvider.ProbeChecksAsync(resolvedMaaOptions, fullRoot, cancellationToken: ct));
         }
 
         DeviceService? deviceService = null;
@@ -156,6 +161,11 @@ public sealed class CliEngineClient : IAsyncDisposable
         => _pipeClient is not null
             ? _pipeClient.QueryInventoryAsync(request, ct)
             : Task.FromResult(_localRuntime!.Inventory.Query(request));
+
+    public Task<DiagnosticReport> InspectDiagnosticsAsync(CancellationToken ct = default)
+        => _pipeClient is not null
+            ? _pipeClient.InspectDiagnosticsAsync(ct)
+            : _localRuntime!.InspectDiagnosticsAsync(cancellationToken: ct);
 
     public async ValueTask DisposeAsync()
     {

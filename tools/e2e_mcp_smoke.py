@@ -95,8 +95,10 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     init_res = await session.initialize()
                     tools_res = await session.list_tools()
                     tool_names = [t.name for t in tools_res.tools]
-                    assert len(tool_names) == 10, f"Expected 10 tools, got {tool_names}"
+                    assert len(tool_names) == 12, f"Expected 12 tools, got {tool_names}"
                     assert "haa_inventory_query" in tool_names
+                    assert "haa_diagnose_inspect" in tool_names
+                    assert "haa_plan_ap" in tool_names
 
                     async def call(name: str, **kwargs):
                         res = await session.call_tool(name, arguments=kwargs)
@@ -257,6 +259,52 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     assert not state_res.isError
                     assert state_res.structuredContent["inventory"]["totalEventsApplied"] == 1
 
+                    # 7. Engine diagnostics via haa_diagnose_inspect
+                    diag_res = await call("haa_diagnose_inspect")
+                    assert not diag_res.isError
+                    diag = diag_res.structuredContent
+                    assert diag["ok"] is True
+                    assert diag["catalogLoaded"] is True
+                    assert diag["ledger"]["succeededCount"] >= 1
+
+                    # 8. AP planning via haa_plan_ap -> preview suggestedDraft via haa_run_preview
+                    plan_res = await call(
+                        "haa_plan_ap",
+                        currentAp=60,
+                        maxAp=120,
+                        playerSpaceId="p1",
+                        materialTargets={"item_1": 10},
+                        stages=[
+                            {
+                                "stageId": leaf_stage,
+                                "label": f"Stage {leaf_stage}",
+                                "apCost": 25,
+                                "utility": 25.0,
+                                "dropRates": {"item_1": 1.5},
+                                "taskEntry": "Combat.Entry",
+                                "taskOptions": {
+                                    "choose_stage_AP": {"value": leaf_stage}
+                                },
+                            }
+                        ],
+                    )
+                    assert not plan_res.isError
+                    plan = plan_res.structuredContent
+                    assert plan["ok"] is True
+                    assert plan["totalSpentAp"] == 50
+                    assert plan["materialGaps"][0]["ownedQuantity"] == 7
+                    assert plan["materialGaps"][0]["deficit"] == 3
+                    assert plan["suggestedDraft"] is not None
+
+                    plan_preview = await call("haa_run_preview", draft=plan["suggestedDraft"])
+                    assert not plan_preview.isError
+                    assert plan_preview.structuredContent["commitment"]["contentDigest"].startswith("sha256:")
+
+                    # 9. Cancel check (unknown intent returns clean error without crashing)
+                    cancel_res = await call("haa_run_cancel", intentId="run_nonexistent", force=False)
+                    assert cancel_res.isError
+                    assert cancel_res.structuredContent["errorCode"] == "INTENT_NOT_FOUND"
+
             # Session 2: Standalone --read-only precedence over --allow-* flags + negative gates
             params_ro = StdioServerParameters(
                 command=dotnet_exe,
@@ -299,7 +347,7 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     assert ro_scr.isError
                     assert ro_scr.structuredContent["errorCode"] == "PERMISSION_DENIED"
 
-                    # haa_inventory_query MUST succeed in --read-only mode
+                    # haa_inventory_query, haa_diagnose_inspect, and haa_plan_ap MUST succeed in --read-only mode
                     ro_qry = await ro_session.call_tool(
                         "haa_inventory_query",
                         arguments={"playerSpaceId": "p1", "itemId": "item_1"},
@@ -307,6 +355,21 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     assert not ro_qry.isError
                     assert ro_qry.structuredContent["ok"] is True
                     assert ro_qry.structuredContent["returnedItemCount"] == 1
+
+                    ro_diag = await ro_session.call_tool("haa_diagnose_inspect", arguments={})
+                    assert not ro_diag.isError
+                    assert ro_diag.structuredContent["ok"] is True
+
+                    ro_plan = await ro_session.call_tool(
+                        "haa_plan_ap",
+                        arguments={
+                            "currentAp": 40,
+                            "maxAp": 120,
+                            "stages": [{"stageId": "s1", "label": "S1", "apCost": 20}],
+                        },
+                    )
+                    assert not ro_plan.isError
+                    assert ro_plan.structuredContent["totalSpentAp"] == 40
 
                     ro_forbidden = await ro_session.call_tool(
                         "haa_run_preview",
@@ -330,6 +393,9 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                 "terminalState": receipt["terminalState"],
                 "eventCount": len(events_seen),
                 "inventoryQueryMatchedItems": inv_q_data["returnedItemCount"],
+                "diagnoseOverallStatus": diag["overallStatus"],
+                "planTotalSpentAp": plan["totalSpentAp"],
+                "planSuggestedDraftPreviewOk": plan_preview.structuredContent["ok"],
                 "readOnlyPrecedenceAndNegativeGatesPassed": True,
             }
         finally:

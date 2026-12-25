@@ -19,12 +19,14 @@ public sealed class EngineRuntime : IAsyncDisposable
     public AppStateReader StateReader { get; }
     public InventoryStore Inventory { get; }
     public IDeviceProvider Devices { get; }
+    public DiagnosticsService Diagnostics { get; }
 
     public EngineRuntime(
         string rootDirectory,
         string? assetsDirectory = null,
         IExecutionBackend? backend = null,
-        IDeviceProvider? deviceProvider = null)
+        IDeviceProvider? deviceProvider = null,
+        Func<CancellationToken, Task<IReadOnlyList<DiagnosticCheck>>>? diagnosticProbeAsync = null)
     {
         RootDirectory = Path.GetFullPath(rootDirectory);
         Directory.CreateDirectory(RootDirectory);
@@ -41,7 +43,21 @@ public sealed class EngineRuntime : IAsyncDisposable
         StateReader = new AppStateReader();
         Inventory = new InventoryStore(RootDirectory);
         Devices = deviceProvider ?? new DeviceService();
+        Diagnostics = new DiagnosticsService(
+            RootDirectory,
+            AssetsDirectory,
+            CatalogLoader,
+            StateReader,
+            Inventory,
+            Ledger,
+            Devices,
+            diagnosticProbeAsync);
     }
+
+    public Task<DiagnosticReport> InspectDiagnosticsAsync(
+        DateTimeOffset? nowUtc = null,
+        CancellationToken cancellationToken = default)
+        => Diagnostics.InspectAsync(nowUtc, cancellationToken);
 
     public CatalogDescribeResult DescribeCatalog(string languageCode = "zh_cn")
     {

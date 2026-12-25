@@ -248,6 +248,38 @@ def validate_matrix(matrix_path: Path, repo_root: Path) -> list[str]:
                 f"Project {proj} forbids external PackageReference(s), found: {', '.join(actual_pkgs)}"
             )
 
+    # Explicit decoupling check: verify no core project has any direct or transitive
+    # .csproj ProjectReference to any adapter or tool project.
+    project_max_kind_rank: dict[str, int] = {}
+    for item in items.values():
+        proj = item["project"]
+        rank = KIND_RANK[item["kind"]]
+        project_max_kind_rank[proj] = max(project_max_kind_rank.get(proj, -1), rank)
+
+    actual_ref_graph: dict[str, set[str]] = {}
+    for proj, csproj_path in actual_projects.items():
+        refs, _ = parse_csproj(csproj_path, repo_root)
+        actual_ref_graph[proj] = refs
+
+    for proj, rank in sorted(project_max_kind_rank.items()):
+        if rank != KIND_RANK["core"]:
+            continue
+        visited_refs: set[str] = set()
+        queue = deque(sorted(actual_ref_graph.get(proj, set())))
+        while queue:
+            ref = queue.popleft()
+            if ref in visited_refs:
+                continue
+            visited_refs.add(ref)
+            ref_rank = project_max_kind_rank.get(ref, -1)
+            if ref_rank > KIND_RANK["core"]:
+                errors.append(
+                    f"Core decoupling violation: core project {proj} references non-core project {ref}"
+                )
+            for nxt in sorted(actual_ref_graph.get(ref, set())):
+                if nxt not in visited_refs:
+                    queue.append(nxt)
+
     # Also verify test projects (if present) contain zero external PackageReference items.
     tests_dir = repo_root / "tests"
     if tests_dir.is_dir():

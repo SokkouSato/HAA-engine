@@ -34,4 +34,7 @@ namespace Haa.Engine.Abstractions;
 [JsonSerializable(typeof(DeviceDiscoverResult))]
 [JsonSerializable(typeof(ScreenCaptureRequest))]
 [JsonSerializable(typeof(ScreenCaptureResult))]
+[JsonSerializable(typeof(DiagnosticCheck))]
+[JsonSerializable(typeof(LedgerDiagnosticSummary))]
+[JsonSerializable(typeof(DiagnosticReport))]
 public sealed partial class EngineJsonContext : JsonSerializerContext;

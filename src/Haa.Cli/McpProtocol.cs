@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haa.Engine.Abstractions;
+using Haa.Engine.Planner;
 
 namespace Haa.Cli;
 
@@ -297,6 +298,8 @@ public sealed class McpServer
                 "haa_events_read" => await CallEventsReadAsync(idNode, arguments, ct).ConfigureAwait(false),
                 "haa_inventory_import" => await CallInventoryImportAsync(idNode, arguments, ct).ConfigureAwait(false),
                 "haa_inventory_query" => await CallInventoryQueryAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_diagnose_inspect" => await CallDiagnoseInspectAsync(idNode, ct).ConfigureAwait(false),
+                "haa_plan_ap" => await CallPlanApAsync(idNode, arguments, ct).ConfigureAwait(false),
                 _ => BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
                 {
                     ["ok"] = false,
@@ -453,6 +456,21 @@ public sealed class McpServer
         var res = await _engine.QueryInventoryAsync(req, ct).ConfigureAwait(false);
         var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.InventoryQueryResult)!.AsObject();
         return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private async Task<JsonObject> CallDiagnoseInspectAsync(JsonNode? idNode, CancellationToken ct)
+    {
+        var res = await _engine.InspectDiagnosticsAsync(ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.DiagnosticReport)!.AsObject();
+        return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private async Task<JsonObject> CallPlanApAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var res = await ApPlanFacade.PlanFromJsonAsync(_engine, args, ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, PlannerJsonContext.Default.ApPlanResult)!.AsObject();
+        node["ok"] = true;
+        return BuildResultResponse(idNode, BuildToolResult(false, node));
     }
 
     private static JsonObject BuildToolsListResult()
@@ -650,6 +668,53 @@ public sealed class McpServer
                     ["additionalProperties"] = false
                 },
                 outputSchema: BuildGenericObjectOutputSchema("ok", "totalSpacesMatched", "spaces", "truncated"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_diagnose_inspect",
+                description: "Inspect read-only engine diagnostics: install identity, catalog load, state freshness, inventory, ledger health, and optional MaaFramework/ADB readiness.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject(),
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok", "overallStatus", "installHash", "pipeName", "checks"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_plan_ap",
+                description: "Compute deterministic AP regeneration bounds, optimal 1D knapsack stage runs, potion budget, material gaps, and ready-to-preview suggestedDraft (read-only).",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["currentAp"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
+                        ["maxAp"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
+                        ["observedAtUtc"] = new JsonObject { ["type"] = "string" },
+                        ["nowUtc"] = new JsonObject { ["type"] = "string" },
+                        ["targetRemainingAp"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
+                        ["horizonMinutes"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
+                        ["stages"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "object" } },
+                        ["allowPotions"] = new JsonObject { ["type"] = "boolean" },
+                        ["potionStock"] = new JsonObject { ["type"] = "object" },
+                        ["materialTargets"] = new JsonObject { ["type"] = "object" },
+                        ["ownedItems"] = new JsonObject { ["type"] = "object" },
+                        ["targetSpendAp"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
+                        ["miniPotionAp"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1 },
+                        ["deviceId"] = new JsonObject { ["type"] = "string" },
+                        ["playerSpaceId"] = new JsonObject { ["type"] = "string" },
+                        ["languageCode"] = new JsonObject { ["type"] = "string" },
+                        ["request"] = new JsonObject { ["type"] = "object" }
+                    },
+                    ["additionalProperties"] = true
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok", "estimatedApMin", "estimatedApMax", "runs", "totalSpentAp", "expectedRemainingAp", "potionsUsed", "materialGaps", "warnings"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true)

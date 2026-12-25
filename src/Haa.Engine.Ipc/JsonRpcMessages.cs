@@ -58,4 +58,7 @@ public sealed record PingResult(
 [JsonSerializable(typeof(InventoryImportResult))]
 [JsonSerializable(typeof(InventoryQueryRequest))]
 [JsonSerializable(typeof(InventoryQueryResult))]
+[JsonSerializable(typeof(DiagnosticCheck))]
+[JsonSerializable(typeof(LedgerDiagnosticSummary))]
+[JsonSerializable(typeof(DiagnosticReport))]
 public sealed partial class EngineIpcJsonContext : JsonSerializerContext;
