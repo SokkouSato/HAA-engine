@@ -99,7 +99,7 @@ public sealed class InventoryStore
             {
                 foreach (var (resKey, resVal) in snapshot.Resources)
                 {
-                    if (string.IsNullOrWhiteSpace(resKey)) continue;
+                    if (string.IsNullOrWhiteSpace(resKey) || resVal is null) continue;
                     var obsAt = (resVal.ObservedAtUtc ?? capturedAt).ToUniversalTime();
                     if (obsAt > now + FutureSkewTolerance)
                         return Error("FUTURE_TIMESTAMP_REJECTED", $"Resource '{resKey}' has future observedAtUtc '{obsAt:O}'.", snapshot);

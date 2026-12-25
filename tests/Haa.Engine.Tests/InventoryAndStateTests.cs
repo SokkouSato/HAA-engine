@@ -71,7 +71,7 @@ public static class InventoryAndStateTests
                 Source: "haa-mitm-reader",
                 PlayerSpaceId: "player-main",
                 Scope: "full",
-                Resources: new Dictionary<string, InventoryResourceValue>
+                Resources: new Dictionary<string, InventoryResourceValue?>
                 {
                     ["coin"] = new(500000, null, t2),
                     ["stone"] = new(120, null, t2)
@@ -177,6 +177,60 @@ public static class InventoryAndStateTests
             var rBadVer = store.Import(badVer, now);
             Assert.False(rBadVer.Ok);
             Assert.Equal("UNSUPPORTED_SCHEMA_VERSION", rBadVer.ErrorCode);
+        });
+
+        runner.Add("InventoryStore: imports HAA-mitm-reader canonical haa.inventory.v1 JSON (scalar/null resources and numeric IDs)", () =>
+        {
+            using var ws = new TempWorkspace();
+            var store = new InventoryStore(ws.Root);
+            var now = new DateTimeOffset(2026, 12, 25, 12, 0, 0, TimeSpan.Zero);
+
+            const string mitmReaderJson = """
+            {
+              "schemaVersion": 1,
+              "eventId": "sha256-0123456789abcdef0123456789abcdef",
+              "capturedAtUtc": "2026-12-25T11:30:00Z",
+              "source": "haa-mitm-reader",
+              "playerSpaceId": "ps_a1b2c3d4e5f60718",
+              "scope": "full",
+              "resources": {
+                "ap": 88,
+                "apMax": 120,
+                "dp": 3,
+                "coin": 543210,
+                "stone": 77,
+                "rf": null
+              },
+              "items": {
+                "1001": { "quantity": 12, "name": "Fire Seed", "category": "material", "observedAtUtc": "2026-12-25T11:30:00Z" }
+              },
+              "characters": [
+                { "cardId": 100101, "level": 70, "limitBreak": 3, "skillLevel": 100, "observedAtUtc": "2026-12-25T11:30:00Z" }
+              ],
+              "arCards": [
+                { "arId": 200201, "level": 50, "limitBreak": 2, "observedAtUtc": "2026-12-25T11:30:00Z" }
+              ],
+              "provenance": {
+                "captureTool": "haa-mitm-reader",
+                "endpoints": ["/api/mypage"]
+              }
+            }
+            """;
+
+            var parsed = System.Text.Json.JsonSerializer.Deserialize(mitmReaderJson, EngineJsonContext.Default.InventorySnapshotV1);
+            Assert.NotNull(parsed);
+            var res = store.Import(parsed!, now);
+            Assert.True(res.Ok, res.Message);
+            Assert.Equal(1, res.TotalItems);
+            Assert.Equal(1, res.TotalCharacters);
+            Assert.Equal(1, res.TotalArCards);
+
+            var space = store.GetPlayerSpace("ps_a1b2c3d4e5f60718")!;
+            Assert.Equal(543210L, space.Resources["coin"].Value.Value);
+            Assert.Equal(88L, space.Resources["ap"].Value.Value);
+            Assert.False(space.Resources.ContainsKey("rf"));
+            Assert.True(space.Characters.ContainsKey("100101"));
+            Assert.True(space.ArCards.ContainsKey("200201"));
         });
     }
 }
