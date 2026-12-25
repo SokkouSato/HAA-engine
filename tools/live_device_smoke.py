@@ -42,6 +42,18 @@ from mcp.client.stdio import stdio_client  # noqa: E402
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
+def _structured(res) -> dict:
+    return res.structuredContent if hasattr(res, "structuredContent") else res.structured_content
+
+
+def _is_error(res) -> bool:
+    return bool(res.isError) if hasattr(res, "isError") else bool(getattr(res, "is_error", False))
+
+
+def _protocol_version(init_res) -> str:
+    return init_res.protocolVersion if hasattr(init_res, "protocolVersion") else init_res.protocol_version
+
+
 def _parse_png_header(png_bytes: bytes) -> tuple[int, int]:
     if len(png_bytes) < 24:
         raise ValueError(f"PNG payload too short: {len(png_bytes)} bytes")
@@ -151,21 +163,21 @@ async def run_live_smoke(
                 async def call(name: str, **kwargs):
                     res = await session.call_tool(name, arguments=kwargs)
                     parsed_text = json.loads(res.content[0].text)
-                    assert res.structuredContent == parsed_text, (
+                    assert _structured(res) == parsed_text, (
                         f"structuredContent mismatch for {name}"
                     )
                     return res
 
                 # 2a. haa_diagnose_inspect
                 diag_res = await call("haa_diagnose_inspect")
-                assert not diag_res.isError
-                mcp_maa_version = _extract_maa_version(diag_res.structuredContent["checks"])
+                assert not _is_error(diag_res)
+                mcp_maa_version = _extract_maa_version(_structured(diag_res)["checks"])
                 assert mcp_maa_version == maa_version
 
                 # 2b. haa_device_discover
                 disc_res = await call("haa_device_discover")
-                assert not disc_res.isError
-                devices = disc_res.structuredContent["devices"]
+                assert not _is_error(disc_res)
+                devices = _structured(disc_res)["devices"]
                 online_devices = [d for d in devices if d.get("online")]
                 assert online_devices, f"No online ADB devices detected: {devices}"
                 target = online_devices[0]
@@ -177,16 +189,16 @@ async def run_live_smoke(
                     deviceId=device_id,
                     reason="inspect AuthKey",
                 )
-                assert auth_res.isError
-                assert auth_res.structuredContent["errorCode"] == "PERMANENTLY_FORBIDDEN"
+                assert _is_error(auth_res)
+                assert _structured(auth_res)["errorCode"] == "PERMANENTLY_FORBIDDEN"
 
                 submit_res = await call(
                     "haa_run_submit",
                     previewDigest="sha256:0",
                     idempotencyKey="live-smoke-must-deny",
                 )
-                assert submit_res.isError
-                assert submit_res.structuredContent["errorCode"] == "PERMISSION_DENIED"
+                assert _is_error(submit_res)
+                assert _structured(submit_res)["errorCode"] == "PERMISSION_DENIED"
 
                 # 2d. Gated read-only screen capture -> verify PNG header & dimensions -> delete temp file
                 cap_res = await call(
@@ -194,8 +206,8 @@ async def run_live_smoke(
                     deviceId=device_id,
                     reason="live_read_only_smoke",
                 )
-                assert not cap_res.isError, f"Screen capture failed: {cap_res.structuredContent}"
-                cap = cap_res.structuredContent
+                assert not _is_error(cap_res), f"Screen capture failed: {_structured(cap_res)}"
+                cap = _structured(cap_res)
                 assert cap["ok"] is True
                 assert cap["mimeType"] == "image/png"
                 raw_png = base64.b64decode(cap["imageBase64"])
@@ -261,7 +273,7 @@ async def run_live_smoke(
             "ok": True,
             "readOnlyVerified": True,
             "inputsSent": 0,
-            "negotiatedProtocol": init_res.protocolVersion,
+            "negotiatedProtocol": _protocol_version(init_res),
             "overallStatus": doctor_report["overallStatus"],
             "maaVersion": maa_version,
             "adbPath": checks_by_id["maa.adb"]["detail"],

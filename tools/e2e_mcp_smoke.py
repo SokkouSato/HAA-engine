@@ -188,6 +188,24 @@ def create_synthetic_assets(base_dir: Path) -> Path:
     return assets_dir
 
 
+def _structured(res) -> dict:
+    if hasattr(res, "structuredContent"):
+        return res.structuredContent
+    return res.structured_content
+
+
+def _is_error(res) -> bool:
+    if hasattr(res, "isError"):
+        return bool(res.isError)
+    return bool(getattr(res, "is_error", False))
+
+
+def _protocol_version(init_res) -> str:
+    if hasattr(init_res, "protocolVersion"):
+        return init_res.protocolVersion
+    return init_res.protocol_version
+
+
 def resolve_cli_invocation(repo_root: Path, dotnet_exe: str, haa_bin: Path | None) -> tuple[str, list[str], str]:
     if haa_bin is not None:
         if not haa_bin.is_file():
@@ -285,15 +303,16 @@ async def run_e2e(
                     async def call(name: str, **kwargs):
                         res = await session.call_tool(name, arguments=kwargs)
                         parsed_text = json.loads(res.content[0].text)
-                        assert res.structuredContent == parsed_text, (
-                            f"structuredContent mismatch for {name}: {res.structuredContent} != {parsed_text}"
+                        sc = _structured(res)
+                        assert sc == parsed_text, (
+                            f"structuredContent mismatch for {name}: {sc} != {parsed_text}"
                         )
                         return res
 
                     # 1. Real catalog describe
                     cat_res = await call("haa_catalog_describe", languageCode="en_us")
-                    assert not cat_res.isError
-                    cat = cat_res.structuredContent
+                    assert not _is_error(cat_res)
+                    cat = _structured(cat_res)
                     assert len(cat["tasks"]) >= 5
                     choose_stage = cat["options"]["choose_stage_AP"]
                     leaf_stage = next(c["name"] for c in choose_stage["cases"] if not c["childOptions"])
@@ -314,8 +333,8 @@ async def run_e2e(
                             ]
                         },
                     )
-                    assert bad_preview.isError
-                    assert any(e["code"] == "UNCONSUMED_OPTION_KEY" for e in bad_preview.structuredContent["errors"])
+                    assert _is_error(bad_preview)
+                    assert any(e["code"] == "UNCONSUMED_OPTION_KEY" for e in _structured(bad_preview)["errors"])
 
                     # 3. Valid preview -> submit -> idempotent replay -> terminal events
                     good_preview = await call(
@@ -347,19 +366,19 @@ async def run_e2e(
                             },
                         },
                     )
-                    assert not good_preview.isError
-                    digest = good_preview.structuredContent["commitment"]["contentDigest"]
+                    assert not _is_error(good_preview)
+                    digest = _structured(good_preview)["commitment"]["contentDigest"]
                     assert digest.startswith("sha256:")
 
                     sub1 = await call("haa_run_submit", previewDigest=digest, idempotencyKey="sdk-e2e-key-1")
-                    assert not sub1.isError
-                    assert not sub1.structuredContent["idempotentReplay"]
-                    intent_id = sub1.structuredContent["intentId"]
+                    assert not _is_error(sub1)
+                    assert not _structured(sub1)["idempotentReplay"]
+                    intent_id = _structured(sub1)["intentId"]
 
                     sub2 = await call("haa_run_submit", previewDigest=digest, idempotencyKey="sdk-e2e-key-1")
-                    assert not sub2.isError
-                    assert sub2.structuredContent["idempotentReplay"]
-                    assert sub2.structuredContent["intentId"] == intent_id
+                    assert not _is_error(sub2)
+                    assert _structured(sub2)["idempotentReplay"]
+                    assert _structured(sub2)["intentId"] == intent_id
 
                     # Poll monotonic events until terminal receipt
                     receipt = None
@@ -367,7 +386,7 @@ async def run_e2e(
                     cursor = 0
                     for _ in range(50):
                         ev_res = await call("haa_events_read", afterSeq=cursor, limit=50, intentId=intent_id)
-                        payload = ev_res.structuredContent
+                        payload = _structured(ev_res)
                         events_seen.extend(payload["events"])
                         cursor = payload["nextAfterSeq"]
                         receipt = payload.get("latestReceipt")
@@ -380,16 +399,16 @@ async def run_e2e(
 
                     # 4. Device discover + screen capture + auth screen block
                     devs = await call("haa_device_discover")
-                    assert not devs.isError
-                    assert len(devs.structuredContent["devices"]) == 2
+                    assert not _is_error(devs)
+                    assert len(_structured(devs)["devices"]) == 2
 
                     scr_ok = await call("haa_device_capture_screen", deviceId="emu-1", reason="inspect")
-                    assert not scr_ok.isError
-                    assert scr_ok.structuredContent["ok"]
+                    assert not _is_error(scr_ok)
+                    assert _structured(scr_ok)["ok"]
 
                     scr_auth = await call("haa_device_capture_screen", deviceId="emu-auth", reason="inspect")
-                    assert scr_auth.isError
-                    assert scr_auth.structuredContent["errorCode"] == "AUTH_SCREEN_BLOCKED"
+                    assert _is_error(scr_auth)
+                    assert _structured(scr_auth)["errorCode"] == "AUTH_SCREEN_BLOCKED"
 
                     # 5. haa.inventory.v1 import + duplicate dedup
                     inv_snap = {
@@ -405,11 +424,11 @@ async def run_e2e(
                         "arCards": [{"arId": "ar_10", "level": 50, "limitBreak": 1}],
                     }
                     inv1 = await call("haa_inventory_import", snapshot=inv_snap)
-                    assert not inv1.isError
-                    assert not inv1.structuredContent["duplicate"]
+                    assert not _is_error(inv1)
+                    assert not _structured(inv1)["duplicate"]
                     inv2 = await call("haa_inventory_import", snapshot=inv_snap)
-                    assert not inv2.isError
-                    assert inv2.structuredContent["duplicate"]
+                    assert not _is_error(inv2)
+                    assert _structured(inv2)["duplicate"]
 
                     # 5b. Fine-grained read-only inventory query via haa_inventory_query
                     inv_q = await call(
@@ -426,8 +445,8 @@ async def run_e2e(
                         includeArCards=True,
                         limit=50,
                     )
-                    assert not inv_q.isError
-                    inv_q_data = inv_q.structuredContent
+                    assert not _is_error(inv_q)
+                    inv_q_data = _structured(inv_q)
                     assert inv_q_data["ok"] is True
                     assert inv_q_data["totalSpacesMatched"] == 1
                     assert inv_q_data["returnedResourceCount"] == 1
@@ -438,13 +457,13 @@ async def run_e2e(
 
                     # 6. State snapshot reflects inventory + recent run
                     state_res = await call("haa_state_snapshot")
-                    assert not state_res.isError
-                    assert state_res.structuredContent["inventory"]["totalEventsApplied"] == 1
+                    assert not _is_error(state_res)
+                    assert _structured(state_res)["inventory"]["totalEventsApplied"] == 1
 
                     # 7. Engine diagnostics via haa_diagnose_inspect
                     diag_res = await call("haa_diagnose_inspect")
-                    assert not diag_res.isError
-                    diag = diag_res.structuredContent
+                    assert not _is_error(diag_res)
+                    diag = _structured(diag_res)
                     assert diag["ok"] is True
                     assert diag["catalogLoaded"] is True
                     assert diag["ledger"]["succeededCount"] >= 1
@@ -470,8 +489,8 @@ async def run_e2e(
                             }
                         ],
                     )
-                    assert not plan_res.isError
-                    plan = plan_res.structuredContent
+                    assert not _is_error(plan_res)
+                    plan = _structured(plan_res)
                     assert plan["ok"] is True
                     assert plan["totalSpentAp"] == 50
                     assert plan["materialGaps"][0]["ownedQuantity"] == 7
@@ -479,13 +498,13 @@ async def run_e2e(
                     assert plan["suggestedDraft"] is not None
 
                     plan_preview = await call("haa_run_preview", draft=plan["suggestedDraft"])
-                    assert not plan_preview.isError
-                    assert plan_preview.structuredContent["commitment"]["contentDigest"].startswith("sha256:")
+                    assert not _is_error(plan_preview)
+                    assert _structured(plan_preview)["commitment"]["contentDigest"].startswith("sha256:")
 
                     # 9. Cancel check (unknown intent returns clean error without crashing)
                     cancel_res = await call("haa_run_cancel", intentId="run_nonexistent", force=False)
-                    assert cancel_res.isError
-                    assert cancel_res.structuredContent["errorCode"] == "INTENT_NOT_FOUND"
+                    assert _is_error(cancel_res)
+                    assert _structured(cancel_res)["errorCode"] == "INTENT_NOT_FOUND"
 
             # Session 2: Standalone --read-only precedence over --allow-* flags + negative gates
             params_ro = StdioServerParameters(
@@ -512,35 +531,35 @@ async def run_e2e(
                         "haa_run_submit",
                         arguments={"previewDigest": "sha256:0", "idempotencyKey": "k"},
                     )
-                    assert ro_sub.isError
-                    assert ro_sub.structuredContent["errorCode"] == "PERMISSION_DENIED"
+                    assert _is_error(ro_sub)
+                    assert _structured(ro_sub)["errorCode"] == "PERMISSION_DENIED"
 
                     ro_imp = await ro_session.call_tool(
                         "haa_inventory_import",
                         arguments={"snapshot": inv_snap},
                     )
-                    assert ro_imp.isError
-                    assert ro_imp.structuredContent["errorCode"] == "PERMISSION_DENIED"
+                    assert _is_error(ro_imp)
+                    assert _structured(ro_imp)["errorCode"] == "PERMISSION_DENIED"
 
                     ro_scr = await ro_session.call_tool(
                         "haa_device_capture_screen",
                         arguments={"deviceId": "emu-1"},
                     )
-                    assert ro_scr.isError
-                    assert ro_scr.structuredContent["errorCode"] == "PERMISSION_DENIED"
+                    assert _is_error(ro_scr)
+                    assert _structured(ro_scr)["errorCode"] == "PERMISSION_DENIED"
 
                     # haa_inventory_query, haa_diagnose_inspect, and haa_plan_ap MUST succeed in --read-only mode
                     ro_qry = await ro_session.call_tool(
                         "haa_inventory_query",
                         arguments={"playerSpaceId": "p1", "itemId": "item_1"},
                     )
-                    assert not ro_qry.isError
-                    assert ro_qry.structuredContent["ok"] is True
-                    assert ro_qry.structuredContent["returnedItemCount"] == 1
+                    assert not _is_error(ro_qry)
+                    assert _structured(ro_qry)["ok"] is True
+                    assert _structured(ro_qry)["returnedItemCount"] == 1
 
                     ro_diag = await ro_session.call_tool("haa_diagnose_inspect", arguments={})
-                    assert not ro_diag.isError
-                    assert ro_diag.structuredContent["ok"] is True
+                    assert not _is_error(ro_diag)
+                    assert _structured(ro_diag)["ok"] is True
 
                     ro_plan = await ro_session.call_tool(
                         "haa_plan_ap",
@@ -550,8 +569,8 @@ async def run_e2e(
                             "stages": [{"stageId": "s1", "label": "S1", "apCost": 20}],
                         },
                     )
-                    assert not ro_plan.isError
-                    assert ro_plan.structuredContent["totalSpentAp"] == 40
+                    assert not _is_error(ro_plan)
+                    assert _structured(ro_plan)["totalSpentAp"] == 40
 
                     ro_forbidden = await ro_session.call_tool(
                         "haa_run_preview",
@@ -562,14 +581,14 @@ async def run_e2e(
                             }
                         },
                     )
-                    assert ro_forbidden.isError
-                    assert ro_forbidden.structuredContent["errorCode"] == "PERMANENTLY_FORBIDDEN"
+                    assert _is_error(ro_forbidden)
+                    assert _structured(ro_forbidden)["errorCode"] == "PERMANENTLY_FORBIDDEN"
 
             return {
                 "launchMode": launch_mode,
                 "assetsSource": assets_source,
                 "mcpSdkVersion": version("mcp"),
-                "negotiatedProtocol": init_res.protocolVersion,
+                "negotiatedProtocol": _protocol_version(init_res),
                 "toolCount": len(tool_names),
                 "tools": tool_names,
                 "catalogTasks": len(cat["tasks"]),
@@ -579,7 +598,7 @@ async def run_e2e(
                 "inventoryQueryMatchedItems": inv_q_data["returnedItemCount"],
                 "diagnoseOverallStatus": diag["overallStatus"],
                 "planTotalSpentAp": plan["totalSpentAp"],
-                "planSuggestedDraftPreviewOk": plan_preview.structuredContent["ok"],
+                "planSuggestedDraftPreviewOk": _structured(plan_preview)["ok"],
                 "readOnlyPrecedenceAndNegativeGatesPassed": True,
             }
         finally:
