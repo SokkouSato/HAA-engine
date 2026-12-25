@@ -1,0 +1,57 @@
+{
+  "schema": "wave2_action_golden.v1",
+  "wave": "wave2",
+  "handler_name": "CloseTeamSelect",
+  "legacy_source": "src/agent/custom/action/team_select.py",
+  "cases": [
+    {
+      "id": "clicks_close_then_confirms_back_button",
+      "description": "Clicks Global.TeamSelectClose once and succeeds once Global.GoBackToHomePage becomes visible.",
+      "frames": ["blank_720p", "blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": true,
+          "box": [1120, 35, 48, 48]
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": false
+        },
+        {
+          "entry": "Global.GoBackToHomePage",
+          "hit": true,
+          "results": [
+            { "text": "返回", "box": [18, 22, 70, 38], "score": 0.95 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.CloseTeamSelect",
+          "custom_action_param": "",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [[1120, 35, 48, 48]]
+      }
+    },
+    {
+      "id": "fails_immediately_when_stopping",
+      "description": "Returns false without clicking when tasker stopping flag is true.",
+      "frames": ["blank_720p"],
+      "steps": [
+        {
+          "node_name": "Global.CloseTeamSelect",
+          "custom_action_param": "",
+          "is_stopping": true,
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_boxes": []
+      }
+    }
+  ]
+}

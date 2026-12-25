@@ -94,7 +94,7 @@ public sealed class Wave1NativeHandlerModule : INativeHandlerModule
 /// </summary>
 public sealed class NativeAgentCatalog
 {
-    public static NativeAgentCatalog Default { get; } = new([new Wave1NativeHandlerModule()]);
+    public static NativeAgentCatalog Default { get; } = new([new Wave1NativeHandlerModule(), new Wave2NativeAgentModule()]);
 
     private readonly IReadOnlyList<INativeHandlerModule> _modules;
     private readonly IReadOnlyList<NativeHandlerDescriptor> _allHandlers;

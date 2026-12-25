@@ -1,0 +1,69 @@
+{
+  "schema": "wave2_action_golden.v1",
+  "wave": "wave2",
+  "handler_name": "TeamSelect",
+  "legacy_source": "src/agent/custom/action/team_select.py",
+  "cases": [
+    {
+      "id": "invalid_or_zero_team_uses_current_team",
+      "description": "Team parameter 0 or out of 1..15 range returns true immediately without UI interaction.",
+      "steps": [
+        {
+          "node_name": "Combat.TeamSelect",
+          "custom_action_param": "0",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": []
+      }
+    },
+    {
+      "id": "select_visible_team_and_close_modal",
+      "description": "When team modal is open and Team 3 is visible, clicks Team 3 row and closes modal cleanly.",
+      "frames": ["blank_720p", "blank_720p", "blank_720p", "blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": true,
+          "box": [1100, 40, 50, 50]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 45,
+          "hit": true,
+          "results": [
+            { "text": "Team 1", "box": [60, 200, 120, 40], "score": 0.95 },
+            { "text": "Team 3", "box": [60, 360, 120, 40], "score": 0.97 }
+          ]
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": true,
+          "box": [1100, 40, 50, 50]
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": false
+        },
+        {
+          "entry": "Global.GoBackToHomePage",
+          "hit": true,
+          "results": [
+            { "text": "返回", "box": [20, 20, 80, 40], "score": 0.96 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Combat.TeamSelect",
+          "custom_action_param": "3",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [[1060, 380, 60, 30], [1100, 40, 50, 50]]
+      }
+    }
+  ]
+}

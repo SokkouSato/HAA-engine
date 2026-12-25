@@ -1,0 +1,98 @@
+{
+  "schema": "wave2_action_golden.v1",
+  "wave": "wave2",
+  "handler_name": "QuestSelect",
+  "legacy_source": "src/agent/custom/action/quest_select.py",
+  "cases": [
+    {
+      "id": "folder_and_difficulty_selects_stage_and_records_ap_cost",
+      "description": "Matches folder + N3 shorthand difficulty, parses row stage AP cost, seeds remaining AP from state.json, and clicks target row.",
+      "timestamp_utc": "2026-12-25T14:35:00Z",
+      "initial_state": {
+        "HAA": {
+          "resources": {
+            "AP": {
+              "value": 90,
+              "upper_limit": 120,
+              "last_updated": 1798209000.0
+            }
+          }
+        }
+      },
+      "initial_session": {
+        "current_lang": "cn",
+        "challenge_goal_mode": "consume_ap",
+        "challenge_goal_value": 60,
+        "consumed_ap": 0
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 494,
+          "hit": true,
+          "results": [
+            { "text": "火之试炼(3)", "box": [540, 220, 260, 42], "score": 0.97 }
+          ],
+          "all_results": [
+            { "text": "火之试炼(3)", "box": [540, 220, 260, 42], "score": 0.97 },
+            { "text": "消耗体力 25", "box": [820, 228, 160, 30], "score": 0.94 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "DailyQuest.Select",
+          "custom_action_param": "{\"name\":\"火之试炼\",\"difficulty\":\"N3\"}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [[540, 220, 260, 42]],
+        "session": {
+          "stage_ap_cost": 25,
+          "remaining_ap": 90,
+          "ap_upper_limit": 120
+        }
+      }
+    },
+    {
+      "id": "consume_ap_budget_exhausted_blocks_entry_before_click",
+      "description": "When remaining consume_ap budget is smaller than stage AP cost, QuestSelect refuses to click and returns false.",
+      "initial_session": {
+        "current_lang": "cn",
+        "challenge_goal_mode": "consume_ap",
+        "challenge_goal_value": 40,
+        "consumed_ap": 25
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 494,
+          "hit": true,
+          "results": [
+            { "text": "水之试炼(2)", "box": [540, 240, 260, 42], "score": 0.96 }
+          ],
+          "all_results": [
+            { "text": "水之试炼(2)", "box": [540, 240, 260, 42], "score": 0.96 },
+            { "text": "消耗体力 20", "box": [820, 246, 160, 30], "score": 0.93 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "DailyQuest.Select",
+          "custom_action_param": "{\"name\":\"水之试炼\",\"difficulty\":\"(2)\"}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [],
+        "session": {
+          "stage_ap_cost": 20
+        }
+      }
+    }
+  ]
+}

@@ -2,8 +2,8 @@
   "schema": "golden_manifest.v1",
   "legacy_repo": {
     "name": "HAA-wt-exp-lite",
-    "commit_sha": "875322dac7e34001ebea1a27fa97733ba5cea9e9",
-    "captured_at_utc": "2026-12-25T19:05:05Z",
+    "commit_sha": "d958492f47bfbcff527fabe17d1b34ab040b6fc0",
+    "captured_at_utc": "2026-12-25T19:16:22Z",
     "source": "legacy_checkout",
     "discovered_decorators": [
       "AutoCombat",
@@ -95,6 +95,53 @@
           "schema": "wave1_action_golden.v1",
           "legacy_source": "src/agent/custom/action/resource_record.py",
           "sha256": "5dc716852c5204b88f9eba9a690cdd982b66a9cbea7989f139acc68b66546b23"
+        }
+      ]
+    },
+    {
+      "id": "wave2",
+      "status": "active",
+      "description": "Wave 2A in-process native custom actions (GoBack, WeeklyMission, TeamSelect, CloseTeamSelect, QuestSelect).",
+      "handlers": [
+        {
+          "name": "CloseTeamSelect",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave2/close_team_select.v1.json",
+          "schema": "wave2_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/team_select.py",
+          "sha256": "54f88f1c06c3adff5959d8e56db83c7def851b68ea69d2661eddac2efc4d96eb"
+        },
+        {
+          "name": "GoBack",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave2/go_back.v1.json",
+          "schema": "wave2_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/go_back.py",
+          "sha256": "1d92e076bd3a67d7ee0e4f7404002d80acf6dee557ab3ed1f94fbd676a78f3b5"
+        },
+        {
+          "name": "QuestSelect",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave2/quest_select.v1.json",
+          "schema": "wave2_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/quest_select.py",
+          "sha256": "20fb54a6483fc38fc8778c106cbd8c5006a2b8cd726e58413c99d6727c74aeeb"
+        },
+        {
+          "name": "TeamSelect",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave2/team_select.v1.json",
+          "schema": "wave2_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/team_select.py",
+          "sha256": "ac0420525a06d6827e685c568769fa3d9901a32982cd9b4ccac92d591defeab5"
+        },
+        {
+          "name": "WeeklyMission",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave2/weekly_mission.v1.json",
+          "schema": "wave2_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/weekly_mission.py",
+          "sha256": "50e85aee27b90bcfff3cdc55b6cd6fccd842e956bf299e642be0d15b59a6e505"
         }
       ]
     }

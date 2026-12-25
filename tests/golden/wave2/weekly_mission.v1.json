@@ -1,0 +1,83 @@
+{
+  "schema": "wave2_action_golden.v1",
+  "wave": "wave2",
+  "handler_name": "WeeklyMission",
+  "legacy_source": "src/agent/custom/action/weekly_mission.py",
+  "cases": [
+    {
+      "id": "record_cn_missions_updates_state_and_show_support",
+      "description": "Scans CN weekly missions until stable fingerprint, sets session.show_support=true, and persists data/state.json.",
+      "initial_session": {
+        "current_lang": "cn",
+        "show_support": false
+      },
+      "frames": ["blank_720p", "blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 516,
+          "hit": true,
+          "all_results": [
+            { "text": "显示支援者组队画面", "box": [540, 200, 220, 32], "score": 0.97 },
+            { "text": "1/1", "box": [720, 255, 60, 24], "score": 0.95 },
+            { "text": "完成攻略3次地城", "box": [540, 340, 220, 32], "score": 0.96 },
+            { "text": "2/3", "box": [720, 395, 60, 24], "score": 0.94 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 516,
+          "hit": true,
+          "all_results": [
+            { "text": "显示支援者组队画面", "box": [540, 200, 220, 32], "score": 0.97 },
+            { "text": "1/1", "box": [720, 255, 60, 24], "score": 0.95 },
+            { "text": "完成攻略3次地城", "box": [540, 340, 220, 32], "score": 0.96 },
+            { "text": "2/3", "box": [720, 395, 60, 24], "score": 0.94 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "CheckWeeklyMissions.Record",
+          "custom_action_param": "",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "show_support": true,
+          "current_lang": "cn"
+        },
+        "weekly_missions": {
+          "显示支援者组队画面": { "current": 1, "target": 1, "completed": true },
+          "完成攻略3次地城": { "current": 2, "target": 3, "completed": false }
+        }
+      }
+    },
+    {
+      "id": "all_completed_en_marks_all_ten_completed",
+      "description": "AllCompleted mode marks all 10 EN weekly missions completed and sets show_support=true.",
+      "initial_session": {
+        "current_lang": "en",
+        "show_support": false
+      },
+      "steps": [
+        {
+          "node_name": "CheckWeeklyMissions.AllCompleted",
+          "custom_action_param": "{\"mode\":\"all_completed\"}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "show_support": true,
+          "current_lang": "en"
+        },
+        "weekly_missions": {
+          "Display the Change Support Member screen.": { "current": 1, "target": 1, "completed": true },
+          "Clear 9 weekly missions": { "current": 9, "target": 9, "completed": true }
+        }
+      }
+    }
+  ]
+}

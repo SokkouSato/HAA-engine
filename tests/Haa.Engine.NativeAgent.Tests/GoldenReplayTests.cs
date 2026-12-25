@@ -294,6 +294,9 @@ internal static class GoldenReplayTests
 
             foreach (var h in wave["handlers"]!.AsArray().OfType<JsonObject>())
             {
+                if (!string.Equals(h["schema"]?.GetValue<string>(), "wave1_action_golden.v1", StringComparison.Ordinal))
+                    continue;
+
                 var handlerName = h["name"]!.GetValue<string>();
                 var rel = h["fixture"]!.GetValue<string>();
                 var fullPath = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
@@ -313,6 +316,196 @@ internal static class GoldenReplayTests
 
         Assert.True(totalCases >= 18, $"Expected at least 18 Wave 1 golden action cases, ran {totalCases}.");
         return Task.CompletedTask;
+    }
+
+    public static Task TestWave2ActionGoldenFixturesAsync()
+    {
+        var repoRoot = FindRepoRoot();
+        var manifestPath = Path.Combine(repoRoot, "tests", "golden", "manifest.json");
+        var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+
+        var totalCases = 0;
+        foreach (var wave in manifest["waves"]!.AsArray().OfType<JsonObject>())
+        {
+            if (!string.Equals(wave["status"]?.GetValue<string>(), "active", StringComparison.Ordinal))
+                continue;
+
+            foreach (var h in wave["handlers"]!.AsArray().OfType<JsonObject>())
+            {
+                if (!string.Equals(h["schema"]?.GetValue<string>(), "wave2_action_golden.v1", StringComparison.Ordinal))
+                    continue;
+
+                var handlerName = h["name"]!.GetValue<string>();
+                var rel = h["fixture"]!.GetValue<string>();
+                var fullPath = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                var fixture = JsonNode.Parse(File.ReadAllText(fullPath))!.AsObject();
+
+                Assert.Equal("wave2_action_golden.v1", fixture["schema"]!.GetValue<string>());
+                Assert.Equal(handlerName, fixture["handler_name"]!.GetValue<string>());
+
+                foreach (var testCase in fixture["cases"]!.AsArray().OfType<JsonObject>())
+                {
+                    var caseId = testCase["id"]!.GetValue<string>();
+                    RunWave2ActionCase($"wave2/{handlerName}/{caseId}", handlerName, testCase);
+                    totalCases++;
+                }
+            }
+        }
+
+        Assert.True(totalCases >= 10, $"Expected at least 10 Wave 2A golden action cases, ran {totalCases}.");
+        return Task.CompletedTask;
+    }
+
+    private static void RunWave2ActionCase(string prefix, string handlerName, JsonObject testCase)
+    {
+        using var tmp = new TempDir();
+        SeedInitialState(tmp.Root, testCase["initial_state"] as JsonObject);
+        var sessions = new NativeSessionStore();
+        var sessionKey = testCase["session_key"]?.GetValue<string>() ?? $"wave2-{prefix}";
+        var sessionFile = Path.Combine(tmp.Root, "wave2.session.json");
+        sessions.BeginRun(sessionKey, sessionFile);
+
+        var store = new AtomicStateStore(tmp.Root);
+        var logs = new List<string>();
+        var now = ParseTimestamp(testCase["timestamp_utc"]?.GetValue<string>());
+        var guard = new NativeTimeoutGuard(() => now);
+
+        var session = sessions.GetOrCreate(sessionKey);
+        if (testCase["initial_session"] is JsonObject initSess)
+        {
+            ApplySessionOverrides(session, initSess);
+            sessions.Save(sessionKey);
+        }
+
+        var ctx = new ScriptedWave2ActionContext { SessionKey = sessionKey };
+        if (testCase["node_data"] is JsonObject ndObj)
+        {
+            foreach (var (k, v) in ndObj)
+            {
+                if (v is null) continue;
+                ctx.NodeData[k] = v is JsonValue jv && jv.GetValueKind() == JsonValueKind.String
+                    ? jv.GetValue<string>()
+                    : v.ToJsonString();
+            }
+        }
+        if (testCase["frames"] is JsonArray frameArr)
+        {
+            foreach (var f in frameArr)
+            {
+                if (f is JsonValue fv && fv.GetValueKind() == JsonValueKind.String)
+                    ctx.Frames.Add(ScriptedWave2ActionContext.CreateFrame(fv.GetValue<string>()));
+            }
+        }
+        if (testCase["recognition_responses"] is JsonArray recoArr)
+        {
+            foreach (var r in recoArr.OfType<JsonObject>())
+            {
+                var entry = r["entry"]!.GetValue<string>();
+                int? roiX = r["roi_x"] is JsonValue rxv && rxv.TryGetValue<int>(out var rx) ? rx : null;
+                var hit = r["hit"]?.GetValue<bool>() ?? false;
+                MaaRect? box = ParseRectOrNull(r["box"] as JsonArray);
+                var filtered = ParseOcrItems(r["results"] as JsonArray);
+                var all = ParseOcrItems(r["all_results"] as JsonArray);
+                var sticky = r["sticky"]?.GetValue<bool>() ?? false;
+                ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(entry, roiX, hit, box, filtered, all, sticky));
+            }
+        }
+
+        var action = CreateWave2Action(handlerName, sessions, store, guard, logs, now);
+        foreach (var step in testCase["steps"]!.AsArray().OfType<JsonObject>())
+        {
+            ctx.IsStopping = step["is_stopping"]?.GetValue<bool>() ?? false;
+            var ret = action.Run(ctx, BuildActionParam(step, handlerName));
+            Assert.Equal(step["expected_return"]!.GetValue<bool>(), ret, $"{prefix}: return mismatch.");
+        }
+
+        if (testCase["expected"] is JsonObject expected)
+        {
+            var finalSession = sessions.GetOrCreate(sessionKey);
+            if (expected["session"] is JsonObject expSess)
+            {
+                foreach (var (k, v) in expSess)
+                {
+                    switch (k)
+                    {
+                        case "show_support": Assert.Equal(v!.GetValue<bool>(), finalSession.ShowSupport, $"{prefix}: session.show_support"); break;
+                        case "current_lang": Assert.Equal(v!.GetValue<string>(), finalSession.CurrentLang, $"{prefix}: session.current_lang"); break;
+                        case "stage_ap_cost": Assert.Equal(v!.GetValue<int>(), finalSession.StageApCost, $"{prefix}: session.stage_ap_cost"); break;
+                        case "remaining_ap": Assert.Equal(v!.GetValue<int>(), finalSession.RemainingAp ?? -1, $"{prefix}: session.remaining_ap"); break;
+                        case "ap_upper_limit": Assert.Equal(v!.GetValue<int>(), finalSession.ApUpperLimit, $"{prefix}: session.ap_upper_limit"); break;
+                    }
+                }
+            }
+
+            if (expected["clicked_boxes"] is JsonArray expClicks)
+            {
+                Assert.Equal(expClicks.Count, ctx.ClickedBoxes.Count, $"{prefix}: clicked_boxes.Count");
+                for (var idx = 0; idx < expClicks.Count; idx++)
+                {
+                    var expRect = ParseRectOrNull(expClicks[idx] as JsonArray)!.Value;
+                    Assert.Equal(expRect, ctx.ClickedBoxes[idx], $"{prefix}: clicked_boxes[{idx}]");
+                }
+            }
+
+            if (expected["weekly_missions"] is JsonObject expMissions)
+            {
+                var actualMissions = store.ReadAppStateObject("weekly_missions");
+                Assert.NotNull(actualMissions, $"{prefix}: expected weekly_missions in data/state.json.");
+                foreach (var (mTitle, mVal) in expMissions)
+                {
+                    var expEntry = mVal!.AsObject();
+                    var actEntry = actualMissions![mTitle]?.AsObject();
+                    Assert.NotNull(actEntry, $"{prefix}: missing weekly mission '{mTitle}'.");
+                    Assert.Equal(expEntry["current"]!.GetValue<int>(), actEntry!["current"]!.GetValue<int>(), $"{prefix}: mission '{mTitle}'.current");
+                    Assert.Equal(expEntry["target"]!.GetValue<int>(), actEntry["target"]!.GetValue<int>(), $"{prefix}: mission '{mTitle}'.target");
+                    Assert.Equal(expEntry["completed"]!.GetValue<bool>(), actEntry["completed"]!.GetValue<bool>(), $"{prefix}: mission '{mTitle}'.completed");
+                }
+            }
+        }
+
+        sessions.EndRun(sessionKey);
+    }
+
+    private static IMaaCustomAction CreateWave2Action(
+        string handlerName,
+        NativeSessionStore sessions,
+        AtomicStateStore store,
+        NativeTimeoutGuard guard,
+        List<string> logs,
+        DateTimeOffset now) => handlerName switch
+    {
+        GoBackAction.HandlerName => new GoBackAction(guard, msg => logs.Add(msg)),
+        WeeklyMissionAction.HandlerName => new WeeklyMissionAction(sessions, store, guard, msg => logs.Add(msg)),
+        TeamSelectAction.HandlerName => new TeamSelectAction(guard, msg => logs.Add(msg)),
+        CloseTeamSelectAction.HandlerName => new CloseTeamSelectAction(guard),
+        QuestSelectAction.HandlerName => new QuestSelectAction(sessions, store, null, guard, () => now, msg => logs.Add(msg)),
+        _ => throw new InvalidOperationException($"Unsupported Wave 2 action: '{handlerName}'.")
+    };
+
+    private static MaaRect? ParseRectOrNull(JsonArray? arr)
+    {
+        if (arr is null || arr.Count < 4)
+            return null;
+        return new MaaRect(
+            arr[0]!.GetValue<int>(),
+            arr[1]!.GetValue<int>(),
+            arr[2]!.GetValue<int>(),
+            arr[3]!.GetValue<int>());
+    }
+
+    private static List<MaaOcrItem> ParseOcrItems(JsonArray? arr)
+    {
+        var list = new List<MaaOcrItem>();
+        if (arr is null)
+            return list;
+        foreach (var item in arr.OfType<JsonObject>())
+        {
+            var text = item["text"]?.GetValue<string>() ?? "";
+            var box = ParseRectOrNull(item["box"] as JsonArray) ?? default;
+            var score = item["score"]?.GetValue<double>() ?? 0.95;
+            list.Add(new MaaOcrItem(text, box, score));
+        }
+        return list;
     }
 
     private static void RunScoringOrFilteringEpisode(string id, JsonObject ep, JsonObject defaultArData, double tol)

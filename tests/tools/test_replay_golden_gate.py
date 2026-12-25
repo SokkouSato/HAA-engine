@@ -37,18 +37,23 @@ def _write_synthetic_legacy_repo(legacy_root: Path) -> None:
     utils_dir.mkdir(parents=True, exist_ok=True)
 
     handlers = {
-        "src/agent/custom/action/counter.py": "Counter",
-        "src/agent/custom/action/debug.py": "Debug",
-        "src/agent/custom/action/dungeon_fail.py": "DungeonFail",
-        "src/agent/utils/info_share.py": "InfoShareAction",
-        "src/agent/custom/action/missions_logic.py": "MissionLogic",
-        "src/agent/custom/action/resource_record.py": "ResourceRecord",
+        "src/agent/custom/action/counter.py": ["Counter"],
+        "src/agent/custom/action/debug.py": ["Debug"],
+        "src/agent/custom/action/dungeon_fail.py": ["DungeonFail"],
+        "src/agent/utils/info_share.py": ["InfoShareAction"],
+        "src/agent/custom/action/missions_logic.py": ["MissionLogic"],
+        "src/agent/custom/action/resource_record.py": ["ResourceRecord"],
+        "src/agent/custom/action/go_back.py": ["GoBack"],
+        "src/agent/custom/action/weekly_mission.py": ["WeeklyMission"],
+        "src/agent/custom/action/team_select.py": ["TeamSelect", "CloseTeamSelect"],
+        "src/agent/custom/action/quest_select.py": ["QuestSelect"],
     }
-    for rel, name in handlers.items():
-        (legacy_root / rel).write_text(
-            f'@AgentServer.custom_action("{name}")\nclass {name}:\n    pass\n',
-            encoding="utf-8",
+    for rel, names in handlers.items():
+        body = "".join(
+            f'@AgentServer.custom_action("{name}")\nclass {name}:\n    pass\n\n'
+            for name in names
         )
+        (legacy_root / rel).write_text(body, encoding="utf-8")
 
     # Provide a legacy support_rules.py delegating to the reference semantics.
     (utils_dir / "support_rules.py").write_text(
@@ -65,12 +70,17 @@ def test_real_repo_replay_and_wave1_gate_passes() -> None:
     assert ok, f"Replay gate failed: {errors}"
     assert errors == []
     assert summary["registered_handlers"] == [
+        "CloseTeamSelect",
         "Counter",
         "Debug",
         "DungeonFail",
+        "GoBack",
         "InfoShareAction",
         "MissionLogic",
+        "QuestSelect",
         "ResourceRecord",
+        "TeamSelect",
+        "WeeklyMission",
     ]
 
 
@@ -159,12 +169,17 @@ def test_capture_golden_manifest_against_synthetic_legacy_repo(tmp_path: Path) -
     assert manifest["legacy_repo"]["commit_sha"] == commit_sha
     assert manifest["legacy_repo"]["source"] == "legacy_checkout"
     assert set(manifest["legacy_repo"]["discovered_decorators"]) == {
+        "CloseTeamSelect",
         "Counter",
         "Debug",
         "DungeonFail",
+        "GoBack",
         "InfoShareAction",
         "MissionLogic",
+        "QuestSelect",
         "ResourceRecord",
+        "TeamSelect",
+        "WeeklyMission",
     }
 
     # Strict legacy gate must now pass against the synthetic legacy checkout.

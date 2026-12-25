@@ -81,6 +81,38 @@ public sealed class AtomicStateStore
         }
     }
 
+    public JsonObject? ReadAppStateObject(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+            return null;
+
+        lock (_fileLock)
+        {
+            var root = ReadRootUnsafe();
+            var section = root["HAA"] as JsonObject ?? root["MAH"] as JsonObject;
+            if (section is null)
+                return null;
+            return section[key] is JsonObject obj ? obj.DeepClone().AsObject() : null;
+        }
+    }
+
+    public bool WriteAppStateSection(string key, JsonNode value)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+            throw new ArgumentException("State key is required.", nameof(key));
+        ArgumentNullException.ThrowIfNull(value);
+
+        lock (_fileLock)
+        {
+            using var crossProcessLock = AcquireCrossProcessLock();
+            var root = ReadRootUnsafe();
+            var haaSection = GetOrCreateHaaSection(root);
+            haaSection[key] = value.DeepClone();
+            WriteAtomicUnsafe(root);
+            return true;
+        }
+    }
+
     public bool UpdateResources(HomepageResourceUpdate update, DateTimeOffset? nowUtc = null)
     {
         ArgumentNullException.ThrowIfNull(update);

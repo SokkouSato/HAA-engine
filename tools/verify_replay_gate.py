@@ -36,6 +36,8 @@ SUPPORT_RULES_SCHEMA = "rule_bc.v1.golden"
 SUPPORT_REPLAY_SCHEMA = "support_replay.v1"
 SUPPORT_REPLAY_JSONL_SCHEMA = "support_replay_dump.v1.jsonl"
 WAVE1_ACTION_SCHEMA = "wave1_action_golden.v1"
+WAVE2_ACTION_SCHEMA = "wave2_action_golden.v1"
+WAVE2_VALID_FRAMES = frozenset({"small", "homepage_yellow", "blank_720p"})
 
 SANITIZED_JSONL_CARD_FIELDS = frozenset(
     {
@@ -1567,6 +1569,42 @@ def verify_support_replay_jsonl(
     return errors
 
 
+def _verify_wave2_action_fixture(h_name: str, data: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    seen_case_ids: set[str] = set()
+    for case in data.get("cases", []):
+        cid = case.get("id", "<missing>")
+        if cid in seen_case_ids:
+            errors.append(f"wave2/{h_name}: duplicate case id {cid!r}")
+        seen_case_ids.add(cid)
+
+        frames = case.get("frames", [])
+        if not isinstance(frames, list):
+            errors.append(f"wave2/{h_name} case '{cid}': 'frames' must be a list")
+        else:
+            for f in frames:
+                if f not in WAVE2_VALID_FRAMES:
+                    errors.append(f"wave2/{h_name} case '{cid}': unknown frame preset {f!r}")
+
+        steps = case.get("steps")
+        if not isinstance(steps, list) or not steps:
+            errors.append(f"wave2/{h_name} case '{cid}': must contain non-empty 'steps'")
+            continue
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                errors.append(f"wave2/{h_name} case '{cid}' step[{idx}]: must be an object")
+                continue
+            if "expected_return" not in step or not isinstance(step["expected_return"], bool):
+                errors.append(f"wave2/{h_name} case '{cid}' step[{idx}]: missing boolean 'expected_return'")
+            if not isinstance(step.get("node_name"), str) or not step["node_name"].strip():
+                errors.append(f"wave2/{h_name} case '{cid}' step[{idx}]: missing 'node_name'")
+
+        if not isinstance(case.get("expected"), dict):
+            errors.append(f"wave2/{h_name} case '{cid}': missing 'expected' object")
+
+    return errors
+
+
 def verify_wave1_action_fixtures(repo_root: Path, manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     for wave in manifest.get("waves", []):
@@ -1576,6 +1614,13 @@ def verify_wave1_action_fixtures(repo_root: Path, manifest: dict[str, Any]) -> l
             h_name = handler["name"]
             fpath = (repo_root / handler["fixture"]).resolve()
             data = json.loads(fpath.read_text(encoding="utf-8"))
+            schema = data.get("schema")
+            if schema == WAVE2_ACTION_SCHEMA:
+                errors.extend(_verify_wave2_action_fixture(h_name, data))
+                continue
+            if schema != WAVE1_ACTION_SCHEMA:
+                errors.append(f"Handler {h_name!r} fixture has unsupported schema {schema!r}")
+                continue
             for case in data.get("cases", []):
                 cid = case["id"]
                 env = RefActionEnv(

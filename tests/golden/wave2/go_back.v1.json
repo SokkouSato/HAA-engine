@@ -1,0 +1,93 @@
+{
+  "schema": "wave2_action_golden.v1",
+  "wave": "wave2",
+  "handler_name": "GoBack",
+  "legacy_source": "src/agent/custom/action/go_back.py",
+  "cases": [
+    {
+      "id": "homepage_yellow_icon_stops_immediately_without_click",
+      "description": "Real 720p frame with yellow homepage icon succeeds immediately without clicking announcement banner.",
+      "frames": ["homepage_yellow"],
+      "steps": [
+        {
+          "node_name": "Global.GoBackToHomePage",
+          "custom_action_param": "\"返回\"",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": []
+      }
+    },
+    {
+      "id": "synthetic_back_click_then_succeeds",
+      "description": "Synthetic frame sees valid Back button in top-left ROI, clicks it, then sees no Back/LOADING and succeeds.",
+      "frames": ["small", "small"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 4,
+          "hit": true,
+          "results": [
+            { "text": "返回", "box": [20, 20, 80, 40], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 4,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 9,
+          "hit": false,
+          "results": []
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.GoBackToHomePage",
+          "custom_action_param": "[\"返回\", \"BACK\"]",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [[20, 20, 80, 40]]
+      }
+    },
+    {
+      "id": "defeat_prompt_clicks_safe_retreat_never_revive",
+      "description": "On real 720p defeat modal, GoBack clicks safe Retreat button and reaches homepage on next frame.",
+      "frames": ["blank_720p", "homepage_yellow"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 120,
+          "hit": true,
+          "results": [
+            { "text": "全队已被打倒", "box": [400, 150, 220, 50], "score": 0.95 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 160,
+          "hit": true,
+          "results": [
+            { "text": "撤退", "box": [320, 480, 140, 50], "score": 0.94 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.GoBackToHomePage",
+          "custom_action_param": "\"返回\"",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [[320, 480, 140, 50]]
+      }
+    }
+  ]
+}

@@ -214,6 +214,12 @@ public static class Program
             ("SupportRuleVm (rule_bc.v1): passes all golden score & filter cases with zero-alloc hot loop", TestSupportRuleVmGoldenAsync),
             ("GoldenReplay (support_replay.v1): passes scoring, filtering, OCR fallback, and action trace episodes", GoldenReplayTests.TestSupportReplayV1GoldenAsync),
             ("GoldenParity (wave1_action_golden.v1): passes all six Wave 1 native action golden fixtures", GoldenReplayTests.TestWave1ActionGoldenFixturesAsync),
+            ("GoldenParity (wave2_action_golden.v1): passes all five Wave 2A native action golden fixtures", GoldenReplayTests.TestWave2ActionGoldenFixturesAsync),
+            ("Wave2A: GoBack homepage pixel check, announcement filter, revive guard, TOCTOU, and modal recovery", Wave2ActionTests.TestGoBackActionAsync),
+            ("Wave2A: WeeklyMission JP/TW/CN scan, cross-language progress migration, and atomic state persistence", Wave2ActionTests.TestWeeklyMissionActionAsync),
+            ("Wave2A: TeamSelect and CloseTeamSelect scroll direction, stall guard, RANK abort, and modal close", Wave2ActionTests.TestTeamSelectAndCloseActionsAsync),
+            ("Wave2A: QuestSelect bracket variants, split-row merge, AP cost extraction, and consume_ap budget guard", Wave2ActionTests.TestQuestSelectActionAsync),
+            ("Wave2A: Wave2NativeAgentModule registered in NativeAgentCatalog.Default (auto/wave1/wave2)", Wave2ActionTests.TestWave2ModuleRegistrationAndCatalogAsync),
             ("Wave0: MaaCustomHandlerRegistry GCHandle lifecycle, rollback on failure, and C-ABI callback pointers", TestCustomHandlerRegistryLifecycleAsync),
             ("Wave0: MaaExecutionBackend registers native handlers and injects HAA_AGENT_SKIP_HANDLERS", TestSkipHandlersEnvPropagationAsync),
             ("CLI/Diagnostics: --native-handlers auto|none|<csv> wiring in haa doctor and haa_diagnose_inspect", TestCliAndDoctorNativeHandlersAsync)
@@ -623,8 +629,8 @@ public static class Program
     {
         using var tmp = new TempDir();
         var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(6, reg.Count);
-        Assert.Equal("Counter,Debug,DungeonFail,InfoShareAction,MissionLogic,ResourceRecord", reg.BuildSkipHandlersEnvValue());
+        Assert.Equal(11, reg.Count);
+        Assert.Equal("CloseTeamSelect,Counter,Debug,DungeonFail,GoBack,InfoShareAction,MissionLogic,QuestSelect,ResourceRecord,TeamSelect,WeeklyMission", reg.BuildSkipHandlersEnvValue());
 
         var actionPtr = MaaCustomHandlerRegistry.GetActionCallbackPointer();
         var recoPtr = MaaCustomHandlerRegistry.GetRecognitionCallbackPointer();
@@ -641,9 +647,9 @@ public static class Program
             registerRecognition: (_, _, _, _) => true,
             unregisterRecognition: (_, _) => true);
 
-        Assert.Equal(6, binding.RegisteredActionCount);
-        Assert.Equal(6, binding.ActivePinCount);
-        Assert.Equal(6, registered.Count);
+        Assert.Equal(11, binding.RegisteredActionCount);
+        Assert.Equal(11, binding.ActivePinCount);
+        Assert.Equal(11, registered.Count);
         Assert.True(registered.All(r => r.Cb == actionPtr && r.Arg != nint.Zero));
 
         // Verify all GCHandles are alive before Dispose
@@ -654,9 +660,9 @@ public static class Program
         binding.Dispose();
         Assert.True(binding.IsDisposed);
         Assert.Equal(0, binding.ActivePinCount);
-        Assert.Equal(6, unregistered.Count);
+        Assert.Equal(11, unregistered.Count);
         binding.Dispose(); // idempotent second call must not throw
-        Assert.Equal(6, unregistered.Count);
+        Assert.Equal(11, unregistered.Count);
 
         // Rollback test: if 3rd registration fails, first 2 GCHandles MUST be unregistered & freed
         var failUnreg = new List<string>();
@@ -730,7 +736,7 @@ public static class Program
         // Mode parser checks
         var (mAuto, listAuto) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("auto");
         Assert.Equal("auto", mAuto);
-        Assert.Equal(6, listAuto.Count);
+        Assert.Equal(11, listAuto.Count);
 
         var (mNone, listNone) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("none");
         Assert.Equal("none", mNone);
