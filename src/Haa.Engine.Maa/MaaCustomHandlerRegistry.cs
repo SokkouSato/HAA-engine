@@ -1,0 +1,442 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace Haa.Engine.Maa;
+
+/// <summary>
+/// Tracks live native registrations and GCHandle pins for custom handlers bound to a MaaResource.
+/// Disposing unregisters handlers from MaaResource (if still alive) and frees every GCHandle cleanly.
+/// </summary>
+public sealed class MaaNativeCustomHandlerBinding : IDisposable
+{
+    private readonly object _lock = new();
+    private readonly nint _resourceHandle;
+    private readonly List<(string Name, GCHandle Pin)> _actionPins;
+    private readonly List<(string Name, GCHandle Pin)> _recognitionPins;
+    private readonly Func<nint, string, bool> _unregisterAction;
+    private readonly Func<nint, string, bool> _unregisterRecognition;
+    private bool _disposed;
+
+    internal MaaNativeCustomHandlerBinding(
+        nint resourceHandle,
+        List<(string Name, GCHandle Pin)> actionPins,
+        List<(string Name, GCHandle Pin)> recognitionPins,
+        Func<nint, string, bool> unregisterAction,
+        Func<nint, string, bool> unregisterRecognition)
+    {
+        _resourceHandle = resourceHandle;
+        _actionPins = actionPins;
+        _recognitionPins = recognitionPins;
+        _unregisterAction = unregisterAction;
+        _unregisterRecognition = unregisterRecognition;
+    }
+
+    public int RegisteredActionCount
+    {
+        get
+        {
+            lock (_lock)
+                return _disposed ? 0 : _actionPins.Count;
+        }
+    }
+
+    public int RegisteredRecognitionCount
+    {
+        get
+        {
+            lock (_lock)
+                return _disposed ? 0 : _recognitionPins.Count;
+        }
+    }
+
+    public int ActivePinCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                var count = 0;
+                foreach (var (_, pin) in _actionPins)
+                    if (pin.IsAllocated) count++;
+                foreach (var (_, pin) in _recognitionPins)
+                    if (pin.IsAllocated) count++;
+                return count;
+            }
+        }
+    }
+
+    public bool IsDisposed
+    {
+        get
+        {
+            lock (_lock)
+                return _disposed;
+        }
+    }
+
+    public void Dispose()
+    {
+        List<(string Name, GCHandle Pin)> actions;
+        List<(string Name, GCHandle Pin)> recognitions;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            actions = [.. _actionPins];
+            recognitions = [.. _recognitionPins];
+            _actionPins.Clear();
+            _recognitionPins.Clear();
+        }
+
+        foreach (var (name, pin) in actions)
+        {
+            if (_resourceHandle != nint.Zero)
+            {
+                try { _unregisterAction(_resourceHandle, name); } catch { }
+            }
+            if (pin.IsAllocated)
+                pin.Free();
+        }
+
+        foreach (var (name, pin) in recognitions)
+        {
+            if (_resourceHandle != nint.Zero)
+            {
+                try { _unregisterRecognition(_resourceHandle, name); } catch { }
+            }
+            if (pin.IsAllocated)
+                pin.Free();
+        }
+    }
+}
+
+/// <summary>
+/// In-process NativeAOT-safe registry for MaaFramework custom actions and custom recognizers.
+/// Supports:
+/// - [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])] registration onto MaaResource
+/// - Safe GCHandle pin lifetime tracking and teardown cleanup (zero leaks)
+/// - HAA_AGENT_SKIP_HANDLERS generation for dual-track Strangler-Fig coexistence with Python AgentServer
+/// </summary>
+public sealed class MaaCustomHandlerRegistry
+{
+    internal sealed class ActionSlot(IMaaCustomAction action)
+    {
+        public IMaaCustomAction Action { get; } = action;
+    }
+
+    internal sealed class RecognitionSlot(IMaaCustomRecognizer recognizer)
+    {
+        public IMaaCustomRecognizer Recognizer { get; } = recognizer;
+    }
+
+    private readonly object _lock = new();
+    private readonly Dictionary<string, IMaaCustomAction> _actions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IMaaCustomRecognizer> _recognizers = new(StringComparer.Ordinal);
+
+    public int Count
+    {
+        get
+        {
+            lock (_lock)
+                return _actions.Count + _recognizers.Count;
+        }
+    }
+
+    public IReadOnlyList<string> RegisteredActionNames
+    {
+        get
+        {
+            lock (_lock)
+                return [.. _actions.Keys.OrderBy(k => k, StringComparer.Ordinal)];
+        }
+    }
+
+    public IReadOnlyList<string> RegisteredRecognitionNames
+    {
+        get
+        {
+            lock (_lock)
+                return [.. _recognizers.Keys.OrderBy(k => k, StringComparer.Ordinal)];
+        }
+    }
+
+    public IReadOnlyList<string> AllRegisteredNames
+    {
+        get
+        {
+            lock (_lock)
+            {
+                var set = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var k in _actions.Keys) set.Add(k);
+                foreach (var k in _recognizers.Keys) set.Add(k);
+                return [.. set];
+            }
+        }
+    }
+
+    public void RegisterAction(IMaaCustomAction action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        if (string.IsNullOrWhiteSpace(action.Name))
+            throw new ArgumentException("Custom action name must be non-empty.", nameof(action));
+        lock (_lock)
+            _actions[action.Name.Trim()] = action;
+    }
+
+    public void RegisterRecognition(IMaaCustomRecognizer recognizer)
+    {
+        ArgumentNullException.ThrowIfNull(recognizer);
+        if (string.IsNullOrWhiteSpace(recognizer.Name))
+            throw new ArgumentException("Custom recognizer name must be non-empty.", nameof(recognizer));
+        lock (_lock)
+            _recognizers[recognizer.Name.Trim()] = recognizer;
+    }
+
+    public bool TryGetAction(string name, out IMaaCustomAction? action)
+    {
+        lock (_lock)
+            return _actions.TryGetValue(name, out action);
+    }
+
+    public bool TryGetRecognition(string name, out IMaaCustomRecognizer? recognizer)
+    {
+        lock (_lock)
+            return _recognizers.TryGetValue(name, out recognizer);
+    }
+
+    public bool UnregisterAction(string name)
+    {
+        lock (_lock)
+            return _actions.Remove(name);
+    }
+
+    public bool UnregisterRecognition(string name)
+    {
+        lock (_lock)
+            return _recognizers.Remove(name);
+    }
+
+    public void Clear()
+    {
+        lock (_lock)
+        {
+            _actions.Clear();
+            _recognizers.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Builds the comma-separated value for HAA_AGENT_SKIP_HANDLERS so the legacy Python AgentServer
+    /// skips handlers already registered in-process by this registry.
+    /// </summary>
+    public string BuildSkipHandlersEnvValue()
+    {
+        var names = AllRegisteredNames;
+        return names.Count == 0 ? "" : string.Join(",", names);
+    }
+
+    /// <summary>
+    /// Attaches all currently registered actions and recognizers to a native MaaResource* handle.
+    /// The returned binding owns all GCHandle pins and MUST be disposed before MaaResourceDestroy.
+    /// </summary>
+    public MaaNativeCustomHandlerBinding AttachToResource(nint resourceHandle)
+        => AttachToResource(
+            resourceHandle,
+            static (res, name, cb, arg) => MaaNativeInterop.MaaResourceRegisterCustomAction(res, name, cb, arg) != 0,
+            static (res, name) => MaaNativeInterop.MaaResourceUnregisterCustomAction(res, name) != 0,
+            static (res, name, cb, arg) => MaaNativeInterop.MaaResourceRegisterCustomRecognition(res, name, cb, arg) != 0,
+            static (res, name) => MaaNativeInterop.MaaResourceUnregisterCustomRecognition(res, name) != 0);
+
+    public MaaNativeCustomHandlerBinding AttachToResource(
+        nint resourceHandle,
+        Func<nint, string, nint, nint, bool> registerAction,
+        Func<nint, string, bool> unregisterAction,
+        Func<nint, string, nint, nint, bool> registerRecognition,
+        Func<nint, string, bool> unregisterRecognition)
+    {
+        if (resourceHandle == nint.Zero)
+            throw new ArgumentException("MaaResource handle must be non-zero.", nameof(resourceHandle));
+        ArgumentNullException.ThrowIfNull(registerAction);
+        ArgumentNullException.ThrowIfNull(unregisterAction);
+        ArgumentNullException.ThrowIfNull(registerRecognition);
+        ArgumentNullException.ThrowIfNull(unregisterRecognition);
+
+        KeyValuePair<string, IMaaCustomAction>[] actionsSnapshot;
+        KeyValuePair<string, IMaaCustomRecognizer>[] recognizersSnapshot;
+        lock (_lock)
+        {
+            actionsSnapshot = [.. _actions];
+            recognizersSnapshot = [.. _recognizers];
+        }
+
+        var actionPins = new List<(string Name, GCHandle Pin)>(actionsSnapshot.Length);
+        var recognitionPins = new List<(string Name, GCHandle Pin)>(recognizersSnapshot.Length);
+
+        try
+        {
+            var actionCbPtr = GetActionCallbackPointer();
+            foreach (var (name, action) in actionsSnapshot)
+            {
+                var pin = GCHandle.Alloc(new ActionSlot(action), GCHandleType.Normal);
+                var ok = false;
+                try
+                {
+                    ok = registerAction(resourceHandle, name, actionCbPtr, GCHandle.ToIntPtr(pin));
+                }
+                finally
+                {
+                    if (!ok && pin.IsAllocated)
+                        pin.Free();
+                }
+
+                if (!ok)
+                    throw new InvalidOperationException($"MaaResourceRegisterCustomAction failed for '{name}'.");
+
+                actionPins.Add((name, pin));
+            }
+
+            var recoCbPtr = GetRecognitionCallbackPointer();
+            foreach (var (name, recognizer) in recognizersSnapshot)
+            {
+                var pin = GCHandle.Alloc(new RecognitionSlot(recognizer), GCHandleType.Normal);
+                var ok = false;
+                try
+                {
+                    ok = registerRecognition(resourceHandle, name, recoCbPtr, GCHandle.ToIntPtr(pin));
+                }
+                finally
+                {
+                    if (!ok && pin.IsAllocated)
+                        pin.Free();
+                }
+
+                if (!ok)
+                    throw new InvalidOperationException($"MaaResourceRegisterCustomRecognition failed for '{name}'.");
+
+                recognitionPins.Add((name, pin));
+            }
+
+            return new MaaNativeCustomHandlerBinding(
+                resourceHandle,
+                actionPins,
+                recognitionPins,
+                unregisterAction,
+                unregisterRecognition);
+        }
+        catch
+        {
+            foreach (var (name, pin) in actionPins)
+            {
+                try { unregisterAction(resourceHandle, name); } catch { }
+                if (pin.IsAllocated) pin.Free();
+            }
+            foreach (var (name, pin) in recognitionPins)
+            {
+                try { unregisterRecognition(resourceHandle, name); } catch { }
+                if (pin.IsAllocated) pin.Free();
+            }
+            throw;
+        }
+    }
+
+    public static unsafe nint GetActionCallbackPointer()
+    {
+        delegate* unmanaged[Cdecl]<nint, long, nint, nint, nint, long, nint, nint, byte> ptr = &OnNativeCustomAction;
+        return (nint)ptr;
+    }
+
+    public static unsafe nint GetRecognitionCallbackPointer()
+    {
+        delegate* unmanaged[Cdecl]<nint, long, nint, nint, nint, nint, nint, nint, nint, nint, byte> ptr = &OnNativeCustomRecognition;
+        return (nint)ptr;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static byte OnNativeCustomAction(
+        nint contextHandle,
+        long taskId,
+        nint nodeNameUtf8,
+        nint customActionNameUtf8,
+        nint customActionParamUtf8,
+        long recoId,
+        nint boxRectHandle,
+        nint transArg)
+    {
+        try
+        {
+            if (contextHandle == nint.Zero || transArg == nint.Zero)
+                return 0;
+
+            var pin = GCHandle.FromIntPtr(transArg);
+            if (!pin.IsAllocated || pin.Target is not ActionSlot slot)
+                return 0;
+
+            var context = new NativeMaaActionContext(contextHandle);
+            var nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
+            var actionName = customActionNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customActionNameUtf8) ?? "" : slot.Action.Name;
+            var actionParam = customActionParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customActionParamUtf8) ?? "" : "";
+            var box = boxRectHandle != nint.Zero ? MaaNativeInterop.ReadRect(boxRectHandle) : default;
+            var recoDetail = recoId != 0 ? context.GetRecognitionDetail(recoId) : null;
+
+            var param = new MaaActionParam(taskId, nodeName, actionName, actionParam, recoId, box, recoDetail);
+            return slot.Action.Run(context, param) ? (byte)1 : (byte)0;
+        }
+        catch
+        {
+            // Never let managed exceptions cross unmanaged C-ABI boundary.
+            return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static byte OnNativeCustomRecognition(
+        nint contextHandle,
+        long taskId,
+        nint nodeNameUtf8,
+        nint customRecoNameUtf8,
+        nint customRecoParamUtf8,
+        nint imageBufferHandle,
+        nint roiRectHandle,
+        nint transArg,
+        nint outBoxRectHandle,
+        nint outDetailStringBuffer)
+    {
+        try
+        {
+            if (contextHandle == nint.Zero || transArg == nint.Zero)
+                return 0;
+
+            var pin = GCHandle.FromIntPtr(transArg);
+            if (!pin.IsAllocated || pin.Target is not RecognitionSlot slot)
+                return 0;
+
+            var frame = NativeMaaActionContext.CopyImageBuffer(imageBufferHandle);
+            if (frame is null)
+                return 0;
+
+            var context = new NativeMaaActionContext(contextHandle);
+            var nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
+            var recoName = customRecoNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoNameUtf8) ?? "" : slot.Recognizer.Name;
+            var recoParam = customRecoParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoParamUtf8) ?? "" : "";
+            var roi = roiRectHandle != nint.Zero ? MaaNativeInterop.ReadRect(roiRectHandle) : default;
+
+            var result = slot.Recognizer.Analyze(
+                context,
+                new MaaRecognitionParam(taskId, nodeName, recoName, recoParam, frame, roi));
+
+            if (outDetailStringBuffer != nint.Zero && !string.IsNullOrEmpty(result.DetailJson))
+                MaaNativeInterop.MaaStringBufferSet(outDetailStringBuffer, result.DetailJson);
+
+            if (result.Matched && outBoxRectHandle != nint.Zero)
+                MaaNativeInterop.WriteRect(outBoxRectHandle, result.Box);
+
+            return result.Matched ? (byte)1 : (byte)0;
+        }
+        catch
+        {
+            // Never let managed exceptions cross unmanaged C-ABI boundary.
+            return 0;
+        }
+    }
+}

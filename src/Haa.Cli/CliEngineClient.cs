@@ -2,6 +2,7 @@ using Haa.Engine;
 using Haa.Engine.Abstractions;
 using Haa.Engine.Ipc;
 using Haa.Engine.Maa;
+using Haa.Engine.NativeAgent;
 
 namespace Haa.Cli;
 
@@ -65,6 +66,9 @@ public sealed class CliEngineClient : IAsyncDisposable
     {
         var fullRoot = Path.GetFullPath(rootDirectory);
         var normalizedBackend = NormalizeBackendMode(backendMode);
+        var (normalizedNativeMode, _) = Wave1NativeAgentRegistration.ParseNativeHandlersMode(maaOptions?.NativeHandlersMode);
+        var nativeRegistry = Wave1NativeAgentRegistration.CreateRegistry(fullRoot, normalizedNativeMode);
+        var nativeDiagCheck = Wave1NativeAgentRegistration.BuildDiagnosticCheck(nativeRegistry, normalizedNativeMode, fullRoot);
 
         if (string.Equals(normalizedBackend, "maa", StringComparison.Ordinal))
         {
@@ -74,21 +78,30 @@ public sealed class CliEngineClient : IAsyncDisposable
 
             var resolvedMaaOptions = (maaOptions ?? new MaaBackendOptions()) with
             {
-                AssetsDirectory = maaOptions?.AssetsDirectory ?? effectiveAssets
+                AssetsDirectory = maaOptions?.AssetsDirectory ?? effectiveAssets,
+                NativeHandlersMode = normalizedNativeMode
             };
 
             var adbDevices = new AdbDeviceProvider(new AdbDeviceProviderOptions(
                 ConfiguredAdbPath: resolvedMaaOptions.AdbPath));
             var maaBackend = new MaaExecutionBackend(
                 options: resolvedMaaOptions,
-                deviceProvider: adbDevices);
+                deviceProvider: adbDevices,
+                customHandlers: nativeRegistry);
 
             return new EngineRuntime(
                 fullRoot,
                 effectiveAssets,
                 backend: maaBackend,
                 deviceProvider: adbDevices,
-                diagnosticProbeAsync: ct => MaaDiagnosticsProvider.ProbeChecksAsync(resolvedMaaOptions, fullRoot, cancellationToken: ct));
+                diagnosticProbeAsync: async ct =>
+                {
+                    var maaChecks = await MaaDiagnosticsProvider.ProbeChecksAsync(resolvedMaaOptions, fullRoot, cancellationToken: ct).ConfigureAwait(false);
+                    var all = new List<DiagnosticCheck>(maaChecks.Count + 1);
+                    all.AddRange(maaChecks);
+                    all.Add(nativeDiagCheck);
+                    return all;
+                });
         }
 
         DeviceService? deviceService = null;
@@ -101,7 +114,29 @@ public sealed class CliEngineClient : IAsyncDisposable
             ]);
         }
 
-        return new EngineRuntime(fullRoot, assetsDirectory, deviceProvider: deviceService);
+        var effectiveDevices = (IDeviceProvider?)deviceService ?? new DeviceService();
+        return new EngineRuntime(
+            fullRoot,
+            assetsDirectory,
+            deviceProvider: effectiveDevices,
+            diagnosticProbeAsync: async ct =>
+            {
+                var checks = new List<DiagnosticCheck>(2);
+                var discovered = await effectiveDevices.DiscoverAsync(ct).ConfigureAwait(false);
+                var onlineCount = discovered.Devices.Count(d => d.Online);
+                checks.Add(new DiagnosticCheck(
+                    Id: "device.discovery",
+                    Category: "device",
+                    Status: onlineCount > 0 ? "ok" : "info",
+                    Message: onlineCount > 0
+                        ? $"Detected {onlineCount} online device(s) ({discovered.Devices.Count} total)."
+                        : $"No online devices detected ({discovered.Devices.Count} total).",
+                    Detail: onlineCount > 0
+                        ? string.Join(", ", discovered.Devices.Where(d => d.Online).Select(d => d.DeviceId))
+                        : null));
+                checks.Add(nativeDiagCheck);
+                return checks;
+            });
     }
 
     public static string NormalizeBackendMode(string? raw)

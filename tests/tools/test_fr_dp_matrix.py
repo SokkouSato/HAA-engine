@@ -164,6 +164,23 @@ def test_core_decoupled_from_planner_and_maa() -> None:
     assert engine_pkgs == []
     assert "src/Haa.Engine.Planner/Haa.Engine.Planner.csproj" not in engine_refs
     assert "src/Haa.Engine.Maa/Haa.Engine.Maa.csproj" not in engine_refs
+    assert "src/Haa.Engine.NativeAgent/Haa.Engine.NativeAgent.csproj" not in engine_refs
+
+    maa_refs, maa_pkgs = gate.parse_csproj(
+        REPO_ROOT / "src" / "Haa.Engine.Maa" / "Haa.Engine.Maa.csproj", REPO_ROOT
+    )
+    assert "src/Haa.Engine.NativeAgent/Haa.Engine.NativeAgent.csproj" not in maa_refs
+    assert maa_pkgs == []
+
+    native_refs, native_pkgs = gate.parse_csproj(
+        REPO_ROOT / "src" / "Haa.Engine.NativeAgent" / "Haa.Engine.NativeAgent.csproj", REPO_ROOT
+    )
+    assert native_refs == {
+        "src/Haa.Engine.Abstractions/Haa.Engine.Abstractions.csproj",
+        "src/Haa.Engine/Haa.Engine.csproj",
+        "src/Haa.Engine.Maa/Haa.Engine.Maa.csproj",
+    }
+    assert native_pkgs == []
 
     planner_refs, planner_pkgs = gate.parse_csproj(
         REPO_ROOT / "src" / "Haa.Engine.Planner" / "Haa.Engine.Planner.csproj", REPO_ROOT
@@ -175,6 +192,7 @@ def test_core_decoupled_from_planner_and_maa() -> None:
         REPO_ROOT / "src" / "Haa.Cli" / "Haa.Cli.csproj", REPO_ROOT
     )
     assert "src/Haa.Engine.Planner/Haa.Engine.Planner.csproj" in cli_refs
+    assert "src/Haa.Engine.NativeAgent/Haa.Engine.NativeAgent.csproj" in cli_refs
     assert cli_pkgs == []
 
 

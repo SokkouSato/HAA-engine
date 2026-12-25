@@ -30,6 +30,7 @@
     <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
     <ProjectReference Include="..\Haa.Engine.Ipc\Haa.Engine.Ipc.csproj" />
     <ProjectReference Include="..\Haa.Engine.Maa\Haa.Engine.Maa.csproj" />
+    <ProjectReference Include="..\Haa.Engine.NativeAgent\Haa.Engine.NativeAgent.csproj" />
     <ProjectReference Include="..\Haa.Engine.Planner\Haa.Engine.Planner.csproj" />
   </ItemGroup>
 </Project>

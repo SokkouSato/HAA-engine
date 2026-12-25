@@ -1,0 +1,423 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using Haa.Engine.Maa;
+
+namespace Haa.Engine.NativeAgent;
+
+public readonly record struct TinyOcrCrop(
+    byte[] Buffer,
+    int OffsetBytes,
+    int Height,
+    int Width,
+    int Stride);
+
+public readonly record struct TinyOcrItemResult(string Text, float Confidence);
+
+public interface ITinyOcrEngine : IDisposable
+{
+    bool IsAvailable { get; }
+    string StatusDetail { get; }
+    IReadOnlyList<TinyOcrItemResult> RecognizeBatchBgr(
+        IReadOnlyList<TinyOcrCrop> crops,
+        int targetWidth = 160,
+        bool digitOnly = false);
+}
+
+public sealed record TinyOcrAssetPaths(
+    bool Found,
+    string? DllPath,
+    string? WeightsPath,
+    string? KeysPath,
+    IReadOnlyList<string> SearchedDirectories);
+
+/// <summary>
+/// Direct NativeAOT-safe P/Invoke bridge to haa_ocr_tiny.dll (PP-OCRv6 Tiny AVX2+FMA+F16C)
+/// using NativeLibrary.TryLoad + TryGetExport with graceful fallback when DLL, model weights,
+/// keys, or CPU AVX2+FMA+F16C instructions are unavailable.
+/// </summary>
+public sealed class TinyOcrBridge : ITinyOcrEngine
+{
+    public const string DllFileName = "haa_ocr_tiny.dll";
+    public const string WeightsFileName = "rec_v6_tiny.f16.bin";
+    public const string KeysFileName = "keys_v6_tiny.txt";
+    public const int RcOk = 0;
+    public const int RcRejected = 1;
+    public const int RcUnsupportedCpu = -2;
+    public const int MaxBatch = 16;
+    public const int MaxWidth = 4096;
+
+    private readonly object _lock = new();
+    private nint _libHandle;
+    private nint _engineHandle;
+    private string[] _vocab = [];
+    private unsafe delegate* unmanaged[Cdecl]<int> _fnCpuSupported;
+    private unsafe delegate* unmanaged[Cdecl]<nint, int, int*, nint> _fnCreate;
+    private unsafe delegate* unmanaged[Cdecl]<nint, int, nint*, int*, int*, int*, int*, uint, int*, float*, int*, int> _fnRunBatchEx;
+    private unsafe delegate* unmanaged[Cdecl]<nint, int, nint*, int*, int*, int*, int, int, int*, float*, int*, int> _fnRunBatch;
+    private unsafe delegate* unmanaged[Cdecl]<nint, void> _fnDestroy;
+    private bool _disposed;
+
+    public bool IsAvailable { get; }
+    public string StatusDetail { get; }
+    public TinyOcrAssetPaths AssetPaths { get; }
+
+    public TinyOcrBridge(string workspaceRoot, string? explicitDirectory = null, int maxWidth = 256)
+    {
+        AssetPaths = ResolveAssetPaths(workspaceRoot, explicitDirectory);
+        if (!AssetPaths.Found || AssetPaths.DllPath is null || AssetPaths.WeightsPath is null || AssetPaths.KeysPath is null)
+        {
+            IsAvailable = false;
+            StatusDetail = $"TinyOCR assets not found (searched: {string.Join("; ", AssetPaths.SearchedDirectories)}).";
+            return;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            IsAvailable = false;
+            StatusDetail = "haa_ocr_tiny.dll is Windows-only; falling back to pipeline OCR.";
+            return;
+        }
+
+        try
+        {
+            if (!NativeLibrary.TryLoad(AssetPaths.DllPath, out _libHandle))
+            {
+                IsAvailable = false;
+                StatusDetail = $"NativeLibrary.TryLoad failed for '{AssetPaths.DllPath}'.";
+                return;
+            }
+
+            if (!TryBindExports(_libHandle, out var exportError))
+            {
+                ReleaseNativeHandles();
+                IsAvailable = false;
+                StatusDetail = exportError;
+                return;
+            }
+
+            unsafe
+            {
+                if (_fnCpuSupported() == 0)
+                {
+                    ReleaseNativeHandles();
+                    IsAvailable = false;
+                    StatusDetail = "CPU lacks required AVX2+FMA+F16C support for haa_ocr_tiny.dll.";
+                    return;
+                }
+
+                var weightBytes = Encoding.UTF8.GetBytes(AssetPaths.WeightsPath + "\0");
+                int err = 0;
+                fixed (byte* wp = weightBytes)
+                {
+                    _engineHandle = _fnCreate((nint)wp, Math.Clamp(maxWidth, 96, MaxWidth), &err);
+                }
+
+                if (_engineHandle == nint.Zero)
+                {
+                    ReleaseNativeHandles();
+                    IsAvailable = false;
+                    StatusDetail = $"tiny_create failed with rc={err}.";
+                    return;
+                }
+            }
+
+            var lines = File.ReadAllLines(AssetPaths.KeysPath, new UTF8Encoding(false));
+            _vocab = new string[lines.Length + 2];
+            _vocab[0] = "";
+            for (var i = 0; i < lines.Length; i++)
+                _vocab[i + 1] = lines[i];
+            _vocab[^1] = " ";
+
+            IsAvailable = true;
+            StatusDetail = $"Loaded {AssetPaths.DllPath} (vocab={_vocab.Length}).";
+        }
+        catch (Exception ex)
+        {
+            ReleaseNativeHandles();
+            IsAvailable = false;
+            StatusDetail = $"TinyOCR initialization failed: {ex.Message}";
+        }
+    }
+
+    public static TinyOcrAssetPaths ResolveAssetPaths(string? workspaceRoot, string? explicitDirectory = null)
+    {
+        var dirs = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p))
+                return;
+            try
+            {
+                var full = Path.GetFullPath(p.Trim());
+                if (seen.Add(full))
+                    dirs.Add(full);
+            }
+            catch
+            {
+                // Ignore invalid path strings.
+            }
+        }
+
+        Add(explicitDirectory);
+        Add(Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR"));
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+        {
+            Add(Path.Combine(workspaceRoot, "assets", "model", "ocr_tiny"));
+            Add(Path.Combine(workspaceRoot, "src", "native", "ocr_tiny", "build"));
+            Add(Path.Combine(workspaceRoot, "native", "ocr_tiny"));
+        }
+        Add(AppContext.BaseDirectory);
+
+        foreach (var dir in dirs)
+        {
+            var dll = Path.Combine(dir, DllFileName);
+            var weights = Path.Combine(dir, WeightsFileName);
+            var keys = Path.Combine(dir, KeysFileName);
+            if (!File.Exists(keys))
+            {
+                var parent = Directory.GetParent(dir)?.FullName;
+                if (!string.IsNullOrWhiteSpace(parent))
+                {
+                    var parentKeys = Path.Combine(parent, KeysFileName);
+                    if (File.Exists(parentKeys))
+                        keys = parentKeys;
+                }
+            }
+
+            if (File.Exists(dll) && File.Exists(weights) && File.Exists(keys))
+                return new TinyOcrAssetPaths(true, dll, weights, keys, dirs);
+        }
+
+        return new TinyOcrAssetPaths(false, null, null, null, dirs);
+    }
+
+    public static TinyOcrCrop SliceFrameRoi(MaaBgrFrame frame, MaaRect roi)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        if (roi.X < 0 || roi.Y < 0 || roi.Width <= 0 || roi.Height <= 0 ||
+            roi.X + roi.Width > frame.Width || roi.Y + roi.Height > frame.Height)
+        {
+            throw new ArgumentOutOfRangeException(nameof(roi), "ROI exceeds frame bounds.");
+        }
+
+        var offset = checked(roi.Y * frame.Stride + roi.X * frame.Channels);
+        return new TinyOcrCrop(frame.Data, offset, roi.Height, roi.Width, frame.Stride);
+    }
+
+    public IReadOnlyList<TinyOcrItemResult> RecognizeBatchBgr(
+        IReadOnlyList<TinyOcrCrop> crops,
+        int targetWidth = 160,
+        bool digitOnly = false)
+    {
+        ArgumentNullException.ThrowIfNull(crops);
+        if (crops.Count == 0 || !IsAvailable)
+            return [];
+
+        var alignedWidth = AlignWidth(targetWidth);
+        var results = new List<TinyOcrItemResult>(crops.Count);
+
+        lock (_lock)
+        {
+            if (_disposed || _engineHandle == nint.Zero)
+                return [];
+
+            for (var start = 0; start < crops.Count; start += MaxBatch)
+            {
+                var batchCount = Math.Min(MaxBatch, crops.Count - start);
+                var stepsPerItem = alignedWidth / 8;
+                var totalSteps = batchCount * stepsPerItem;
+
+                var ids = new int[totalSteps];
+                var conf = new float[totalSteps];
+                var boxRc = new int[batchCount];
+                var hs = new int[batchCount];
+                var ws = new int[batchCount];
+                var strides = new int[batchCount];
+                var outWs = new int[batchCount];
+                var ptrs = new nint[batchCount];
+                var pins = new GCHandle[batchCount];
+
+                try
+                {
+                    uint digitMask = 0;
+                    for (var i = 0; i < batchCount; i++)
+                    {
+                        var crop = crops[start + i];
+                        pins[i] = GCHandle.Alloc(crop.Buffer, GCHandleType.Pinned);
+                        ptrs[i] = pins[i].AddrOfPinnedObject() + crop.OffsetBytes;
+                        hs[i] = crop.Height;
+                        ws[i] = crop.Width;
+                        strides[i] = crop.Stride;
+                        outWs[i] = alignedWidth;
+                        if (digitOnly)
+                            digitMask |= 1u << i;
+                    }
+
+                    int rc;
+                    unsafe
+                    {
+                        fixed (nint* pPtrs = ptrs)
+                        fixed (int* pHs = hs)
+                        fixed (int* pWs = ws)
+                        fixed (int* pStrides = strides)
+                        fixed (int* pOutWs = outWs)
+                        fixed (int* pIds = ids)
+                        fixed (float* pConf = conf)
+                        fixed (int* pRc = boxRc)
+                        {
+                            if (_fnRunBatchEx != null)
+                            {
+                                rc = _fnRunBatchEx(
+                                    _engineHandle,
+                                    batchCount,
+                                    pPtrs,
+                                    pHs,
+                                    pWs,
+                                    pStrides,
+                                    pOutWs,
+                                    digitMask,
+                                    pIds,
+                                    pConf,
+                                    pRc);
+                            }
+                            else
+                            {
+                                rc = _fnRunBatch(
+                                    _engineHandle,
+                                    batchCount,
+                                    pPtrs,
+                                    pHs,
+                                    pWs,
+                                    pStrides,
+                                    alignedWidth,
+                                    digitOnly ? 1 : 0,
+                                    pIds,
+                                    pConf,
+                                    pRc);
+                            }
+                        }
+                    }
+
+                    if (rc != RcOk)
+                        return [];
+
+                    for (var i = 0; i < batchCount; i++)
+                    {
+                        if (boxRc[i] == RcRejected)
+                        {
+                            results.Add(new TinyOcrItemResult("", 0f));
+                        }
+                        else
+                        {
+                            results.Add(DecodeCtc(ids.AsSpan(i * stepsPerItem, stepsPerItem), conf.AsSpan(i * stepsPerItem, stepsPerItem), _vocab));
+                        }
+                    }
+                }
+                finally
+                {
+                    for (var i = 0; i < batchCount; i++)
+                    {
+                        if (pins[i].IsAllocated)
+                            pins[i].Free();
+                    }
+                }
+            }
+        }
+
+        return results;
+    }
+
+    public static TinyOcrItemResult DecodeCtc(ReadOnlySpan<int> ids, ReadOnlySpan<float> confidences, IReadOnlyList<string> vocab)
+    {
+        var sb = new StringBuilder();
+        double confSum = 0.0;
+        var count = 0;
+        var prev = 0;
+        var len = Math.Min(ids.Length, confidences.Length);
+
+        for (var i = 0; i < len; i++)
+        {
+            var cid = ids[i];
+            if (cid > 0 && cid != prev && cid < vocab.Count)
+            {
+                sb.Append(vocab[cid]);
+                confSum += confidences[i];
+                count++;
+            }
+            prev = cid;
+        }
+
+        return count == 0
+            ? new TinyOcrItemResult("", 0f)
+            : new TinyOcrItemResult(sb.ToString(), (float)(confSum / count));
+    }
+
+    private static int AlignWidth(int width)
+    {
+        var clamped = Math.Clamp(width, 16, MaxWidth);
+        return ((clamped + 15) / 16) * 16;
+    }
+
+    private unsafe bool TryBindExports(nint handle, out string error)
+    {
+        if (!NativeLibrary.TryGetExport(handle, "tiny_cpu_supported", out var pCpu) ||
+            !NativeLibrary.TryGetExport(handle, "tiny_create", out var pCreate) ||
+            !NativeLibrary.TryGetExport(handle, "tiny_destroy", out var pDestroy))
+        {
+            error = "haa_ocr_tiny.dll missing required exports (tiny_cpu_supported/tiny_create/tiny_destroy).";
+            return false;
+        }
+
+        NativeLibrary.TryGetExport(handle, "tiny_run_batch_bgr_ex", out var pBatchEx);
+        NativeLibrary.TryGetExport(handle, "tiny_run_batch_bgr", out var pBatch);
+        if (pBatchEx == nint.Zero && pBatch == nint.Zero)
+        {
+            error = "haa_ocr_tiny.dll missing batch exports (tiny_run_batch_bgr_ex / tiny_run_batch_bgr).";
+            return false;
+        }
+
+        _fnCpuSupported = (delegate* unmanaged[Cdecl]<int>)pCpu;
+        _fnCreate = (delegate* unmanaged[Cdecl]<nint, int, int*, nint>)pCreate;
+        _fnRunBatchEx = (delegate* unmanaged[Cdecl]<nint, int, nint*, int*, int*, int*, int*, uint, int*, float*, int*, int>)pBatchEx;
+        _fnRunBatch = (delegate* unmanaged[Cdecl]<nint, int, nint*, int*, int*, int*, int, int, int*, float*, int*, int>)pBatch;
+        _fnDestroy = (delegate* unmanaged[Cdecl]<nint, void>)pDestroy;
+        error = "";
+        return true;
+    }
+
+    private void ReleaseNativeHandles()
+    {
+        unsafe
+        {
+            if (_engineHandle != nint.Zero && _fnDestroy != null)
+            {
+                try { _fnDestroy(_engineHandle); } catch { }
+            }
+            _engineHandle = nint.Zero;
+            _fnCpuSupported = null;
+            _fnCreate = null;
+            _fnRunBatchEx = null;
+            _fnRunBatch = null;
+            _fnDestroy = null;
+        }
+
+        if (_libHandle != nint.Zero)
+        {
+            try { NativeLibrary.Free(_libHandle); } catch { }
+            _libHandle = nint.Zero;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            ReleaseNativeHandles();
+        }
+    }
+}

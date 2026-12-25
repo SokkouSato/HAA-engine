@@ -1,0 +1,902 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Haa.Cli;
+using Haa.Engine;
+using Haa.Engine.Abstractions;
+using Haa.Engine.Maa;
+using Haa.Engine.NativeAgent;
+using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Rules;
+
+namespace Haa.Engine.NativeAgent.Tests;
+
+internal static class Assert
+{
+    public static void True(bool condition, string? message = null)
+    {
+        if (!condition)
+            throw new Exception(message ?? "Expected true, got false.");
+    }
+
+    public static void False(bool condition, string? message = null)
+    {
+        if (condition)
+            throw new Exception(message ?? "Expected false, got true.");
+    }
+
+    public static void Equal<T>(T expected, T actual, string? message = null)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            throw new Exception(message ?? $"Expected '{expected}', got '{actual}'.");
+    }
+
+    public static void Close(double expected, double actual, double tolerance, string? message = null)
+    {
+        if (Math.Abs(expected - actual) > tolerance)
+            throw new Exception(message ?? $"Expected {expected} (+/- {tolerance}), got {actual}.");
+    }
+
+    public static void Contains(string needle, string haystack, string? message = null)
+    {
+        if (!haystack.Contains(needle, StringComparison.Ordinal))
+            throw new Exception(message ?? $"Expected '{haystack}' to contain '{needle}'.");
+    }
+
+    public static void NotNull(object? value, string? message = null)
+    {
+        if (value is null)
+            throw new Exception(message ?? "Expected non-null value.");
+    }
+}
+
+internal sealed class TempDir : IDisposable
+{
+    public string Root { get; } = Path.Combine(Path.GetTempPath(), "haa_native_agent_tests_" + Guid.NewGuid().ToString("N"));
+    public TempDir() => Directory.CreateDirectory(Root);
+    public void Dispose()
+    {
+        try { if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true); } catch { }
+    }
+}
+
+internal sealed class FakeActionContext : IMaaActionContext
+{
+    public string SessionKey { get; set; } = "fake-session-1";
+    public bool IsStopping { get; set; }
+    public MaaBgrFrame? CachedFrame { get; set; }
+    public Dictionary<string, string> NodeData { get; } = new(StringComparer.Ordinal);
+    public List<string> RunTasks { get; } = [];
+    public List<string> TouchTrace { get; } = [];
+    public List<int> Sleeps { get; } = [];
+    public bool ThrowOnRunTask { get; set; }
+
+    public bool RunTask(string entry, string pipelineOverrideJson = "{}")
+    {
+        if (ThrowOnRunTask)
+            throw new InvalidOperationException("Simulated RunTask error.");
+        RunTasks.Add(entry);
+        return true;
+    }
+
+    public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}") => null;
+    public bool RunAction(string entry, MaaRect box, string recoDetail = "", string pipelineOverrideJson = "{}") => true;
+    public string? GetNodeDataJson(string nodeName) => NodeData.TryGetValue(nodeName, out var json) ? json : null;
+    public MaaBgrFrame? GetCachedImage() => CachedFrame;
+    public MaaBgrFrame? CaptureScreen() => CachedFrame;
+    public bool Click(int x, int y, int contact = 0, int pressure = 1) => true;
+
+    public bool TouchDown(int contact, int x, int y, int pressure = 1)
+    {
+        TouchTrace.Add($"down:{contact}:{x},{y}");
+        return true;
+    }
+
+    public bool TouchMove(int contact, int x, int y, int pressure = 1)
+    {
+        TouchTrace.Add($"move:{contact}:{x},{y}");
+        return true;
+    }
+
+    public bool TouchUp(int contact)
+    {
+        TouchTrace.Add($"up:{contact}");
+        return true;
+    }
+
+    public MaaRecognitionDetail? GetRecognitionDetail(long recoId) => null;
+    public void SleepMs(int milliseconds) => Sleeps.Add(milliseconds);
+}
+
+internal sealed class FakeTinyOcrEngine(bool available, IReadOnlyList<TinyOcrItemResult> results) : ITinyOcrEngine
+{
+    public bool IsAvailable => available;
+    public string StatusDetail => available ? "fake-tiny-ok" : "fake-tiny-unavailable";
+    public int CallCount { get; private set; }
+    public int LastCropCount { get; private set; }
+
+    public IReadOnlyList<TinyOcrItemResult> RecognizeBatchBgr(
+        IReadOnlyList<TinyOcrCrop> crops,
+        int targetWidth = 160,
+        bool digitOnly = false)
+    {
+        CallCount++;
+        LastCropCount = crops.Count;
+        return available ? results : [];
+    }
+
+    public void Dispose() { }
+}
+
+internal sealed class FakeMaaSessionForSkipTest : IMaaNativeSession
+{
+    public string FrameworkVersion => "v6.0.0-native-test";
+    public bool IsConnected => true;
+    public bool IsResourceLoaded => true;
+    public bool IsTaskerInited => true;
+    public bool IsAgentConnected => true;
+    public event Action<MaaNativeEvent>? TaskerEvent { add { } remove { } }
+    public List<string> RegisteredNativeHandlers { get; } = [];
+
+    public void ConfigureGlobal(string logDir) { }
+
+    public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry)
+    {
+        RegisteredNativeHandlers.Clear();
+        RegisteredNativeHandlers.AddRange(registry.AllRegisteredNames);
+        return registry.Count;
+    }
+
+    public Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct) => Task.FromResult(true);
+    public Task<bool> ConnectControllerAsync(string adbPath, string deviceAddress, int displayShortSide, TimeSpan timeout, CancellationToken ct, string? agentBinaryPath = null) => Task.FromResult(true);
+    public Task<MaaCapturedFrameInfo?> CaptureScreenAsync(TimeSpan timeout, CancellationToken ct) => Task.FromResult<MaaCapturedFrameInfo?>(null);
+    public (int Width, int Height)? GetResolution() => (1280, 720);
+    public string? GetDeviceUuid() => "fake-uuid";
+    public string PrepareAgentClient(int timeoutMs, bool useTcp = true, string? preferredIdentifier = null) => "127.0.0.1:49999";
+    public Task<bool> ConnectAgentAsync(TimeSpan timeout, CancellationToken ct) => Task.FromResult(true);
+    public void DisconnectAgent() { }
+    public Task<MaaNativeTaskResult> RunTaskAsync(string entry, string pipelineOverrideJson, CancellationToken ct)
+        => Task.FromResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+    public void PostStop() { }
+    public void Dispose() { }
+}
+
+internal sealed class FakeSessionFactory(IMaaNativeSession session) : IMaaNativeSessionFactory
+{
+    public MaaRuntimeProbeResult ProbeRuntime(string? configuredRuntimeDir, string workspaceRoot)
+        => new(true, workspaceRoot, Path.Combine(workspaceRoot, "MaaFramework.dll"), Path.Combine(workspaceRoot, "MaaAgentClient.dll"), [workspaceRoot]);
+
+    public IMaaNativeSession CreateSession(string runtimeDirectory) => session;
+}
+
+internal sealed class FakeAgentProc : IAgentChildProcess
+{
+    public int ProcessId => 12345;
+    public bool AssignedToJobObject => true;
+    public bool HasExited => true;
+    public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(true);
+    public void ForceKillTree() { }
+    public void Dispose() { }
+}
+
+internal sealed class CapturingAgentLauncher : IAgentChildProcessLauncher
+{
+    public Dictionary<string, string> CapturedEnv { get; private set; } = new(StringComparer.Ordinal);
+
+    public IAgentChildProcess Start(
+        string pythonExe,
+        string agentScriptPath,
+        string identifier,
+        string workingDirectory,
+        IReadOnlyDictionary<string, string> environment,
+        Action<string, bool> onOutputLine)
+    {
+        CapturedEnv = new Dictionary<string, string>(environment, StringComparer.Ordinal);
+        return new FakeAgentProc();
+    }
+}
+
+public static class Program
+{
+    public static async Task<int> Main()
+    {
+        var tests = new List<(string Name, Func<Task> Body)>
+        {
+            ("Wave1: exact handler names match offline fixture and real HAA-wt-exp-lite decorators when present", TestHandlerNameParityAsync),
+            ("Wave1: DungeonFail navigates home unless stopping and always returns false", TestDungeonFailAsync),
+            ("Wave1: Debug handles OCR log, Match log, Do touch gesture, and fallback node", TestDebugActionAsync),
+            ("Wave1: MissionLogic handles reset_battle, check_weekly_stop, mark_run_complete, and timeout guard", TestMissionLogicAsync),
+            ("Wave1: Counter handles challenge_count, reset, node-data consume_ap goal, and stop bounds", TestCounterActionAsync),
+            ("Wave1: InfoShareAction updates typed SessionState fields and ignores mismatched types", TestInfoShareActionAsync),
+            ("Wave1: ResourceRecord TinyOCR batch write, AppStateReader compatibility, and pipeline OCR fallback", TestResourceRecordAndAtomicStateAsync),
+            ("Wave1: TinyOcrBridge missing-DLL graceful fallback and CTC greedy decoding", TestTinyOcrBridgeFallbackAndCtcAsync),
+            ("SupportRuleVm (rule_bc.v1): passes all golden score & filter cases with zero-alloc hot loop", TestSupportRuleVmGoldenAsync),
+            ("Wave0: MaaCustomHandlerRegistry GCHandle lifecycle, rollback on failure, and C-ABI callback pointers", TestCustomHandlerRegistryLifecycleAsync),
+            ("Wave0: MaaExecutionBackend registers native handlers and injects HAA_AGENT_SKIP_HANDLERS", TestSkipHandlersEnvPropagationAsync),
+            ("CLI/Diagnostics: --native-handlers auto|none|<csv> wiring in haa doctor and haa_diagnose_inspect", TestCliAndDoctorNativeHandlersAsync)
+        };
+
+        var passed = 0;
+        var failed = 0;
+
+        foreach (var (name, body) in tests)
+        {
+            try
+            {
+                await body();
+                Console.WriteLine($"[PASS] {name}");
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[FAIL] {name}: {ex.Message}");
+                failed++;
+            }
+        }
+
+        Console.WriteLine($"NativeAgent test summary: {passed} passed, {failed} failed (total {tests.Count}).");
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static Task TestHandlerNameParityAsync()
+    {
+        var expectedOffline = new[]
+        {
+            "Counter",
+            "Debug",
+            "DungeonFail",
+            "InfoShareAction",
+            "MissionLogic",
+            "ResourceRecord"
+        };
+
+        using var tmp = new TempDir();
+        var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
+        Assert.Equal(expectedOffline.Length, reg.RegisteredActionNames.Count);
+        for (var i = 0; i < expectedOffline.Length; i++)
+            Assert.Equal(expectedOffline[i], reg.RegisteredActionNames[i]);
+
+        // Cross-verify against real HAA-wt-exp-lite Python decorators when running locally.
+        const string legacyAgentDir = @"D:\agywork\HAA-wt-exp-lite\src\agent";
+        if (Directory.Exists(legacyAgentDir))
+        {
+            var rx = new Regex(@"@AgentServer\.custom_action\(""([^""]+)""\)");
+            var pythonRegistered = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var py in Directory.EnumerateFiles(legacyAgentDir, "*.py", SearchOption.AllDirectories))
+            {
+                foreach (Match m in rx.Matches(File.ReadAllText(py)))
+                    pythonRegistered.Add(m.Groups[1].Value);
+            }
+
+            foreach (var nativeName in reg.RegisteredActionNames)
+            {
+                Assert.True(pythonRegistered.Contains(nativeName),
+                    $"Native Wave 1 handler '{nativeName}' not found in HAA-wt-exp-lite @AgentServer.custom_action decorators.");
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestDungeonFailAsync()
+    {
+        var action = new DungeonFailAction();
+        Assert.Equal("DungeonFail", action.Name);
+
+        var ctx = new FakeActionContext { IsStopping = false };
+        var ok = action.Run(ctx, new MaaActionParam(1, "Dungeon.Fail", "DungeonFail", "", 0, default));
+        Assert.False(ok);
+        Assert.Equal(1, ctx.RunTasks.Count);
+        Assert.Equal("Global.GoBackToHomePage", ctx.RunTasks[0]);
+
+        // When stopping, must NOT invoke RunTask
+        var stoppingCtx = new FakeActionContext { IsStopping = true };
+        Assert.False(action.Run(stoppingCtx, new MaaActionParam(2, "Dungeon.Fail", "DungeonFail", "", 0, default)));
+        Assert.Equal(0, stoppingCtx.RunTasks.Count);
+
+        // Swallows RunTask exceptions safely
+        var throwingCtx = new FakeActionContext { ThrowOnRunTask = true };
+        Assert.False(action.Run(throwingCtx, new MaaActionParam(3, "Dungeon.Fail", "DungeonFail", "", 0, default)));
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestDebugActionAsync()
+    {
+        using var tmp = new TempDir();
+        var store = new AtomicStateStore(tmp.Root);
+        var logs = new List<string>();
+        var action = new DebugAction(store, msg => logs.Add(msg));
+        Assert.Equal("Debug", action.Name);
+
+        var ctx = new FakeActionContext();
+        var ocrDetail = new MaaRecognitionDetail(1, "Debug.OCR", "OCR", true, new MaaRect(1, 2, 3, 4), """{"all":[{"text":"123"}]}""", [], []);
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Debug.OCR", "Debug", "", 1, default, ocrDetail)));
+        var logFile = Path.Combine(tmp.Root, "debug", "ocr_detail.log");
+        Assert.True(File.Exists(logFile));
+        Assert.Contains("Debug.OCR:", File.ReadAllText(logFile));
+
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Debug.Match", "Debug", "", 1, default, ocrDetail)));
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Debug.Do", "Debug", "", 0, default)));
+        Assert.Equal(3, ctx.TouchTrace.Count);
+        Assert.Equal("down:0:330,550", ctx.TouchTrace[0]);
+        Assert.Equal("move:0:330,15", ctx.TouchTrace[1]);
+        Assert.Equal("up:0", ctx.TouchTrace[2]);
+        Assert.Equal(2, ctx.Sleeps.Count);
+        Assert.Equal(500, ctx.Sleeps[0]);
+        Assert.Equal(1000, ctx.Sleeps[1]);
+
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Debug.Other", "Debug", "", 0, default)));
+        Assert.True(logs.Any(l => l.Contains("Debug.Other", StringComparison.Ordinal)));
+        return Task.CompletedTask;
+    }
+
+    private static Task TestMissionLogicAsync()
+    {
+        var sessions = new NativeSessionStore();
+        var now = new DateTimeOffset(2026, 12, 25, 12, 0, 0, TimeSpan.Zero);
+        var guard = new NativeTimeoutGuard(() => now);
+        var action = new MissionLogicAction(sessions, guard);
+        Assert.Equal("MissionLogic", action.Name);
+
+        var ctx = new FakeActionContext { SessionKey = "sess-ml" };
+        var st = sessions.GetOrCreate(ctx.SessionKey);
+        st.Counter = 7;
+        st.CombatSet = true;
+        st.ConsumedAp = 120;
+
+        // Node-name fallback: Dungeon.Entry -> reset_battle
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Dungeon.Entry", "MissionLogic", "", 0, default)));
+        Assert.Equal(1, st.Counter);
+        Assert.False(st.CombatSet);
+        Assert.Equal(0, st.ConsumedAp);
+
+        // Explicit op check_weekly_stop with is_first_run=true resets show_support -> returns false
+        st.IsFirstRun = true;
+        st.ShowSupport = true;
+        Assert.False(action.Run(ctx, new MaaActionParam(1, "CustomNode", "MissionLogic", """{"op":"check_weekly_stop"}""", 0, default)));
+        Assert.False(st.ShowSupport);
+
+        // mark_run_complete sets is_first_run=false
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "ShowSupporterScreen.SetRun", "MissionLogic", "", 0, default)));
+        Assert.False(st.IsFirstRun);
+
+        // Now show_support=true causes check_weekly_stop to return true (skip)
+        st.ShowSupport = true;
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "CheckWeeklyMissions.Stop", "MissionLogic", "", 0, default)));
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestCounterActionAsync()
+    {
+        var sessions = new NativeSessionStore();
+        var action = new CounterAction(sessions);
+        Assert.Equal("Counter", action.Name);
+
+        var ctx = new FakeActionContext { SessionKey = "sess-cnt" };
+        var st = sessions.GetOrCreate(ctx.SessionKey);
+
+        // 3 runs target: run 1 -> true (counter=2), run 2 -> true (counter=3), run 3 -> false (reset counter=1)
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Combat.Count", "Counter", "3", 0, default)));
+        Assert.Equal(2, st.Counter);
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Combat.Count", "Counter", """{"target":3}""", 0, default)));
+        Assert.Equal(3, st.Counter);
+        Assert.False(action.Run(ctx, new MaaActionParam(1, "Combat.Count", "Counter", """{"challenge_goal_mode":"challenge_count","challenge_goal_value":3}""", 0, default)));
+        Assert.Equal(1, st.Counter);
+
+        // CountClear resets counter to 1 and returns true
+        st.Counter = 5;
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Global.AutoCombat.CountClear", "Counter", "3", 0, default)));
+        Assert.Equal(1, st.Counter);
+
+        // consume_ap goal via node data: target=50, stage_ap_cost=25, consumed=25 -> 25+25<=50 -> continue (true)
+        ctx.NodeData["Global.AutoCombat.Drink1"] = """
+        {
+          "action": {
+            "param": {
+              "custom_action_param": {
+                "challenge_goal_mode": "consume_ap",
+                "challenge_goal_value": 50
+              }
+            }
+          }
+        }
+        """;
+        st.StageApCost = 25;
+        st.ConsumedAp = 25;
+        st.CompletedRuns = 1;
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Combat.Count", "Counter", """{"challenge_goal_mode":"consume_ap"}""", 0, default)));
+        Assert.Equal(2, st.Counter);
+
+        // Next run would exceed 50 (consumed=30, cost=25 -> 55 > 50) -> stop & reset battle state!
+        st.ConsumedAp = 30;
+        Assert.False(action.Run(ctx, new MaaActionParam(1, "Combat.Count", "Counter", """{"challenge_goal_mode":"consume_ap"}""", 0, default)));
+        Assert.Equal(1, st.Counter);
+        Assert.Equal(0, st.ConsumedAp);
+
+        // Explicit challenge_goal_value=0 stops immediately (zero-budget guard)
+        Assert.False(action.Run(ctx, new MaaActionParam(1, "Combat.Count", "Counter", """{"challenge_goal_mode":"consume_ap","challenge_goal_value":0}""", 0, default)));
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestInfoShareActionAsync()
+    {
+        var sessions = new NativeSessionStore();
+        var action = new InfoShareAction(sessions);
+        Assert.Equal("InfoShareAction", action.Name);
+
+        var ctx = new FakeActionContext { SessionKey = "sess-info" };
+        var st = sessions.GetOrCreate(ctx.SessionKey);
+
+        // Valid typed updates
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Node", "InfoShareAction",
+            """{"is_first_run":true,"current_lang":"ja_jp","counter":4,"leader_pos":[100,200],"drink_times":{"Mini":2}}""",
+            0, default)));
+        Assert.True(st.IsFirstRun);
+        Assert.Equal("ja_jp", st.CurrentLang);
+        Assert.Equal(4, st.Counter);
+        Assert.Equal(2, st.LeaderPos.Count);
+        Assert.Equal(2, st.DrinkTimes["Mini"]);
+
+        // Type mismatch must be ignored without throwing or corrupting field
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Node", "InfoShareAction",
+            """{"counter":"not-an-int","is_first_run":"yes","unknown_key":123}""",
+            0, default)));
+        Assert.Equal(4, st.Counter);
+        Assert.True(st.IsFirstRun);
+
+        // Empty / null / malformed params still return true
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Node", "InfoShareAction", "", 0, default)));
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Node", "InfoShareAction", "null", 0, default)));
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "Node", "InfoShareAction", "{bad json", 0, default)));
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestResourceRecordAndAtomicStateAsync()
+    {
+        using var tmp = new TempDir();
+        var now = new DateTimeOffset(2026, 12, 25, 14, 30, 0, TimeSpan.Zero);
+
+        // Pre-populate state.json with unrelated key to confirm atomic merge preserves it
+        var statePath = Path.Combine(tmp.Root, "data", "state.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(statePath)!);
+        File.WriteAllText(statePath, """{"HAA":{"custom_keep":"preserved"}}""");
+
+        var store = new AtomicStateStore(tmp.Root);
+        var tinyMock = new FakeTinyOcrEngine(
+            available: true,
+            results:
+            [
+                new TinyOcrItemResult("1,234", 0.96f),   // Stone
+                new TinyOcrItemResult("56", 0.91f),      // RF
+                new TinyOcrItemResult("987,654", 0.95f), // Coin
+                new TinyOcrItemResult("85 / 120", 0.93f) // AP
+            ]);
+
+        var action = new ResourceRecordAction(store, tinyMock, clock: () => now);
+        Assert.Equal("ResourceRecord", action.Name);
+
+        var frame = new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3);
+        var ctx = new FakeActionContext { CachedFrame = frame };
+
+        Assert.True(action.Run(ctx, new MaaActionParam(1, "ResourceRecord.Batch", "ResourceRecord", "", 0, default)));
+        Assert.Equal(1, tinyMock.CallCount);
+        Assert.Equal(4, tinyMock.LastCropCount);
+
+        // Verify exact schema compatibility with core AppStateReader!
+        var reader = new AppStateReader();
+        var snap = reader.ReadAppState(tmp.Root, nowUtc: now.AddSeconds(10));
+        Assert.True(snap.Exists);
+        Assert.Equal("HAA", snap.SourceSection);
+        Assert.Equal(1234L, snap.Stone);
+        Assert.Equal(56L, snap.Rf);
+        Assert.Equal(987654L, snap.Coin);
+        Assert.NotNull(snap.Ap);
+        Assert.Equal(85, snap.Ap!.Value);
+        Assert.Equal(120, snap.Ap.UpperLimit);
+        Assert.True(snap.Ap.IsFresh);
+
+        // Verify unrelated key preserved & no stray .tmp files
+        var rawObj = JsonNode.Parse(File.ReadAllText(statePath))!.AsObject();
+        Assert.Equal("preserved", rawObj["HAA"]!["custom_keep"]!.GetValue<string>());
+        Assert.Equal(0, Directory.GetFiles(Path.GetDirectoryName(statePath)!, "*.tmp").Length);
+
+        // Test fallback to pipeline OCR when TinyOCR unavailable (AP, DP, Stone, RF)
+        var fallbackAction = new ResourceRecordAction(store, new FakeTinyOcrEngine(false, []), clock: () => now.AddSeconds(30));
+        var dpDetail = new MaaRecognitionDetail(10, "ResourceRecord.DP", "TemplateMatch", true, default, "{}",
+            [new MaaOcrItem("", default, 0.9), new MaaOcrItem("", default, 0.9)], []);
+        Assert.True(fallbackAction.Run(ctx, new MaaActionParam(1, "ResourceRecord.DP", "ResourceRecord", "", 10, default, dpDetail)));
+
+        var apDetail = new MaaRecognitionDetail(11, "ResourceRecord.AP", "OCR", true, default, "{}",
+            [new MaaOcrItem("102/120", default, 0.95)], []);
+        Assert.True(fallbackAction.Run(ctx, new MaaActionParam(1, "ResourceRecord.AP", "ResourceRecord", """{"metric":"AP"}""", 11, default, apDetail)));
+
+        var snap2 = reader.ReadAppState(tmp.Root, nowUtc: now.AddSeconds(35));
+        Assert.Equal(2, snap2.Dp!.Value);
+        Assert.Equal(102, snap2.Ap!.Value);
+        Assert.Equal(120, snap2.Ap.UpperLimit);
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestTinyOcrBridgeFallbackAndCtcAsync()
+    {
+        using var tmp = new TempDir();
+        using var bridge = new TinyOcrBridge(tmp.Root, explicitDirectory: Path.Combine(tmp.Root, "missing-ocr"));
+        Assert.False(bridge.IsAvailable);
+        Assert.Contains("not found", bridge.StatusDetail);
+        Assert.Equal(0, bridge.RecognizeBatchBgr([]).Count);
+
+        // Verify CTC greedy collapse + blank removal + confidence mean
+        var vocab = new[] { "", "0", "1", "2", "/" };
+        var decoded = TinyOcrBridge.DecodeCtc([0, 2, 2, 0, 1, 4, 2, 1, 1], [0.9f, 0.8f, 0.9f, 0.9f, 1.0f, 0.9f, 0.7f, 0.6f, 0.9f], vocab);
+        Assert.Equal("10/10", decoded.Text);
+        Assert.Close((0.8 + 1.0 + 0.9 + 0.7 + 0.6) / 5.0, decoded.Confidence, 1e-5);
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSupportRuleVmGoldenAsync()
+    {
+        var goldenPath = FindGoldenPath();
+        var root = JsonNode.Parse(File.ReadAllText(goldenPath))!.AsObject();
+        Assert.Equal("rule_bc.v1.golden", root["schema"]!.GetValue<string>());
+        var tol = root["tolerance"]!.GetValue<double>();
+        var defaultCandObj = root["default_candidate"]!.AsObject();
+        var arDataObj = root["default_ar_data"]!.AsObject();
+
+        Assert.Equal(23, SupportRuleVm.AliasCount);
+
+        var scoreCases = root["score_cases"]!.AsArray();
+        Assert.True(scoreCases.Count >= 20);
+        foreach (var node in scoreCases.OfType<JsonObject>())
+        {
+            var id = node["id"]!.GetValue<string>();
+            var expr = node["expression"]!.GetValue<string>();
+            var expectValid = node["expect_valid"]!.GetValue<bool>();
+            var candObj = node["candidate"] as JsonObject ?? defaultCandObj;
+            var stats = BuildStats(candObj);
+
+            var compiled = SupportRuleVm.CompileScoreFormula(expr);
+            if (!expectValid)
+            {
+                if (compiled.IsValid)
+                {
+                    var evalErr = compiled.Program!.Evaluate(stats);
+                    Assert.False(evalErr.Ok, $"Score case '{id}' expected error but got {evalErr.Score}");
+                }
+            }
+            else
+            {
+                Assert.True(compiled.IsValid, $"Score case '{id}' failed compile: {compiled.Error}");
+                Assert.Equal("rule_bc.v1", compiled.Program!.FormatVersion);
+                var expected = node["expected"]!.GetValue<double>();
+                var eval = compiled.Program.Evaluate(stats);
+                Assert.True(eval.Ok, $"Score case '{id}' failed eval: {eval.Error}");
+                Assert.Close(expected, eval.Score, tol, $"Score case '{id}' mismatch");
+            }
+        }
+
+        // Verify zero-allocation hot-loop evaluation on compiled score formula
+        var hotProg = SupportRuleVm.CompileScoreFormula("0.4 * HP + 0.6 * ATK + 50 * AR_Lv + max(Level, Skill)").Program!;
+        var hotStats = BuildStats(defaultCandObj);
+        // Warmup JIT
+        _ = hotProg.Evaluate(hotStats);
+        var beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+        double sink = 0;
+        for (var i = 0; i < 1000; i++)
+            sink += hotProg.Evaluate(hotStats).Score;
+        var afterBytes = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(sink > 0);
+        Assert.Equal(0L, afterBytes - beforeBytes, "Expected 0 heap allocations in SupportRuleVm score hot loop.");
+
+        var filterCases = root["filter_cases"]!.AsArray();
+        Assert.True(filterCases.Count >= 12);
+        foreach (var node in filterCases.OfType<JsonObject>())
+        {
+            var id = node["id"]!.GetValue<string>();
+            var expr = node["expression"]!.GetValue<string>();
+            var expectValid = node["expect_valid"]!.GetValue<bool>();
+            var candObj = node["candidate"] as JsonObject ?? defaultCandObj;
+            var cand = BuildCandidate(candObj, arDataObj);
+
+            var compiled = SupportRuleVm.CompileFilterExpression(expr);
+            if (!expectValid)
+            {
+                Assert.False(compiled.IsValid, $"Filter case '{id}' expected compile rejection.");
+            }
+            else
+            {
+                Assert.True(compiled.IsValid, $"Filter case '{id}' failed compile: {compiled.Error}");
+                Assert.Equal("rule_bc.v1", compiled.Program!.FormatVersion);
+                var expected = node["expected"]!.GetValue<bool>();
+                var actual = compiled.Program.Evaluate(cand);
+                Assert.Equal(expected, actual, $"Filter case '{id}' mismatch");
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestCustomHandlerRegistryLifecycleAsync()
+    {
+        using var tmp = new TempDir();
+        var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
+        Assert.Equal(6, reg.Count);
+        Assert.Equal("Counter,Debug,DungeonFail,InfoShareAction,MissionLogic,ResourceRecord", reg.BuildSkipHandlersEnvValue());
+
+        var actionPtr = MaaCustomHandlerRegistry.GetActionCallbackPointer();
+        var recoPtr = MaaCustomHandlerRegistry.GetRecognitionCallbackPointer();
+        Assert.True(actionPtr != nint.Zero, "Expected non-zero [UnmanagedCallersOnly] action callback pointer.");
+        Assert.True(recoPtr != nint.Zero, "Expected non-zero [UnmanagedCallersOnly] recognition callback pointer.");
+
+        var registered = new List<(string Name, nint Cb, nint Arg)>();
+        var unregistered = new List<string>();
+
+        var binding = reg.AttachToResource(
+            resourceHandle: new nint(0x1234),
+            registerAction: (_, name, cb, arg) => { registered.Add((name, cb, arg)); return true; },
+            unregisterAction: (_, name) => { unregistered.Add(name); return true; },
+            registerRecognition: (_, _, _, _) => true,
+            unregisterRecognition: (_, _) => true);
+
+        Assert.Equal(6, binding.RegisteredActionCount);
+        Assert.Equal(6, binding.ActivePinCount);
+        Assert.Equal(6, registered.Count);
+        Assert.True(registered.All(r => r.Cb == actionPtr && r.Arg != nint.Zero));
+
+        // Verify all GCHandles are alive before Dispose
+        foreach (var (_, _, arg) in registered)
+            Assert.True(GCHandle.FromIntPtr(arg).IsAllocated);
+
+        // Dispose frees all GCHandles and unregisters all handlers (idempotent)
+        binding.Dispose();
+        Assert.True(binding.IsDisposed);
+        Assert.Equal(0, binding.ActivePinCount);
+        Assert.Equal(6, unregistered.Count);
+        binding.Dispose(); // idempotent second call must not throw
+        Assert.Equal(6, unregistered.Count);
+
+        // Rollback test: if 3rd registration fails, first 2 GCHandles MUST be unregistered & freed
+        var failUnreg = new List<string>();
+        var seenCount = 0;
+        var threw = false;
+        try
+        {
+            _ = reg.AttachToResource(
+                resourceHandle: new nint(0x5678),
+                registerAction: (_, _, _, _) => ++seenCount < 3,
+                unregisterAction: (_, name) => { failUnreg.Add(name); return true; },
+                registerRecognition: (_, _, _, _) => true,
+                unregisterRecognition: (_, _) => true);
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+        Assert.True(threw);
+        Assert.Equal(2, failUnreg.Count);
+
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestSkipHandlersEnvPropagationAsync()
+    {
+        using var tmp = new TempDir();
+        var assets = CreateMinimalAssets(tmp.Root);
+        var fakeAgentScript = Path.Combine(tmp.Root, "agent", "main.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(fakeAgentScript)!);
+        File.WriteAllText(fakeAgentScript, "# dummy\n");
+        var fakePython = Path.Combine(tmp.Root, "python.exe");
+        File.WriteAllText(fakePython, "");
+
+        var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+        var preview = previewSvc.Preview(new RunDraft(
+            Tasks: [new TaskDraft("Resource.Entry")],
+            Budget: new RunBudget(MaxSpentAp: 0, MaxRuns: 1, AllowPremium: false),
+            DeviceId: "127.0.0.1:16384"));
+        Assert.True(preview.Ok, string.Join("; ", preview.Errors.Select(e => e.Message)));
+
+        var session = new FakeMaaSessionForSkipTest();
+        var launcher = new CapturingAgentLauncher();
+        var registry = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "Counter,ResourceRecord");
+        var devices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", true, "1280x720")]);
+        var events = new List<EngineEvent>();
+
+        var backend = new MaaExecutionBackend(
+            options: new MaaBackendOptions(
+                AssetsDirectory: assets,
+                PythonExecutable: fakePython,
+                AgentScriptPath: fakeAgentScript),
+            deviceProvider: devices,
+            sessionFactory: new FakeSessionFactory(session),
+            agentLauncher: launcher,
+            adbPathResolver: () => @"C:\mock\adb.exe",
+            customHandlers: registry);
+
+        var res = await backend.ExecuteAsync(
+            new ExecutionContextInfo("intent-skip-1", preview.Commitment!, tmp.Root, e => events.Add(e)),
+            CancellationToken.None);
+
+        Assert.True(res.Succeeded, res.Message);
+        Assert.Equal(2, session.RegisteredNativeHandlers.Count);
+        Assert.Equal("Counter,ResourceRecord", launcher.CapturedEnv["HAA_AGENT_SKIP_HANDLERS"]);
+        Assert.True(events.Any(e => e.EventType == "maa.native_handlers_registered"));
+    }
+
+    private static async Task TestCliAndDoctorNativeHandlersAsync()
+    {
+        // Mode parser checks
+        var (mAuto, listAuto) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("auto");
+        Assert.Equal("auto", mAuto);
+        Assert.Equal(6, listAuto.Count);
+
+        var (mNone, listNone) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("none");
+        Assert.Equal("none", mNone);
+        Assert.Equal(0, listNone.Count);
+
+        var (mCsv, listCsv) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("resourcerecord, counter");
+        Assert.Equal("Counter,ResourceRecord", mCsv);
+        Assert.Equal(2, listCsv.Count);
+
+        var badThrew = false;
+        try { Wave1NativeAgentRegistration.ParseNativeHandlersMode("DoesNotExist"); }
+        catch (ArgumentException) { badThrew = true; }
+        Assert.True(badThrew);
+
+        // Verify `haa doctor --native-handlers auto` and `--native-handlers none` and MCP `haa_diagnose_inspect`
+        using var tmp = new TempDir();
+        var assets = CreateMinimalAssets(tmp.Root);
+
+        // 1. CLI `haa doctor --native-handlers Counter,ResourceRecord`
+        var prevOut = Console.Out;
+        try
+        {
+            using var sw = new StringWriter();
+            Console.SetOut(sw);
+            var code = await Haa.Cli.Program.Main([
+                "doctor", "--root", tmp.Root, "--assets", assets, "--standalone",
+                "--native-handlers", "Counter,ResourceRecord"
+            ]);
+            Assert.Equal(0, code);
+            var report = JsonSerializer.Deserialize(sw.ToString(), EngineJsonContext.Default.DiagnosticReport);
+            Assert.NotNull(report);
+            var nativeChk = report!.Checks.Single(c => c.Id == "native_agent.handlers");
+            Assert.Equal("ok", nativeChk.Status);
+            Assert.Contains("Counter, ResourceRecord", nativeChk.Message);
+            Assert.Contains("skip_env=Counter,ResourceRecord", nativeChk.Detail ?? "");
+        }
+        finally
+        {
+            Console.SetOut(prevOut);
+        }
+
+        // 2. MCP `haa_diagnose_inspect` reports Wave 1 native handlers by default
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
+            tmp.Root,
+            assets,
+            preferPipe: false,
+            maaOptions: new MaaBackendOptions(NativeHandlersMode: "auto"));
+        using var log = new StringWriter();
+        var mcp = new McpServer(client, PermissionPolicy.ReadOnly, log);
+        using var input = new StringReader("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"haa_diagnose_inspect","arguments":{}}}""" + "\n");
+        using var output = new StringWriter();
+        await mcp.RunAsync(input, output);
+        var resp = JsonNode.Parse(output.ToString().Trim())!.AsObject();
+        var checks = resp["result"]!["structuredContent"]!["checks"]!.AsArray();
+        var mcpNative = checks.OfType<JsonObject>().Single(c => c["id"]!.GetValue<string>() == "native_agent.handlers");
+        Assert.Equal("ok", mcpNative["status"]!.GetValue<string>());
+        Assert.Contains("ResourceRecord", mcpNative["message"]!.GetValue<string>());
+    }
+
+    private static string FindGoldenPath()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var cand = Path.Combine(dir.FullName, "tests", "golden", "support_rules_golden.json");
+            if (File.Exists(cand))
+                return cand;
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException("Could not locate tests/golden/support_rules_golden.json.");
+    }
+
+    private static SupportCardStats BuildStats(JsonObject obj)
+    {
+        double Num(string key)
+        {
+            if (obj[key] is JsonValue jv)
+            {
+                if (jv.GetValueKind() == JsonValueKind.True) return 1.0;
+                if (jv.GetValueKind() == JsonValueKind.False) return 0.0;
+                if (jv.TryGetValue<double>(out var d)) return d;
+            }
+            return 0.0;
+        }
+
+        return new SupportCardStats
+        {
+            Hp = Num("HP"),
+            Atk = Num("ATK"),
+            Level = Num("Level"),
+            Skill = Num("Skill"),
+            SaLv = Num("S.A.Lv"),
+            ArLv = Num("AR_Lv"),
+            SLevel = Num("SLevel"),
+            SSkill = Num("SSkill"),
+            SHp = Num("SHP"),
+            SAtk = Num("SATK"),
+            IsFriend = Num("is_friend")
+        };
+    }
+
+    private static SupportCardCandidate BuildCandidate(JsonObject obj, JsonObject arData)
+    {
+        var arNames = new List<string>();
+        if (obj["AR"] is JsonObject arObj)
+        {
+            if (arObj["matched"] is JsonValue mv && mv.GetValueKind() == JsonValueKind.True &&
+                arObj["name"] is JsonValue nv && nv.GetValueKind() == JsonValueKind.String)
+            {
+                arNames.Add(nv.GetValue<string>());
+            }
+            if (arObj["matched_names"] is JsonArray mn)
+            {
+                foreach (var el in mn)
+                {
+                    if (el is JsonValue sv && sv.GetValueKind() == JsonValueKind.String)
+                    {
+                        var s = sv.GetValue<string>();
+                        if (!arNames.Contains(s))
+                            arNames.Add(s);
+                    }
+                }
+            }
+        }
+
+        var arEffects = new List<string>();
+        foreach (var arName in arNames)
+        {
+            if (arData[arName] is JsonObject entry && entry["effect"] is JsonObject effObj)
+            {
+                foreach (var (k, _) in effObj)
+                {
+                    var low = k.Trim().ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(low) && !arEffects.Contains(low))
+                        arEffects.Add(low);
+                }
+            }
+        }
+
+        return new SupportCardCandidate
+        {
+            Stats = BuildStats(obj),
+            Character = obj["character_name"] is JsonValue cv && cv.GetValueKind() == JsonValueKind.String ? cv.GetValue<string>() : "",
+            Element = obj["element"] is JsonValue ev && ev.GetValueKind() == JsonValueKind.String ? ev.GetValue<string>() : "",
+            ArNames = arNames,
+            ArEffects = arEffects
+        };
+    }
+
+    private static string CreateMinimalAssets(string root)
+    {
+        var assets = Path.Combine(root, "assets");
+        Directory.CreateDirectory(Path.Combine(assets, "resource", "base"));
+        Directory.CreateDirectory(Path.Combine(assets, "data"));
+        File.WriteAllText(Path.Combine(assets, "interface.json"), """
+        {
+          "interface_version": 2,
+          "resource": [{ "name": "Official_CN", "path": ["resource/base"] }],
+          "task": [{ "name": "Resource", "entry": "Resource.Entry", "option": [] }],
+          "option": {}
+        }
+        """);
+        File.WriteAllText(Path.Combine(assets, "data", "task_capabilities.json"), """{"schemaVersion":1,"tasks":{}}""");
+        return assets;
+    }
+}

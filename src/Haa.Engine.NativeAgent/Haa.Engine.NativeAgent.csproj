@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Haa.Engine.NativeAgent</RootNamespace>
+    <AssemblyName>Haa.Engine.NativeAgent</AssemblyName>
+    <Version>0.1.0</Version>
+    <Description>HAA-engine Wave 1 native in-process custom handlers, rule_bc.v1 SupportRuleVm, and TinyOCR bridge (zero external NuGet dependencies)</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
+    <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
+    <ProjectReference Include="..\Haa.Engine.Maa\Haa.Engine.Maa.csproj" />
+  </ItemGroup>
+</Project>

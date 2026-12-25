@@ -15,20 +15,29 @@ src/
                              DeviceService, DiagnosticsService, EngineRuntime (depends ONLY on Abstractions)
   Haa.Engine.Ipc/            4-byte length-prefixed Named Pipe JSON-RPC 2.0 (CurrentUserOnly,
                              HAA_ENGINE_<hash>, pre-allocated next listener, up to 4 MiB frames)
-  Haa.Engine.Maa/            Real MaaFramework native P/Invoke adapter, MaaRuntimeLocator.ProbeRuntime,
-                             MaaDiagnosticsProvider, MaaLiveProbeService (strictly read-only native
-                             controller/resource/screencap probe), Windows Job Object (KILL_ON_JOB_CLOSE)
-                             Python Agent lifecycle, budget.v1 injection, and AdbDeviceProvider with
-                             focused-window AUTH_SCREEN_BLOCKED guard
+  Haa.Engine.Maa/            Real MaaFramework native P/Invoke adapter, Wave 0 in-process custom
+                             handler host (MaaCustomHandlerRegistry + UnmanagedCallersOnly + GCHandle
+                             lifecycle + HAA_AGENT_SKIP_HANDLERS coexistence), MaaRuntimeLocator,
+                             MaaDiagnosticsProvider, MaaLiveProbeService (read-only probe), Windows
+                             Job Object (KILL_ON_JOB_CLOSE) Python Agent lifecycle, budget.v1
+                             injection, and AdbDeviceProvider with AUTH_SCREEN_BLOCKED guard
   Haa.Engine.Planner/        Pure deterministic AP regen bounds, 1D knapsack fragmented-AP solver,
                              potion budgeting, material-gap estimator, and RunDraft suggestion
                              (depends ONLY on Abstractions; wired solely into Haa.Cli)
+  Haa.Engine.NativeAgent/    Wave 1 in-process native custom actions (Counter, Debug, DungeonFail,
+                             InfoShareAction, MissionLogic, ResourceRecord), cross-language rule_bc.v1
+                             SupportRuleVm bytecode compiler/evaluator, TinyOcrBridge (haa_ocr_tiny.dll
+                             with graceful fallback), and AtomicStateStore (depends ONLY on
+                             Abstractions, Engine, Maa)
   Haa.Cli/                   `haa` NativeAOT-ready console CLI (`serve`, `mcp`, `doctor`, `maa-probe`,
                              `plan ap`, `catalog`, `state`, `preview`, `submit`, `cancel`, `events`,
                              `inventory`) and 12-tool stdio MCP server with `--backend dry-run|maa`
+                             and `--native-handlers auto|none|<csv>`
 tests/
   Haa.Engine.Tests/          Zero-dependency console test runner for core, IPC, Maa, diagnostics, CLI/MCP
   Haa.Engine.Planner.Tests/  Zero-dependency console test runner for Haa.Engine.Planner
+  Haa.Engine.NativeAgent.Tests/ Zero-dependency console test runner for Wave 0/1 NativeAgent & rule_bc.v1
+  golden/                    Cross-language golden fixtures (support_rules_golden.json) verified in C# & Python
 skills/
   haa-operator/SKILL.md      Operator workflow skill covering all 12 MCP tools and safety invariants
 docs/architecture/
@@ -53,6 +62,10 @@ tools/
   - `MaaRuntimeLocator.ProbeRuntime` safely probes `MaaFramework.dll` via `NativeLibrary.TryLoad`, reads native `MaaVersion()`, checks ADB binary discovery (PATH, running processes, Windows Registry, standard LDPlayer9/MuMu paths, or `--adb`), and reports online device IDs without crashing when DLLs are absent.
   - `AdbDeviceProvider` discovers local ADB/emulator devices (`adb devices -l`) and captures PNG frames via `adb exec-out screencap -p` with strict timeouts, PNG header validation, and focused window/activity `AUTH_SCREEN_BLOCKED` protection (supporting both `dumpsys window displays` and Android 9 `dumpsys window windows`).
   - `MaaExecutionBackend` loads `MaaFramework.dll` / `MaaAgentClient.dll`, wraps the Python Agent child process in a Windows Job Object (`KILL_ON_JOB_CLOSE`), injects `budget.v1`, forwards structured `EngineEvent` stage/log records into the execution ledger, and returns explicit structured error codes (`MAA_RUNTIME_NOT_FOUND`, `ADB_NOT_FOUND`, `DEVICE_OFFLINE`) when run without a live runtime/device.
+- **Wave 0 & Wave 1 Native In-Process Agent (`Haa.Engine.Maa` + `Haa.Engine.NativeAgent`)**:
+  - `MaaCustomHandlerRegistry` binds in-process `[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]` callbacks to `MaaResourceRegisterCustomAction` / `MaaResourceRegisterCustomRecognition` with tracked `GCHandle` cleanup and injects `HAA_AGENT_SKIP_HANDLERS=<csv>` into the fallback Python Agent subprocess for seamless Strangler-Fig coexistence.
+  - `Haa.Engine.NativeAgent` ships 6 Wave 1 native actions (`Counter`, `Debug`, `DungeonFail`, `InfoShareAction`, `MissionLogic`, `ResourceRecord` with `TinyOcrBridge` graceful fallback and atomic `data/state.json` persistence) plus the zero-allocation `SupportRuleVm` (`rule_bc.v1`) cross-verified in C# and Python against `tests/golden/support_rules_golden.json`.
+  - Controlled via `--native-handlers auto|none|<csv>` on `haa serve`, `haa mcp`, `haa doctor`, and `haa submit`, and reported in `haa doctor` / `haa_diagnose_inspect`.
 - **Standards-Compliant Stdio MCP Server (`haa mcp`)**:
   - Negotiates protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
   - Enforces JSON-RPC 2.0 semantics (notification vs `id: null`, `notifications/cancelled`, async non-blocking loop, stderr-only logging).
@@ -74,6 +87,7 @@ Build and run unit tests:
 dotnet build Haa.Engine.sln -c Release -warnaserror
 dotnet run --project tests/Haa.Engine.Tests/Haa.Engine.Tests.csproj -c Release --no-build
 dotnet run --project tests/Haa.Engine.Planner.Tests/Haa.Engine.Planner.Tests.csproj -c Release --no-build
+dotnet run --project tests/Haa.Engine.NativeAgent.Tests/Haa.Engine.NativeAgent.Tests.csproj -c Release --no-build
 ```
 
 Run diagnostics (`haa doctor`), strictly read-only MaaFramework live probe (`haa maa-probe`, 0 taps), or plan AP allocation (`haa plan ap`):

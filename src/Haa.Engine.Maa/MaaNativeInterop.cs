@@ -455,6 +455,40 @@ public static partial class MaaNativeInterop
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaImageBufferIsEmpty(nint handle);
 
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaImageBufferSetRawData(nint handle, nint data, int width, int height, int type);
+
+    // ---- RectBuffer ----
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaRectCreate();
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial void MaaRectDestroy(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial int MaaRectGetX(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial int MaaRectGetY(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial int MaaRectGetW(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial int MaaRectGetH(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaRectSet(nint handle, int x, int y, int w, int h);
+
     // ---- Controller ----
 
     [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
@@ -507,6 +541,22 @@ public static partial class MaaNativeInterop
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaControllerGetUuid(nint ctrl, nint stringBuffer);
 
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostClickV2(nint ctrl, int x, int y, int contact, int pressure);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostTouchDown(nint ctrl, int contact, int x, int y, int pressure);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostTouchMove(nint ctrl, int contact, int x, int y, int pressure);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostTouchUp(nint ctrl, int contact);
+
     // ---- Resource ----
 
     [LibraryImport(FrameworkDll)]
@@ -540,6 +590,73 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaResourceClear(nint res);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceRegisterCustomRecognition(
+        nint res,
+        string name,
+        nint recognizerCallback,
+        nint transArg);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceUnregisterCustomRecognition(nint res, string name);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceClearCustomRecognition(nint res);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceRegisterCustomAction(
+        nint res,
+        string name,
+        nint actionCallback,
+        nint transArg);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceUnregisterCustomAction(nint res, string name);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceClearCustomAction(nint res);
+
+    // ---- Context ----
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaContextRunTask(nint context, string entry, string pipelineOverrideJson);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaContextRunRecognition(
+        nint context,
+        string entry,
+        string pipelineOverrideJson,
+        nint imageBuffer);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaContextRunAction(
+        nint context,
+        string entry,
+        string pipelineOverrideJson,
+        nint boxRectHandle,
+        string recoDetail);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaContextGetNodeData(nint context, string name, nint outStringBuffer);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaContextGetTaskId(nint context);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaContextGetTasker(nint context);
 
     // ---- Tasker ----
 
@@ -594,6 +711,27 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial void MaaTaskerRemoveSink(nint tasker, long sinkId);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaTaskerGetResource(nint tasker);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaTaskerGetController(nint tasker);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaTaskerGetRecognitionDetail(
+        nint tasker,
+        long recoId,
+        nint outName,
+        nint outAlgorithm,
+        out byte outHit,
+        nint outBox,
+        nint outDetailJson,
+        nint outRawImage,
+        nint outDrawImages);
 
     // ---- AgentClient ----
 
@@ -712,4 +850,18 @@ public static partial class MaaNativeInterop
             return "";
         return Marshal.PtrToStringUTF8(ptr, size) ?? "";
     }
+
+    public static MaaRect ReadRect(nint rectHandle)
+    {
+        if (rectHandle == nint.Zero)
+            return default;
+        return new MaaRect(
+            MaaRectGetX(rectHandle),
+            MaaRectGetY(rectHandle),
+            MaaRectGetW(rectHandle),
+            MaaRectGetH(rectHandle));
+    }
+
+    public static bool WriteRect(nint rectHandle, MaaRect rect)
+        => rectHandle != nint.Zero && MaaRectSet(rectHandle, rect.X, rect.Y, rect.Width, rect.Height) != 0;
 }

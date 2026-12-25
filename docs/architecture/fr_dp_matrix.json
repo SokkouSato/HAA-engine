@@ -77,8 +77,8 @@
       "layer": "adapter",
       "project": "src/Haa.Engine.Maa/Haa.Engine.Maa.csproj",
       "allow_external_packages": false,
-      "fr": "FR-6 Real MaaFramework native P/Invoke execution backend, runtime/ADB probe, Job-Object agent lifecycle, and ADB device provider",
-      "dp": "DP-6 MaaExecutionBackend, MaaNativeInterop, MaaDiagnosticsProvider, WindowsJobObject, AdbDeviceProvider (Haa.Engine.Maa)",
+      "fr": "FR-6 Real MaaFramework native P/Invoke execution backend, in-process custom handler host (Wave 0), HAA_AGENT_SKIP_HANDLERS coexistence, runtime/ADB probe, Job-Object agent lifecycle, and ADB device provider",
+      "dp": "DP-6 MaaExecutionBackend, MaaNativeInterop, MaaCustomHandlerRegistry, NativeMaaActionContext, MaaDiagnosticsProvider, WindowsJobObject, AdbDeviceProvider (Haa.Engine.Maa)",
       "depends_on": [
         "engine_abstractions",
         "execution_kernel"
@@ -97,19 +97,34 @@
       ]
     },
     {
+      "id": "native_agent",
+      "kind": "tool",
+      "layer": "tool",
+      "project": "src/Haa.Engine.NativeAgent/Haa.Engine.NativeAgent.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-8 Wave 1 in-process native custom actions (Counter, Debug, DungeonFail, InfoShareAction, MissionLogic, ResourceRecord), cross-language rule_bc.v1 SupportRuleVm, TinyOcrBridge, and atomic state.json writer",
+      "dp": "DP-8 Wave1NativeAgentRegistration, SupportRuleVm, TinyOcrBridge, AtomicStateStore, and Wave 1 action handlers (Haa.Engine.NativeAgent, depends ONLY on Abstractions, Engine, Maa)",
+      "depends_on": [
+        "engine_abstractions",
+        "execution_kernel",
+        "maa_adapter"
+      ]
+    },
+    {
       "id": "cli_mcp_host",
       "kind": "tool",
       "layer": "cli",
       "project": "src/Haa.Cli/Haa.Cli.csproj",
       "allow_external_packages": false,
-      "fr": "FR-8 Orthogonal CLI commands (serve, mcp, doctor, plan ap, catalog, state, preview, submit, cancel, events, inventory) and 12-tool permission-gated stdio MCP server",
-      "dp": "DP-8 Program, PermissionPolicy, McpProtocol, CliEngineClient, ApPlanFacade (Haa.Cli)",
+      "fr": "FR-9 Orthogonal CLI commands (serve, mcp, doctor, maa-probe, plan ap, catalog, state, preview, submit, cancel, events, inventory) with --native-handlers wiring and 12-tool permission-gated stdio MCP server",
+      "dp": "DP-9 Program, PermissionPolicy, McpProtocol, CliEngineClient, ApPlanFacade (Haa.Cli)",
       "depends_on": [
         "engine_abstractions",
         "execution_kernel",
         "ipc_transport",
         "maa_adapter",
-        "haa_planner"
+        "haa_planner",
+        "native_agent"
       ]
     }
   ]

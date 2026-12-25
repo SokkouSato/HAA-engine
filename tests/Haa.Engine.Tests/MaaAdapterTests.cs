@@ -72,6 +72,8 @@ public static class MaaAdapterTests
 
         public void ConfigureGlobal(string logDir) { }
 
+        public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry) => registry.Count;
+
         public Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct)
         {
             if (FailResourceLoad)

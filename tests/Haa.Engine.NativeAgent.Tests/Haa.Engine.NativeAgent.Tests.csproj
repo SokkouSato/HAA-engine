@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Haa.Engine.NativeAgent.Tests</RootNamespace>
+    <AssemblyName>Haa.Engine.NativeAgent.Tests</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\Haa.Engine\Haa.Engine.csproj" />
+    <ProjectReference Include="..\..\src\Haa.Engine.Maa\Haa.Engine.Maa.csproj" />
+    <ProjectReference Include="..\..\src\Haa.Engine.NativeAgent\Haa.Engine.NativeAgent.csproj" />
+    <ProjectReference Include="..\..\src\Haa.Cli\Haa.Cli.csproj" />
+  </ItemGroup>
+</Project>

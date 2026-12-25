@@ -1,0 +1,284 @@
+{
+  "schema": "rule_bc.v1.golden",
+  "tolerance": 1e-9,
+  "default_candidate": {
+    "character_name": "masakado",
+    "AR": {
+      "matched": true,
+      "name": "ar_andvari_alberich",
+      "matched_names": ["ar_andvari_alberich", "ar_extra_coin"]
+    },
+    "element": "world",
+    "Level": 80,
+    "Skill": 100,
+    "S.A.Lv": 21,
+    "HP": 9000,
+    "ATK": 8000,
+    "AR_Lv": 50,
+    "SLevel": 10,
+    "SSkill": 10,
+    "SHP": 1000,
+    "SATK": 1200,
+    "is_friend": true
+  },
+  "default_ar_data": {
+    "ar_andvari_alberich": { "effect": { "coin": 15, "rank_exp": 10 } },
+    "ar_extra_coin": { "effect": { "seed": 5 } }
+  },
+  "score_cases": [
+    {
+      "id": "weighted_linear",
+      "expression": "0.4 * HP + 0.6 * ATK",
+      "expect_valid": true,
+      "expected": 8400.0
+    },
+    {
+      "id": "all_aliases_including_ar_lv_and_sa_lv",
+      "expression": "hp + atk + lv + level + skl + skill + sa + sal + salv + sa_lv + s_a_lv + arlv + AR_Lv + slv + slevel + sskl + sskill + shp + satk + frd + friend + isfriend + is_friend",
+      "expect_valid": true,
+      "expected": 19809.0
+    },
+    {
+      "id": "precedence_and_parens",
+      "expression": "(ATK + 500) * 2 - HP / 3",
+      "expect_valid": true,
+      "expected": 14000.0
+    },
+    {
+      "id": "functions_min_max_abs",
+      "expression": "max(HP, ATK, 10000) + min(Level, Skill, AR_Lv) + abs(-125.5)",
+      "expect_valid": true,
+      "expected": 10175.5
+    },
+    {
+      "id": "multi_arg_min_max",
+      "expression": "min(50, 20, 80, 10) * max(1, 3, 2, 4)",
+      "expect_valid": true,
+      "expected": 40.0
+    },
+    {
+      "id": "chained_unary_ops",
+      "expression": "--Level + +-10 + -(SA - 25)",
+      "expect_valid": true,
+      "expected": 74.0
+    },
+    {
+      "id": "python_floored_mod_positive",
+      "expression": "17 % 5",
+      "expect_valid": true,
+      "expected": 2.0
+    },
+    {
+      "id": "python_floored_mod_neg_dividend",
+      "expression": "-7 % 3",
+      "expect_valid": true,
+      "expected": 2.0
+    },
+    {
+      "id": "python_floored_mod_neg_divisor",
+      "expression": "7 % -3",
+      "expect_valid": true,
+      "expected": -2.0
+    },
+    {
+      "id": "python_floored_mod_both_neg",
+      "expression": "-7 % -3",
+      "expect_valid": true,
+      "expected": -1.0
+    },
+    {
+      "id": "python_floored_mod_exact_zero",
+      "expression": "-6 % 3",
+      "expect_valid": true,
+      "expected": 0.0
+    },
+    {
+      "id": "seed_fallback_when_base_stats_zero",
+      "expression": "ATK + HP + LV + SKL + FRD * 100",
+      "candidate": {
+        "HP": 0,
+        "ATK": 0,
+        "Level": 0,
+        "Skill": 0,
+        "SHP": 500,
+        "SATK": 700,
+        "SLevel": 12,
+        "SSkill": 15,
+        "is_friend": false
+      },
+      "expect_valid": true,
+      "expected": 1227.0
+    },
+    {
+      "id": "leading_decimal_literal",
+      "expression": ".5 * ATK + 2.5 * AR_Lv",
+      "expect_valid": true,
+      "expected": 4125.0
+    },
+    {
+      "id": "reject_empty",
+      "expression": "   ",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_div_by_zero",
+      "expression": "ATK / (SA - 21)",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_mod_by_zero",
+      "expression": "ATK % (AR_Lv - 50)",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_dotted_identifier",
+      "expression": "S.A.Lv * 100",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_scientific_notation",
+      "expression": "1e5 + ATK",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_min_arity_1",
+      "expression": "min(ATK)",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_max_arity_0",
+      "expression": "max()",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_abs_arity_2",
+      "expression": "abs(HP, ATK)",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_trailing_comma",
+      "expression": "min(HP, ATK,)",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_unknown_variable",
+      "expression": "ATK + MAGIC",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_unknown_function",
+      "expression": "pow(2, 3)",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_excessive_nesting",
+      "expression": "(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))",
+      "expect_valid": false
+    }
+  ],
+  "filter_cases": [
+    {
+      "id": "empty_filter_matches",
+      "expression": "",
+      "expect_valid": true,
+      "expected": true
+    },
+    {
+      "id": "compound_numeric_and_friend_shorthand",
+      "expression": "FRD && ATK >= 8000 && AR_Lv == 50 && SA_Lv >= 20",
+      "expect_valid": true,
+      "expected": true
+    },
+    {
+      "id": "boolean_precedence_and_not",
+      "expression": "(ATK >= 9500 || !(HP < 7000)) and LV == 80",
+      "expect_valid": true,
+      "expected": true
+    },
+    {
+      "id": "char_regex_and_ar_effect",
+      "expression": "CHAR ~= \"masakado|horkeukamui\" && AREFF == \"coin\" && AR ~= \"andvari\"",
+      "expect_valid": true,
+      "expected": true
+    },
+    {
+      "id": "negated_regex_and_element",
+      "expression": "CHAR !~ \"shiva\" && ELEM == \"world\"",
+      "expect_valid": true,
+      "expected": true
+    },
+    {
+      "id": "element_god_normalizes_to_default",
+      "expression": "ELEM == \"default\"",
+      "candidate": {
+        "character_name": "cthugha",
+        "element": "god",
+        "ATK": 5000,
+        "HP": 5000,
+        "is_friend": false
+      },
+      "expect_valid": true,
+      "expected": true
+    },
+    {
+      "id": "seed_fallback_in_filter",
+      "expression": "ATK >= 700 && !FRD",
+      "candidate": {
+        "character_name": "testchar",
+        "element": "fire",
+        "ATK": 0,
+        "SATK": 750,
+        "is_friend": false
+      },
+      "expect_valid": true,
+      "expected": true
+    },
+    {
+      "id": "empty_character_does_not_match_empty_eq",
+      "expression": "CHAR == \"\"",
+      "candidate": {
+        "character_name": "",
+        "element": "fire",
+        "ATK": 5000,
+        "is_friend": false
+      },
+      "expect_valid": true,
+      "expected": false
+    },
+    {
+      "id": "reject_dotted_var_in_filter",
+      "expression": "S.A.Lv >= 10",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_nested_quantifier_regex",
+      "expression": "CHAR ~= \"(a+)+\"",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_repeat_alternation_regex",
+      "expression": "CHAR ~= \"(foo|bar)+\"",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_lookahead_regex",
+      "expression": "CHAR ~= \"(?=masa)masakado\"",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_backreference_regex",
+      "expression": "CHAR ~= \"(ma)\\\\1\"",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_overlong_regex",
+      "expression": "CHAR ~= \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+      "expect_valid": false
+    },
+    {
+      "id": "reject_unknown_field_in_filter",
+      "expression": "LUCK >= 10",
+      "expect_valid": false
+    }
+  ]
+}

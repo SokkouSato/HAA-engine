@@ -20,7 +20,8 @@ public sealed record MaaBackendOptions(
     string? AgentBinaryDirectory = null,
     bool UseTcpAgent = true,
     string? PreferredAgentIdentifier = null,
-    bool DisableAgent = false);
+    bool DisableAgent = false,
+    string NativeHandlersMode = "auto");
 
 public sealed record MaaNativeEvent(string Message, string DetailsJson);
 
@@ -42,6 +43,7 @@ public interface IMaaNativeSession : IDisposable
     bool IsAgentConnected { get; }
     event Action<MaaNativeEvent>? TaskerEvent;
     void ConfigureGlobal(string logDir);
+    int RegisterCustomHandlers(MaaCustomHandlerRegistry registry);
     Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct);
     Task<bool> ConnectControllerAsync(
         string adbPath,
@@ -111,6 +113,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     private long _sinkId;
     private MaaEventCallback? _callback;
     private GCHandle _callbackPin;
+    private MaaNativeCustomHandlerBinding? _customHandlerBinding;
     private bool _disposed;
 
     public string FrameworkVersion => MaaNativeInterop.GetVersionString();
@@ -201,6 +204,35 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         ThrowIfDisposed();
         if (!string.IsNullOrWhiteSpace(logDir))
             MaaNativeInterop.SetGlobalLogDir(logDir);
+    }
+
+    public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ThrowIfDisposed();
+
+        MaaNativeCustomHandlerBinding? oldBinding;
+        lock (_lock)
+        {
+            oldBinding = _customHandlerBinding;
+            _customHandlerBinding = null;
+        }
+        oldBinding?.Dispose();
+
+        if (registry.Count == 0)
+            return 0;
+
+        var binding = registry.AttachToResource(_resource);
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                binding.Dispose();
+                ThrowIfDisposed();
+            }
+            _customHandlerBinding = binding;
+        }
+        return binding.RegisteredActionCount + binding.RegisteredRecognitionCount;
     }
 
     public async Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct)
@@ -597,6 +629,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         nint res, ctrl, tasker, client;
         long sinkId;
         Task<bool>? connectTask;
+        MaaNativeCustomHandlerBinding? customHandlerBinding;
         lock (_lock)
         {
             if (_disposed)
@@ -607,9 +640,16 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             tasker = _tasker; _tasker = nint.Zero;
             client = _agentClient; _agentClient = nint.Zero;
             connectTask = _activeAgentConnectTask;
+            customHandlerBinding = _customHandlerBinding;
+            _customHandlerBinding = null;
             _controllerBound = false;
             _controllerSinkRegistered = false;
             sinkId = _sinkId; _sinkId = 0;
+        }
+
+        if (customHandlerBinding is not null)
+        {
+            try { customHandlerBinding.Dispose(); } catch { }
         }
 
         if (client != nint.Zero)
@@ -784,6 +824,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
     private readonly Func<string?> _adbPathResolver;
     private readonly IMaaNativeSessionFactory _sessionFactory;
     private readonly IAgentChildProcessLauncher _agentLauncher;
+    private readonly MaaCustomHandlerRegistry? _customHandlers;
     private readonly ConcurrentDictionary<string, ActiveRunHandle> _activeRuns = new(StringComparer.Ordinal);
 
     public event Action<EngineEvent>? EventEmitted;
@@ -793,7 +834,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         IDeviceProvider? deviceProvider = null,
         IMaaNativeSessionFactory? sessionFactory = null,
         IAgentChildProcessLauncher? agentLauncher = null,
-        Func<string?>? adbPathResolver = null)
+        Func<string?>? adbPathResolver = null,
+        MaaCustomHandlerRegistry? customHandlers = null)
     {
         _options = options ?? new MaaBackendOptions();
         var defaultAdbProvider = deviceProvider as AdbDeviceProvider
@@ -806,6 +848,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 : defaultAdbProvider?.ResolvePrimaryAdbPath());
         _sessionFactory = sessionFactory ?? new NativeMaaSessionFactory();
         _agentLauncher = agentLauncher ?? new JobObjectAgentProcessLauncher();
+        _customHandlers = customHandlers;
     }
 
     public async Task<BackendExecutionResult> ExecuteAsync(
@@ -965,6 +1008,15 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                     $"Loaded {bundleResolution.BundlePaths.Count} MaaFramework resource bundle(s) ({bundleResolution.ResourceName ?? "default"}).");
             }
 
+            // 6b. Register in-process native custom handlers (Wave 0 Strangler-Fig coexistence).
+            var skipHandlersCsv = _customHandlers?.BuildSkipHandlersEnvValue() ?? "";
+            if (_customHandlers is not null && _customHandlers.Count > 0)
+            {
+                var registeredCount = session.RegisterCustomHandlers(_customHandlers);
+                Emit("maa.native_handlers_registered", "startup", "NATIVE_HANDLERS_REGISTERED",
+                    $"Registered {registeredCount} in-process native handler(s): {skipHandlersCsv}.");
+            }
+
             // 7. Start Python Agent child process inside Windows Job Object if configured/present.
             if (!string.IsNullOrWhiteSpace(agentScript) && !string.IsNullOrWhiteSpace(pythonExe))
             {
@@ -979,6 +1031,10 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                     ["HAA_BUDGET_V1_PATH"] = budgetFilePath,
                     ["MAAFW_BINARY_PATH"] = runtimeProbe.RuntimeDirectory
                 };
+                if (!string.IsNullOrWhiteSpace(skipHandlersCsv))
+                {
+                    env["HAA_AGENT_SKIP_HANDLERS"] = skipHandlersCsv;
+                }
 
                 agentProc = _agentLauncher.Start(
                     pythonExe,
