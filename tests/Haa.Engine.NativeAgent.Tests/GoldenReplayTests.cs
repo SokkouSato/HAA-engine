@@ -1,0 +1,637 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Haa.Engine;
+using Haa.Engine.Maa;
+using Haa.Engine.NativeAgent;
+using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Rules;
+
+namespace Haa.Engine.NativeAgent.Tests;
+
+internal static class GoldenReplayTests
+{
+    private static readonly Regex CommitShaRegex = new("^[0-9a-f]{40}$", RegexOptions.Compiled);
+    private static readonly Regex LegacyDecoratorRegex = new("""@AgentServer\.custom_action\(\s*["']([^"']+)["']\s*\)""", RegexOptions.Compiled);
+
+    public static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "tests", "golden", "manifest.json")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException("Could not locate repository root containing tests/golden/manifest.json.");
+    }
+
+    private static bool IsTruthyEnv(string name)
+    {
+        var raw = (Environment.GetEnvironmentVariable(name) ?? "").Trim().ToLowerInvariant();
+        return raw is "1" or "true" or "yes" or "on";
+    }
+
+    private static string ComputeSha256Hex(string filePath)
+    {
+        var bytes = File.ReadAllBytes(filePath);
+        return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+
+    public static Task TestManifestAndHandlerParityAsync()
+    {
+        var repoRoot = FindRepoRoot();
+        var manifestPath = Path.Combine(repoRoot, "tests", "golden", "manifest.json");
+        var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+
+        Assert.Equal("golden_manifest.v1", manifest["schema"]!.GetValue<string>());
+        var legacyRepo = manifest["legacy_repo"]!.AsObject();
+        var commitSha = legacyRepo["commit_sha"]!.GetValue<string>();
+        Assert.True(CommitShaRegex.IsMatch(commitSha), $"Invalid legacy commit_sha in manifest: '{commitSha}'.");
+
+        // Verify shared fixtures exist and match declared SHA-256 digests.
+        var shared = manifest["shared_fixtures"]!.AsObject();
+        foreach (var key in new[] { "support_rules", "support_replay" })
+        {
+            var entry = shared[key]!.AsObject();
+            var rel = entry["path"]!.GetValue<string>();
+            var fullPath = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+            Assert.True(File.Exists(fullPath), $"Shared fixture missing: {rel}");
+            Assert.Equal(entry["sha256"]!.GetValue<string>(), ComputeSha256Hex(fullPath), $"SHA-256 mismatch for {rel}");
+        }
+
+        // Collect all active wave handlers from manifest and verify fixture digests.
+        var manifestHandlers = new List<string>();
+        foreach (var waveNode in manifest["waves"]!.AsArray().OfType<JsonObject>())
+        {
+            if (!string.Equals(waveNode["status"]?.GetValue<string>(), "active", StringComparison.Ordinal))
+                continue;
+            foreach (var h in waveNode["handlers"]!.AsArray().OfType<JsonObject>())
+            {
+                var hName = h["name"]!.GetValue<string>();
+                var rel = h["fixture"]!.GetValue<string>();
+                var fullPath = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                Assert.True(File.Exists(fullPath), $"Handler fixture missing for '{hName}': {rel}");
+                Assert.Equal(h["sha256"]!.GetValue<string>(), ComputeSha256Hex(fullPath), $"SHA-256 mismatch for {rel}");
+                manifestHandlers.Add(hName);
+            }
+        }
+        manifestHandlers.Sort(StringComparer.Ordinal);
+
+        using var tmp = new TempDir();
+        var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
+        Assert.Equal(manifestHandlers.Count, reg.RegisteredActionNames.Count,
+            $"Registered native handler count ({reg.RegisteredActionNames.Count}) does not match active manifest count ({manifestHandlers.Count}).");
+        for (var i = 0; i < manifestHandlers.Count; i++)
+        {
+            Assert.Equal(manifestHandlers[i], reg.RegisteredActionNames[i],
+                $"Registered native handler mismatch at index {i}.");
+        }
+
+        // Environment-configured legacy decorator parity with fail-closed strict mode.
+        var strictLegacy = IsTruthyEnv("HAA_STRICT_LEGACY");
+        var legacyRepoDir = (Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR") ?? "").Trim();
+
+        if (string.IsNullOrEmpty(legacyRepoDir))
+        {
+            if (strictLegacy)
+                throw new InvalidOperationException("HAA_STRICT_LEGACY is enabled but HAA_LEGACY_REPO_DIR is not set.");
+            return Task.CompletedTask;
+        }
+
+        var legacyAgentDir = Path.Combine(legacyRepoDir, "src", "agent");
+        if (!Directory.Exists(legacyAgentDir))
+            throw new DirectoryNotFoundException($"HAA_LEGACY_REPO_DIR is set, but legacy agent directory does not exist: {legacyAgentDir}");
+
+        var pythonRegistered = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var py in Directory.EnumerateFiles(legacyAgentDir, "*.py", SearchOption.AllDirectories))
+        {
+            foreach (Match m in LegacyDecoratorRegex.Matches(File.ReadAllText(py)))
+                pythonRegistered.Add(m.Groups[1].Value);
+        }
+
+        foreach (var nativeName in reg.RegisteredActionNames)
+        {
+            Assert.True(pythonRegistered.Contains(nativeName),
+                $"Native Wave 1 handler '{nativeName}' not found in HAA_LEGACY_REPO_DIR @AgentServer.custom_action decorators.");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public static Task TestSupportReplayV1GoldenAsync()
+    {
+        var repoRoot = FindRepoRoot();
+        var replayPath = Path.Combine(repoRoot, "tests", "golden", "support_replay_v1.json");
+        var root = JsonNode.Parse(File.ReadAllText(replayPath))!.AsObject();
+        Assert.Equal("support_replay.v1", root["schema"]!.GetValue<string>());
+
+        var tol = root["tolerance"]!.GetValue<double>();
+        var defaultArData = root["default_ar_data"]!.AsObject();
+        var episodes = root["episodes"]!.AsArray().OfType<JsonObject>().ToList();
+        Assert.True(episodes.Count > 0, "support_replay.v1 must contain at least one episode.");
+
+        var categories = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var ep in episodes)
+        {
+            var id = ep["id"]!.GetValue<string>();
+            var category = ep["category"]!.GetValue<string>();
+            categories.Add(category);
+
+            switch (category)
+            {
+                case "scoring":
+                case "filtering":
+                    RunScoringOrFilteringEpisode(id, ep, defaultArData, tol);
+                    break;
+                case "ocr_fallback":
+                    RunOcrFallbackEpisode(id, ep);
+                    break;
+                case "action_trace":
+                    RunActionTraceEpisode(id, ep);
+                    break;
+                default:
+                    throw new InvalidOperationException($"Unknown support_replay.v1 category '{category}' in episode '{id}'.");
+            }
+        }
+
+        foreach (var required in new[] { "scoring", "filtering", "ocr_fallback", "action_trace" })
+            Assert.True(categories.Contains(required), $"support_replay.v1 missing required category '{required}'.");
+
+        return Task.CompletedTask;
+    }
+
+    public static Task TestWave1ActionGoldenFixturesAsync()
+    {
+        var repoRoot = FindRepoRoot();
+        var manifestPath = Path.Combine(repoRoot, "tests", "golden", "manifest.json");
+        var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+
+        var totalCases = 0;
+        foreach (var wave in manifest["waves"]!.AsArray().OfType<JsonObject>())
+        {
+            if (!string.Equals(wave["status"]?.GetValue<string>(), "active", StringComparison.Ordinal))
+                continue;
+
+            foreach (var h in wave["handlers"]!.AsArray().OfType<JsonObject>())
+            {
+                var handlerName = h["name"]!.GetValue<string>();
+                var rel = h["fixture"]!.GetValue<string>();
+                var fullPath = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                var fixture = JsonNode.Parse(File.ReadAllText(fullPath))!.AsObject();
+
+                Assert.Equal("wave1_action_golden.v1", fixture["schema"]!.GetValue<string>());
+                Assert.Equal(handlerName, fixture["handler_name"]!.GetValue<string>());
+
+                foreach (var testCase in fixture["cases"]!.AsArray().OfType<JsonObject>())
+                {
+                    var caseId = testCase["id"]!.GetValue<string>();
+                    RunActionCase($"wave1/{handlerName}/{caseId}", handlerName, testCase);
+                    totalCases++;
+                }
+            }
+        }
+
+        Assert.True(totalCases >= 18, $"Expected at least 18 Wave 1 golden action cases, ran {totalCases}.");
+        return Task.CompletedTask;
+    }
+
+    private static void RunScoringOrFilteringEpisode(string id, JsonObject ep, JsonObject defaultArData, double tol)
+    {
+        var arData = ep["ar_data"] as JsonObject ?? defaultArData;
+        var filterExpr = ep["filter_expression"]?.GetValue<string>() ?? "";
+        var scoreExpr = ep["score_expression"]?.GetValue<string>() ?? "";
+        var candidates = ep["candidates"]!.AsArray().OfType<JsonObject>().ToList();
+        var expected = ep["expected"]!.AsObject();
+
+        var expectFilterValid = expected["filter_valid"]?.GetValue<bool>() ?? true;
+        var expectScoreValid = expected["score_valid"]?.GetValue<bool>() ?? true;
+
+        var compiledFilter = SupportRuleVm.CompileFilterExpression(filterExpr);
+        Assert.Equal(expectFilterValid, compiledFilter.IsValid, $"Episode '{id}': filter compile validity mismatch.");
+        if (!expectFilterValid)
+            return;
+
+        var matched = new List<JsonObject>();
+        foreach (var candObj in candidates)
+        {
+            var cand = Program.BuildCandidate(candObj, arData);
+            if (compiledFilter.Program!.Evaluate(cand))
+                matched.Add(candObj);
+        }
+
+        var expectedMatchedIds = ReadStringArray(expected["matched_candidate_ids"]!.AsArray());
+        var actualMatchedIds = matched.Select(c => c["id"]!.GetValue<string>()).ToList();
+        AssertStringListEqual(expectedMatchedIds, actualMatchedIds, $"Episode '{id}': matched_candidate_ids mismatch.");
+
+        var compiledScore = SupportRuleVm.CompileScoreFormula(scoreExpr);
+        if (!expectScoreValid)
+        {
+            if (compiledScore.IsValid)
+            {
+                foreach (var candObj in matched)
+                {
+                    var evalErr = compiledScore.Program!.Evaluate(Program.BuildStats(candObj));
+                    Assert.False(evalErr.Ok, $"Episode '{id}': expected score failure but succeeded.");
+                }
+            }
+            return;
+        }
+
+        Assert.True(compiledScore.IsValid, $"Episode '{id}': score formula failed compile: {compiledScore.Error}");
+        var scored = new List<(int Index, string Id, double Score)>();
+        for (var i = 0; i < matched.Count; i++)
+        {
+            var candObj = matched[i];
+            var eval = compiledScore.Program!.Evaluate(Program.BuildStats(candObj));
+            Assert.True(eval.Ok, $"Episode '{id}': score eval failed: {eval.Error}");
+            scored.Add((i, candObj["id"]!.GetValue<string>(), eval.Score));
+        }
+
+        scored.Sort((a, b) =>
+        {
+            var cmp = b.Score.CompareTo(a.Score);
+            return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+        });
+
+        var expectedRankedIds = ReadStringArray(expected["ranked_candidate_ids"]!.AsArray());
+        var actualRankedIds = scored.Select(s => s.Id).ToList();
+        AssertStringListEqual(expectedRankedIds, actualRankedIds, $"Episode '{id}': ranked_candidate_ids mismatch.");
+
+        var expectedSelected = expected["selected_candidate_id"]?.GetValue<string>();
+        var actualSelected = actualRankedIds.Count > 0 ? actualRankedIds[0] : null;
+        Assert.Equal(expectedSelected, actualSelected, $"Episode '{id}': selected_candidate_id mismatch.");
+
+        if (expected["scores"] is JsonObject expScores)
+        {
+            var actualScoreMap = scored.ToDictionary(s => s.Id, s => s.Score, StringComparer.Ordinal);
+            foreach (var (cid, scoreNode) in expScores)
+            {
+                var expVal = scoreNode!.GetValue<double>();
+                Assert.True(actualScoreMap.TryGetValue(cid, out var actVal), $"Episode '{id}': missing score for '{cid}'.");
+                Assert.Close(expVal, actVal, tol, $"Episode '{id}': score mismatch for '{cid}'.");
+            }
+        }
+    }
+
+    private static void RunOcrFallbackEpisode(string id, JsonObject ep)
+    {
+        using var tmp = new TempDir();
+        SeedInitialState(tmp.Root, ep["initial_state"] as JsonObject);
+        var now = ParseTimestamp(ep["timestamp_utc"]?.GetValue<string>());
+
+        var tinyCfg = ep["tiny_ocr"]!.AsObject();
+        var (tinyMock, frame) = BuildTinyOcrAndFrame(tinyCfg);
+        var store = new AtomicStateStore(tmp.Root);
+        var action = new ResourceRecordAction(store, tinyMock, clock: () => now);
+
+        var ctx = new FakeActionContext { CachedFrame = frame };
+        var step = ep["step"]!.AsObject();
+        var param = BuildActionParam(step, "ResourceRecord");
+        var actualRet = action.Run(ctx, param);
+
+        var expected = ep["expected"]!.AsObject();
+        Assert.Equal(expected["return_value"]!.GetValue<bool>(), actualRet, $"Episode '{id}': return_value mismatch.");
+        Assert.Equal(expected["tiny_ocr_called"]!.GetValue<bool>(), tinyMock.CallCount > 0, $"Episode '{id}': tiny_ocr_called mismatch.");
+
+        VerifyExpectedResourcesAndPreservedKeys($"Episode '{id}'", tmp.Root, now, expected);
+    }
+
+    private static void RunActionTraceEpisode(string id, JsonObject ep)
+    {
+        using var tmp = new TempDir();
+        SeedInitialState(tmp.Root, ep["initial_state"] as JsonObject);
+        var sessions = new NativeSessionStore();
+        var store = new AtomicStateStore(tmp.Root);
+        var logs = new List<string>();
+        var now = ParseTimestamp(ep["timestamp_utc"]?.GetValue<string>());
+        var guard = new NativeTimeoutGuard(() => now);
+
+        var sessionKey = ep["session_key"]?.GetValue<string>() ?? $"trace-{id}";
+        var session = sessions.GetOrCreate(sessionKey);
+        if (ep["initial_session"] is JsonObject initSess)
+            ApplySessionOverrides(session, initSess);
+
+        var ctx = new FakeActionContext { SessionKey = sessionKey };
+        PopulateNodeData(ctx, ep["node_data"] as JsonObject);
+
+        var steps = ep["steps"]!.AsArray().OfType<JsonObject>().ToList();
+        for (var i = 0; i < steps.Count; i++)
+        {
+            var step = steps[i];
+            if (step["session_overrides"] is JsonObject stepOv)
+                ApplySessionOverrides(session, stepOv);
+            ctx.IsStopping = step["is_stopping"]?.GetValue<bool>() ?? false;
+            ctx.ThrowOnRunTask = step["throw_on_run_task"]?.GetValue<bool>() ?? false;
+
+            var actionName = step["action"]!.GetValue<string>();
+            var tinyCfg = step["tiny_ocr"] as JsonObject;
+            var (tinyMock, frame) = BuildTinyOcrAndFrame(tinyCfg);
+            if (frame is not null)
+                ctx.CachedFrame = frame;
+
+            var action = CreateAction(actionName, sessions, store, guard, tinyMock, logs, now);
+            var ret = action.Run(ctx, BuildActionParam(step, actionName));
+            Assert.Equal(step["expected_return"]!.GetValue<bool>(), ret,
+                $"Episode '{id}' step[{i}] ({actionName}) return mismatch.");
+        }
+
+        VerifyExpectedOutcomes($"Episode '{id}'", tmp.Root, now, session, ctx, logs, ep["expected_final"]!.AsObject());
+    }
+
+    private static void RunActionCase(string prefix, string handlerName, JsonObject testCase)
+    {
+        using var tmp = new TempDir();
+        SeedInitialState(tmp.Root, testCase["initial_state"] as JsonObject);
+        var sessions = new NativeSessionStore();
+        var store = new AtomicStateStore(tmp.Root);
+        var logs = new List<string>();
+        var now = ParseTimestamp(testCase["timestamp_utc"]?.GetValue<string>());
+        var guard = new NativeTimeoutGuard(() => now);
+
+        var sessionKey = testCase["session_key"]?.GetValue<string>() ?? $"case-{prefix}";
+        var session = sessions.GetOrCreate(sessionKey);
+        if (testCase["initial_session"] is JsonObject initSess)
+            ApplySessionOverrides(session, initSess);
+
+        var ctx = new FakeActionContext { SessionKey = sessionKey };
+        PopulateNodeData(ctx, testCase["node_data"] as JsonObject);
+
+        var caseTinyCfg = testCase["tiny_ocr"] as JsonObject;
+        var steps = testCase["steps"]!.AsArray().OfType<JsonObject>().ToList();
+        for (var i = 0; i < steps.Count; i++)
+        {
+            var step = steps[i];
+            if (step["session_overrides"] is JsonObject stepOv)
+                ApplySessionOverrides(session, stepOv);
+            ctx.IsStopping = step["is_stopping"]?.GetValue<bool>() ?? false;
+            ctx.ThrowOnRunTask = step["throw_on_run_task"]?.GetValue<bool>() ?? false;
+
+            var tinyCfg = step["tiny_ocr"] as JsonObject ?? caseTinyCfg;
+            var (tinyMock, frame) = BuildTinyOcrAndFrame(tinyCfg);
+            ctx.CachedFrame = frame;
+
+            var action = CreateAction(handlerName, sessions, store, guard, tinyMock, logs, now);
+            var ret = action.Run(ctx, BuildActionParam(step, handlerName));
+            Assert.Equal(step["expected_return"]!.GetValue<bool>(), ret,
+                $"{prefix} step[{i}] return mismatch.");
+        }
+
+        if (testCase["expected"] is JsonObject expected)
+            VerifyExpectedOutcomes(prefix, tmp.Root, now, session, ctx, logs, expected);
+    }
+
+    private static IMaaCustomAction CreateAction(
+        string handlerName,
+        NativeSessionStore sessions,
+        AtomicStateStore store,
+        NativeTimeoutGuard guard,
+        ITinyOcrEngine? tinyOcr,
+        List<string> logs,
+        DateTimeOffset now) => handlerName switch
+    {
+        CounterAction.HandlerName => new CounterAction(sessions),
+        DebugAction.HandlerName => new DebugAction(store, msg => logs.Add(msg)),
+        DungeonFailAction.HandlerName => new DungeonFailAction(),
+        InfoShareAction.HandlerName => new InfoShareAction(sessions),
+        MissionLogicAction.HandlerName => new MissionLogicAction(sessions, guard),
+        ResourceRecordAction.HandlerName => new ResourceRecordAction(store, tinyOcr, guard, () => now),
+        _ => throw new InvalidOperationException($"Unsupported Wave 1 action: '{handlerName}'.")
+    };
+
+    private static (FakeTinyOcrEngine Mock, MaaBgrFrame? Frame) BuildTinyOcrAndFrame(JsonObject? tinyCfg)
+    {
+        if (tinyCfg is null)
+            return (new FakeTinyOcrEngine(false, []), null);
+
+        var available = tinyCfg["available"]?.GetValue<bool>() ?? false;
+        var frameValid = tinyCfg["frame_valid_720p"]?.GetValue<bool>() ?? true;
+        var items = new List<TinyOcrItemResult>();
+        if (tinyCfg["batch_results"] is JsonArray arr)
+        {
+            foreach (var item in arr.OfType<JsonObject>())
+            {
+                var text = item["text"]?.GetValue<string>() ?? "";
+                var conf = (float)(item["confidence"]?.GetValue<double>() ?? 0.0);
+                items.Add(new TinyOcrItemResult(text, conf));
+            }
+        }
+        var frame = frameValid ? new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3) : null;
+        return (new FakeTinyOcrEngine(available, items), frame);
+    }
+
+    private static MaaActionParam BuildActionParam(JsonObject step, string actionName)
+    {
+        var nodeName = step["node_name"]?.GetValue<string>() ?? "";
+        var customParam = step["custom_action_param"]?.GetValue<string>() ?? "";
+        MaaRecognitionDetail? recoDetail = null;
+        if (step["recognition_detail"] is JsonObject recoObj)
+        {
+            var algo = recoObj["algorithm"]?.GetValue<string>() ?? "OCR";
+            var rawJson = recoObj["raw_detail_json"]?.GetValue<string>() ?? "{}";
+            var filtered = new List<MaaOcrItem>();
+            if (recoObj["filtered_results"] is JsonArray fArr)
+            {
+                foreach (var f in fArr.OfType<JsonObject>())
+                {
+                    var text = f["text"]?.GetValue<string>() ?? "";
+                    var score = f["score"]?.GetValue<double>() ?? 0.9;
+                    filtered.Add(new MaaOcrItem(text, default, score));
+                }
+            }
+            recoDetail = new MaaRecognitionDetail(1, nodeName, algo, true, default, rawJson, filtered, filtered);
+        }
+        return new MaaActionParam(1, nodeName, actionName, customParam, recoDetail is not null ? 1 : 0, default, recoDetail);
+    }
+
+    private static void SeedInitialState(string workspaceRoot, JsonObject? initialState)
+    {
+        if (initialState is null || initialState.Count == 0)
+            return;
+        var statePath = Path.Combine(workspaceRoot, "data", "state.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(statePath)!);
+        File.WriteAllText(statePath, initialState.ToJsonString());
+    }
+
+    private static void PopulateNodeData(FakeActionContext ctx, JsonObject? nodeData)
+    {
+        if (nodeData is null)
+            return;
+        foreach (var (k, v) in nodeData)
+        {
+            if (v is null) continue;
+            ctx.NodeData[k] = v is JsonValue jv && jv.GetValueKind() == JsonValueKind.String
+                ? jv.GetValue<string>()
+                : v.ToJsonString();
+        }
+    }
+
+    private static void ApplySessionOverrides(NativeSessionState s, JsonObject obj)
+    {
+        foreach (var (k, v) in obj)
+        {
+            if (v is null) continue;
+            switch (k)
+            {
+                case "is_first_run": s.IsFirstRun = v.GetValue<bool>(); break;
+                case "combat_set": s.CombatSet = v.GetValue<bool>(); break;
+                case "select_support_fast": s.SelectSupportFast = v.GetValue<bool>(); break;
+                case "auto_combat_mode": s.AutoCombatMode = v.GetValue<bool>(); break;
+                case "show_support": s.ShowSupport = v.GetValue<bool>(); break;
+                case "current_lang": s.CurrentLang = v.GetValue<string>(); break;
+                case "current_quest_name": s.CurrentQuestName = v.GetValue<string>(); break;
+                case "last_loot_summary": s.LastLootSummary = v.GetValue<string>(); break;
+                case "challenge_goal_mode": s.ChallengeGoalMode = v.GetValue<string>(); break;
+                case "counter": s.Counter = v.GetValue<int>(); break;
+                case "completed_runs": s.CompletedRuns = v.GetValue<int>(); break;
+                case "stage_ap_cost": s.StageApCost = v.GetValue<int>(); break;
+                case "consumed_ap": s.ConsumedAp = v.GetValue<int>(); break;
+                case "ap_upper_limit": s.ApUpperLimit = v.GetValue<int>(); break;
+                case "last_loot_run_index": s.LastLootRunIndex = v.GetValue<int>(); break;
+                case "challenge_goal_value": s.ChallengeGoalValue = v.GetValue<int>(); break;
+                case "leader_pos":
+                    s.LeaderPos = v.AsArray().Select(n => n!.GetValue<int>()).ToList();
+                    break;
+                case "drink_times":
+                    s.DrinkTimes = v.AsObject().ToDictionary(kv => kv.Key, kv => kv.Value!.GetValue<int>(), StringComparer.Ordinal);
+                    break;
+            }
+        }
+    }
+
+    private static void VerifyExpectedOutcomes(
+        string prefix,
+        string workspaceRoot,
+        DateTimeOffset now,
+        NativeSessionState session,
+        FakeActionContext ctx,
+        List<string> logs,
+        JsonObject expected)
+    {
+        if (expected["session"] is JsonObject expSess)
+        {
+            foreach (var (k, v) in expSess)
+            {
+                switch (k)
+                {
+                    case "is_first_run": Assert.Equal(v!.GetValue<bool>(), session.IsFirstRun, $"{prefix}: session.is_first_run"); break;
+                    case "combat_set": Assert.Equal(v!.GetValue<bool>(), session.CombatSet, $"{prefix}: session.combat_set"); break;
+                    case "select_support_fast": Assert.Equal(v!.GetValue<bool>(), session.SelectSupportFast, $"{prefix}: session.select_support_fast"); break;
+                    case "auto_combat_mode": Assert.Equal(v!.GetValue<bool>(), session.AutoCombatMode, $"{prefix}: session.auto_combat_mode"); break;
+                    case "show_support": Assert.Equal(v!.GetValue<bool>(), session.ShowSupport, $"{prefix}: session.show_support"); break;
+                    case "current_lang": Assert.Equal(v!.GetValue<string>(), session.CurrentLang, $"{prefix}: session.current_lang"); break;
+                    case "current_quest_name": Assert.Equal(v!.GetValue<string>(), session.CurrentQuestName, $"{prefix}: session.current_quest_name"); break;
+                    case "counter": Assert.Equal(v!.GetValue<int>(), session.Counter, $"{prefix}: session.counter"); break;
+                    case "completed_runs": Assert.Equal(v!.GetValue<int>(), session.CompletedRuns, $"{prefix}: session.completed_runs"); break;
+                    case "stage_ap_cost": Assert.Equal(v!.GetValue<int>(), session.StageApCost, $"{prefix}: session.stage_ap_cost"); break;
+                    case "consumed_ap": Assert.Equal(v!.GetValue<int>(), session.ConsumedAp, $"{prefix}: session.consumed_ap"); break;
+                    case "leader_pos":
+                        var expPos = v!.AsArray().Select(n => n!.GetValue<int>()).ToList();
+                        Assert.Equal(expPos.Count, session.LeaderPos.Count, $"{prefix}: session.leader_pos.Count");
+                        for (var i = 0; i < expPos.Count; i++)
+                            Assert.Equal(expPos[i], session.LeaderPos[i], $"{prefix}: session.leader_pos[{i}]");
+                        break;
+                    case "drink_times":
+                        foreach (var (dk, dv) in v!.AsObject())
+                            Assert.Equal(dv!.GetValue<int>(), session.DrinkTimes[dk], $"{prefix}: session.drink_times[{dk}]");
+                        break;
+                }
+            }
+        }
+
+        if (expected["run_tasks"] is JsonArray expTasks)
+            AssertStringListEqual(ReadStringArray(expTasks), ctx.RunTasks, $"{prefix}: run_tasks");
+
+        if (expected["touch_trace"] is JsonArray expTouch)
+            AssertStringListEqual(ReadStringArray(expTouch), ctx.TouchTrace, $"{prefix}: touch_trace");
+
+        if (expected["sleeps"] is JsonArray expSleeps)
+        {
+            var expectedSleeps = expSleeps.Select(n => n!.GetValue<int>()).ToList();
+            Assert.Equal(expectedSleeps.Count, ctx.Sleeps.Count, $"{prefix}: sleeps.Count");
+            for (var i = 0; i < expectedSleeps.Count; i++)
+                Assert.Equal(expectedSleeps[i], ctx.Sleeps[i], $"{prefix}: sleeps[{i}]");
+        }
+
+        if (expected["ocr_debug_log_contains"] is JsonArray expOcrLog)
+        {
+            var logFile = Path.Combine(workspaceRoot, "debug", "ocr_detail.log");
+            Assert.True(File.Exists(logFile), $"{prefix}: expected debug/ocr_detail.log to exist.");
+            var content = File.ReadAllText(logFile);
+            foreach (var needle in ReadStringArray(expOcrLog))
+                Assert.Contains(needle, content, $"{prefix}: ocr_detail.log missing '{needle}'.");
+        }
+
+        if (expected["log_contains"] is JsonArray expLogs)
+        {
+            foreach (var needle in ReadStringArray(expLogs))
+                Assert.True(logs.Any(l => l.Contains(needle, StringComparison.Ordinal)),
+                    $"{prefix}: callback logs missing '{needle}'.");
+        }
+
+        if (expected["resources"] is not null || expected["preserved_keys"] is not null)
+            VerifyExpectedResourcesAndPreservedKeys(prefix, workspaceRoot, now, expected);
+    }
+
+    private static void VerifyExpectedResourcesAndPreservedKeys(
+        string prefix,
+        string workspaceRoot,
+        DateTimeOffset now,
+        JsonObject expected)
+    {
+        var reader = new AppStateReader();
+        var snap = reader.ReadAppState(workspaceRoot, nowUtc: now.AddSeconds(5));
+        if (expected["resources"] is JsonObject expRes)
+        {
+            Assert.True(snap.Exists, $"{prefix}: expected data/state.json to exist.");
+            if (expRes["Stone"] is JsonValue stVal)
+                Assert.Equal(stVal.GetValue<long>(), snap.Stone ?? -1L, $"{prefix}: Stone mismatch.");
+            if (expRes["RF"] is JsonValue rfVal)
+                Assert.Equal(rfVal.GetValue<long>(), snap.Rf ?? -1L, $"{prefix}: RF mismatch.");
+            if (expRes["Coin"] is JsonValue coinVal)
+                Assert.Equal(coinVal.GetValue<long>(), snap.Coin ?? -1L, $"{prefix}: Coin mismatch.");
+            if (expRes["AP"] is JsonObject apObj)
+            {
+                Assert.NotNull(snap.Ap, $"{prefix}: AP expected non-null.");
+                Assert.Equal(apObj["value"]!.GetValue<int>(), snap.Ap!.Value, $"{prefix}: AP.value mismatch.");
+                Assert.Equal(apObj["upper_limit"]!.GetValue<int>(), snap.Ap.UpperLimit, $"{prefix}: AP.upper_limit mismatch.");
+            }
+            if (expRes["DP"] is JsonObject dpObj)
+            {
+                Assert.NotNull(snap.Dp, $"{prefix}: DP expected non-null.");
+                Assert.Equal(dpObj["value"]!.GetValue<int>(), snap.Dp!.Value, $"{prefix}: DP.value mismatch.");
+            }
+        }
+
+        if (expected["preserved_keys"] is JsonObject preserved && preserved.Count > 0)
+        {
+            var statePath = Path.Combine(workspaceRoot, "data", "state.json");
+            var rawObj = JsonNode.Parse(File.ReadAllText(statePath))!.AsObject();
+            var haa = rawObj["HAA"]!.AsObject();
+            foreach (var (pk, pv) in preserved)
+                Assert.Equal(pv!.GetValue<string>(), haa[pk]!.GetValue<string>(), $"{prefix}: preserved key '{pk}' mismatch.");
+        }
+    }
+
+    private static DateTimeOffset ParseTimestamp(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+        {
+            return parsed;
+        }
+        return new DateTimeOffset(2026, 12, 25, 14, 30, 0, TimeSpan.Zero);
+    }
+
+    private static List<string> ReadStringArray(JsonArray arr)
+        => arr.Select(n => n!.GetValue<string>()).ToList();
+
+    private static void AssertStringListEqual(List<string> expected, List<string> actual, string message)
+    {
+        Assert.Equal(expected.Count, actual.Count, $"{message} (count expected={expected.Count}, actual={actual.Count})");
+        for (var i = 0; i < expected.Count; i++)
+            Assert.Equal(expected[i], actual[i], $"{message} (index {i})");
+    }
+}

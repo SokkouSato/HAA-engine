@@ -1,0 +1,89 @@
+{
+  "schema": "wave1_action_golden.v1",
+  "wave": "wave1",
+  "handler_name": "Debug",
+  "legacy_source": "src/agent/custom/action/debug.py",
+  "cases": [
+    {
+      "id": "debug_ocr_writes_log",
+      "description": "Debug.OCR writes recognition detail JSON to debug/ocr_detail.log and returns true.",
+      "steps": [
+        {
+          "node_name": "Debug.OCR",
+          "custom_action_param": "",
+          "recognition_detail": {
+            "algorithm": "OCR",
+            "raw_detail_json": "{\"all\":[{\"text\":\"123\"}]}"
+          },
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "ocr_debug_log_contains": [
+          "Debug.OCR:",
+          "{\"all\":[{\"text\":\"123\"}]}"
+        ],
+        "log_contains": [
+          "[Debug.OCR] wrote ocr_detail.log"
+        ]
+      }
+    },
+    {
+      "id": "debug_match_logs_detail",
+      "description": "Debug.Match emits match detail log without modifying touch trace.",
+      "steps": [
+        {
+          "node_name": "Debug.Match",
+          "custom_action_param": "",
+          "recognition_detail": {
+            "algorithm": "TemplateMatch",
+            "raw_detail_json": "{\"best\":{\"score\":0.98}}"
+          },
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "log_contains": [
+          "[Debug.Match] {\"best\":{\"score\":0.98}}"
+        ],
+        "touch_trace": [],
+        "sleeps": []
+      }
+    },
+    {
+      "id": "debug_do_touch_gesture",
+      "description": "Debug.Do executes fixed touch swipe gesture and sleep timings.",
+      "steps": [
+        {
+          "node_name": "Debug.Do",
+          "custom_action_param": "",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "touch_trace": [
+          "down:0:330,550",
+          "move:0:330,15",
+          "up:0"
+        ],
+        "sleeps": [500, 1000]
+      }
+    },
+    {
+      "id": "debug_fallback_node_logs_name",
+      "description": "Unknown Debug.* node logs node name and returns true.",
+      "steps": [
+        {
+          "node_name": "Debug.Other",
+          "custom_action_param": "",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "log_contains": [
+          "[Debug] node=Debug.Other"
+        ]
+      }
+    }
+  ]
+}

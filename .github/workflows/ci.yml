@@ -29,6 +29,7 @@ jobs:
       - name: Verify FR-DP strict lower-triangular matrix, csproj references, core decoupling, and zero external NuGet packages
         run: |
           python tools/check_fr_dp_matrix.py
+          python tools/verify_replay_gate.py
           python -m pytest tests/tools
 
       - name: Verify Haa.Engine core builds standalone with zero reference to Planner, Maa, or NativeAgent

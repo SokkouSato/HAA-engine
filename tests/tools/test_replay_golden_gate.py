@@ -1,0 +1,165 @@
+"""Tests for the versioned support_replay.v1, Wave 1 golden fixtures, and capture/replay CI gate."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import sys
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import capture_golden_fixtures as capture
+import verify_replay_gate as gate
+import test_support_rules_golden as rules_test
+
+
+def _copy_golden_and_native_agent(dst: Path) -> None:
+    shutil.copytree(REPO_ROOT / "tests" / "golden", dst / "tests" / "golden")
+    shutil.copytree(
+        REPO_ROOT / "src" / "Haa.Engine.NativeAgent",
+        dst / "src" / "Haa.Engine.NativeAgent",
+    )
+
+
+def _write_synthetic_legacy_repo(legacy_root: Path) -> None:
+    agent_root = legacy_root / "src" / "agent"
+    action_dir = agent_root / "custom" / "action"
+    utils_dir = agent_root / "utils"
+    action_dir.mkdir(parents=True, exist_ok=True)
+    utils_dir.mkdir(parents=True, exist_ok=True)
+
+    handlers = {
+        "src/agent/custom/action/counter.py": "Counter",
+        "src/agent/custom/action/debug.py": "Debug",
+        "src/agent/custom/action/dungeon_fail.py": "DungeonFail",
+        "src/agent/utils/info_share.py": "InfoShareAction",
+        "src/agent/custom/action/missions_logic.py": "MissionLogic",
+        "src/agent/custom/action/resource_record.py": "ResourceRecord",
+    }
+    for rel, name in handlers.items():
+        (legacy_root / rel).write_text(
+            f'@AgentServer.custom_action("{name}")\nclass {name}:\n    pass\n',
+            encoding="utf-8",
+        )
+
+    # Provide a legacy support_rules.py delegating to the reference semantics.
+    (utils_dir / "support_rules.py").write_text(
+        f"import sys\n"
+        f"sys.path.insert(0, {str(TOOLS_DIR)!r})\n"
+        f"from verify_replay_gate import ref_eval_score as eval_score_expression\n"
+        f"from verify_replay_gate import ref_eval_filter as eval_filter_expression\n",
+        encoding="utf-8",
+    )
+
+
+def test_real_repo_replay_and_wave1_gate_passes() -> None:
+    ok, summary, errors = gate.run_replay_gate(REPO_ROOT)
+    assert ok, f"Replay gate failed: {errors}"
+    assert errors == []
+    assert summary["registered_handlers"] == [
+        "Counter",
+        "Debug",
+        "DungeonFail",
+        "InfoShareAction",
+        "MissionLogic",
+        "ResourceRecord",
+    ]
+
+
+def test_gate_fails_closed_when_registered_handler_missing_from_manifest(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    manifest_path = tmp_path / "tests" / "golden" / "manifest.json"
+    manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["waves"][0]["handlers"] = [
+        h for h in manifest["waves"][0]["handlers"] if h["name"] != "DungeonFail"
+    ]
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert not ok
+    assert any("DungeonFail" in err and "missing from golden manifest" in err for err in errors)
+
+
+def test_gate_fails_closed_on_fixture_sha256_drift(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    replay_path = tmp_path / "tests" / "golden" / "support_replay_v1.json"
+    replay_path.write_text(replay_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert not ok
+    assert any("sha256 mismatch" in err for err in errors)
+
+
+def test_gate_fails_closed_on_replay_behavior_mismatch(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    replay_path = tmp_path / "tests" / "golden" / "support_replay_v1.json"
+    data = json.loads(replay_path.read_text(encoding="utf-8"))
+    data["episodes"][0]["expected"]["selected_candidate_id"] = "cand_cthugha"
+    replay_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    # Refresh manifest hash so we specifically test behavioral drift detection.
+    ok_refresh, _, refresh_errors = capture.capture_golden_manifest(
+        repo_root=tmp_path,
+        manifest_path=tmp_path / "tests" / "golden" / "manifest.json",
+        refresh_hashes_only=True,
+    )
+    assert ok_refresh, refresh_errors
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert not ok
+    assert any("selected_candidate_id" in err for err in errors)
+
+
+def test_strict_legacy_mode_fails_without_legacy_repo_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HAA_LEGACY_REPO_DIR", raising=False)
+    monkeypatch.setenv("HAA_STRICT_LEGACY", "1")
+
+    ok, _, errors = gate.run_replay_gate(REPO_ROOT, strict_legacy=True)
+    assert not ok
+    assert any("HAA_STRICT_LEGACY" in err for err in errors)
+
+    with pytest.raises(pytest.fail.Exception):
+        rules_test.test_support_rules_golden_matches_legacy_python_or_in_repo_golden()
+
+
+def test_capture_golden_manifest_against_synthetic_legacy_repo(tmp_path: Path) -> None:
+    repo_copy = tmp_path / "haa_engine"
+    legacy_copy = tmp_path / "HAA-wt-exp-lite"
+    _copy_golden_and_native_agent(repo_copy)
+    _write_synthetic_legacy_repo(legacy_copy)
+
+    commit_sha = "1234567890abcdef1234567890abcdef12345678"
+    manifest_path = repo_copy / "tests" / "golden" / "manifest.json"
+    ok, manifest, errors = capture.capture_golden_manifest(
+        repo_root=repo_copy,
+        manifest_path=manifest_path,
+        legacy_repo_dir=legacy_copy,
+        commit_sha_override=commit_sha,
+    )
+    assert ok, errors
+    assert manifest["legacy_repo"]["commit_sha"] == commit_sha
+    assert manifest["legacy_repo"]["source"] == "legacy_checkout"
+    assert set(manifest["legacy_repo"]["discovered_decorators"]) == {
+        "Counter",
+        "Debug",
+        "DungeonFail",
+        "InfoShareAction",
+        "MissionLogic",
+        "ResourceRecord",
+    }
+
+    # Strict legacy gate must now pass against the synthetic legacy checkout.
+    gate_ok, summary, gate_errors = gate.run_replay_gate(
+        repo_root=repo_copy,
+        legacy_repo_dir=legacy_copy,
+        strict_legacy=True,
+    )
+    assert gate_ok, gate_errors
+    assert summary["legacy_repo_checked"] is True
