@@ -10,3 +10,6 @@ __pycache__/
 .pytest_cache/
 artifacts/
 dist/
+.stitch/
+.stitch.json
+.stitch-context-ids.json

@@ -46,6 +46,7 @@ tools/
   check_fr_dp_matrix.py      Pure Python stdlib gate verifying matrix + real .csproj edges + core decoupling
   e2e_mcp_smoke.py           Official MCP Python SDK E2E smoke test covering all 12 MCP tools
   live_device_smoke.py       Strictly read-only live verification against MaaFramework DLLs and LDPlayer9/ADB
+  push_stitch_context.py     Repeatable Stitch Loop telemetry collector/pusher (migration, AOT/CI, doctor health)
   verify_aot_release.py      NativeAOT single-file size, cold-start, SHA256SUMS, and MCP E2E release gate
 ```
 
@@ -124,5 +125,18 @@ Query stored inventory (read-only):
 ```powershell
 haa inventory query --root <workspace-dir> --player-space <id> --name-contains Seed --min-quantity 5 --limit 100
 ```
+
+## Stitch Loop Telemetry
+
+`tools/push_stitch_context.py` (pure Python 3.12 stdlib) publishes three sanitized engineering telemetry streams to a bound Stitch Loop workspace (`haa_engine_migration_coverage`, `haa_engine_quality_and_perf`, and `haa_engine_runtime_health`), enforcing fail-closed stripping of local filesystem paths, credentials, `AuthKey` values, and emails before every write. Local Stitch bindings (`.stitch.json`, `.stitch-context-ids.json`, `.stitch/`) are gitignored.
+
+```powershell
+stitch enable loop
+stitch config set workspace <workspace-id>
+python tools/push_stitch_context.py --dry-run --mode upsert
+python tools/push_stitch_context.py --mode upsert --haa-exe dist/win-x64/haa.exe --upload-docs
+```
+
+Scheduled and manual runs are also automated via `.github/workflows/stitch-telemetry.yml` when `STITCH_API_KEY` is configured as a repository secret.
 
 See [skills/haa-operator/SKILL.md](skills/haa-operator/SKILL.md) for the complete AI agent operator guide.
