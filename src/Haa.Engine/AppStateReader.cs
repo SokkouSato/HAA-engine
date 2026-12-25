@@ -50,21 +50,6 @@ public sealed class AppStateReader : IStateStore
         var statePath = Path.Combine(Path.GetFullPath(rootDirectory), "data", "state.json");
         var warnings = new List<string>();
 
-        if (!File.Exists(statePath))
-        {
-            return new AppStateSnapshot(
-                Exists: false,
-                SourceSection: null,
-                ReadAtUtc: now,
-                Ap: null,
-                Dp: null,
-                Stone: null,
-                Rf: null,
-                Coin: null,
-                WeeklyMissionsJson: null,
-                Warnings: warnings);
-        }
-
         JsonObject? root;
         try
         {
@@ -155,6 +140,8 @@ public sealed class AppStateReader : IStateStore
 
     private string? ReadStateTextWithRetry(string statePath)
     {
+        var stateDir = Path.GetDirectoryName(statePath);
+        var lockPath = stateDir is null ? null : Path.Combine(stateDir, ".state.json.lock");
         var delayMs = _initialRetryDelay.TotalMilliseconds;
         var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
 
@@ -162,17 +149,30 @@ public sealed class AppStateReader : IStateStore
         {
             try
             {
-                using var fs = new FileStream(
+                string text;
+                using (var fs = new FileStream(
                     statePath,
                     FileMode.Open,
                     FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete);
-                using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                return reader.ReadToEnd();
+                    FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                {
+                    text = reader.ReadToEnd();
+                }
+
+                if (string.IsNullOrWhiteSpace(text) && attempt < _maxReadRetries)
+                {
+                    Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                    delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+                    continue;
+                }
+
+                return text;
             }
             catch (FileNotFoundException)
             {
-                if (attempt < _maxReadRetries && File.Exists(statePath))
+                if (attempt < _maxReadRetries
+                    && (File.Exists(statePath) || (lockPath is not null && File.Exists(lockPath))))
                 {
                     Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
                     delayMs = Math.Min(maxDelayMs, delayMs * 2.0);

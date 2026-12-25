@@ -658,6 +658,33 @@ public static class InventoryAndStateTests
                 Assert.Equal(60L, snap.Stone);
                 Assert.Equal(0, snap.Warnings.Count, $"Expected zero warnings after transient lock retry, got: {string.Join("; ", snap.Warnings)}");
             }
+
+            // Transient FileNotFoundException window while .state.json.lock exists (Windows File.Replace gap) is retried cleanly
+            var movedAside = store.StateFilePath + ".aside";
+            File.Move(store.StateFilePath, movedAside);
+            try
+            {
+                var readTask = Task.Run(() => reader.ReadAppState(ws.Root, TimeSpan.FromMinutes(30), now.AddSeconds(30)));
+                await Task.Delay(35);
+                File.Move(movedAside, store.StateFilePath);
+
+                var snap = await readTask;
+                Assert.True(snap.Exists);
+                Assert.Equal("HAA", snap.SourceSection);
+                Assert.Equal(60L, snap.Stone);
+                Assert.Equal(0, snap.Warnings.Count, $"Expected zero warnings after transient replace gap retry, got: {string.Join("; ", snap.Warnings)}");
+            }
+            finally
+            {
+                if (File.Exists(movedAside) && !File.Exists(store.StateFilePath))
+                    File.Move(movedAside, store.StateFilePath);
+            }
+
+            // Missing workspace state.json (no .state.json.lock) returns Exists=false immediately
+            using var emptyWs = new TempWorkspace();
+            var missingSnap = reader.ReadAppState(emptyWs.Root, TimeSpan.FromMinutes(30), now.AddSeconds(30));
+            Assert.False(missingSnap.Exists);
+            Assert.Equal(0, missingSnap.Warnings.Count);
         });
     }
 }
