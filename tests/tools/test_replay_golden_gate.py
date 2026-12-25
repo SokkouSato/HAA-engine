@@ -32,25 +32,28 @@ def _copy_golden_and_native_agent(dst: Path) -> None:
 def _write_synthetic_legacy_repo(legacy_root: Path) -> None:
     agent_root = legacy_root / "src" / "agent"
     action_dir = agent_root / "custom" / "action"
+    reco_dir = agent_root / "custom" / "reco"
     utils_dir = agent_root / "utils"
     action_dir.mkdir(parents=True, exist_ok=True)
+    reco_dir.mkdir(parents=True, exist_ok=True)
     utils_dir.mkdir(parents=True, exist_ok=True)
 
     handlers = {
-        "src/agent/custom/action/counter.py": ["Counter"],
-        "src/agent/custom/action/debug.py": ["Debug"],
-        "src/agent/custom/action/dungeon_fail.py": ["DungeonFail"],
-        "src/agent/utils/info_share.py": ["InfoShareAction"],
-        "src/agent/custom/action/missions_logic.py": ["MissionLogic"],
-        "src/agent/custom/action/resource_record.py": ["ResourceRecord"],
-        "src/agent/custom/action/go_back.py": ["GoBack"],
-        "src/agent/custom/action/weekly_mission.py": ["WeeklyMission"],
-        "src/agent/custom/action/team_select.py": ["TeamSelect", "CloseTeamSelect"],
-        "src/agent/custom/action/quest_select.py": ["QuestSelect"],
+        "src/agent/custom/action/counter.py": ("custom_action", ["Counter"]),
+        "src/agent/custom/action/debug.py": ("custom_action", ["Debug"]),
+        "src/agent/custom/action/dungeon_fail.py": ("custom_action", ["DungeonFail"]),
+        "src/agent/utils/info_share.py": ("custom_action", ["InfoShareAction"]),
+        "src/agent/custom/action/missions_logic.py": ("custom_action", ["MissionLogic"]),
+        "src/agent/custom/action/resource_record.py": ("custom_action", ["ResourceRecord"]),
+        "src/agent/custom/action/go_back.py": ("custom_action", ["GoBack"]),
+        "src/agent/custom/action/weekly_mission.py": ("custom_action", ["WeeklyMission"]),
+        "src/agent/custom/action/team_select.py": ("custom_action", ["TeamSelect", "CloseTeamSelect"]),
+        "src/agent/custom/action/quest_select.py": ("custom_action", ["QuestSelect"]),
+        "src/agent/custom/reco/recutils.py": ("custom_recognition", ["TraverseMatch", "GroupAvatarInfo"]),
     }
-    for rel, names in handlers.items():
+    for rel, (decorator_kind, names) in handlers.items():
         body = "".join(
-            f'@AgentServer.custom_action("{name}")\nclass {name}:\n    pass\n\n'
+            f'@AgentServer.{decorator_kind}("{name}")\nclass {name}:\n    pass\n\n'
             for name in names
         )
         (legacy_root / rel).write_text(body, encoding="utf-8")
@@ -75,11 +78,13 @@ def test_real_repo_replay_and_wave1_gate_passes() -> None:
         "Debug",
         "DungeonFail",
         "GoBack",
+        "GroupAvatarInfo",
         "InfoShareAction",
         "MissionLogic",
         "QuestSelect",
         "ResourceRecord",
         "TeamSelect",
+        "TraverseMatch",
         "WeeklyMission",
     ]
 
@@ -174,11 +179,13 @@ def test_capture_golden_manifest_against_synthetic_legacy_repo(tmp_path: Path) -
         "Debug",
         "DungeonFail",
         "GoBack",
+        "GroupAvatarInfo",
         "InfoShareAction",
         "MissionLogic",
         "QuestSelect",
         "ResourceRecord",
         "TeamSelect",
+        "TraverseMatch",
         "WeeklyMission",
     }
 

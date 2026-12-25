@@ -1,6 +1,7 @@
 using Haa.Engine.Abstractions;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent;
 
@@ -11,7 +12,9 @@ public sealed record NativeAgentOptions(
     string? TinyOcrDirectory = null,
     NativeTimeoutGuard? TimeoutGuard = null,
     Func<DateTimeOffset>? Clock = null,
-    Action<string>? Log = null);
+    Action<string>? Log = null,
+    AvatarIndexV2? AvatarIndex = null,
+    string? AvatarIndexPath = null);
 
 /// <summary>
 /// Central Wave 1 registration entry point wiring all 6 lightweight native handlers into

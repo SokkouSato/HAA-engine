@@ -37,6 +37,7 @@ SUPPORT_REPLAY_SCHEMA = "support_replay.v1"
 SUPPORT_REPLAY_JSONL_SCHEMA = "support_replay_dump.v1.jsonl"
 WAVE1_ACTION_SCHEMA = "wave1_action_golden.v1"
 WAVE2_ACTION_SCHEMA = "wave2_action_golden.v1"
+WAVE2B_RECOGNIZER_SCHEMA = "wave2b_recognizer_golden.v1"
 WAVE2_VALID_FRAMES = frozenset({"small", "homepage_yellow", "blank_720p"})
 
 SANITIZED_JSONL_CARD_FIELDS = frozenset(
@@ -1048,7 +1049,12 @@ def discover_registered_native_handlers(repo_root: Path) -> set[str]:
     catalog_cs = native_root / "NativeAgentCatalog.cs"
     if catalog_cs.is_file():
         catalog_files.append(catalog_cs)
-    for pattern in ("Wave*NativeAgentRegistration.cs", "Wave*NativeAgentModule.cs", "Wave*NativeHandlerModule.cs"):
+    for pattern in (
+        "Wave*NativeAgentRegistration.cs",
+        "Wave*NativeAgentModule.cs",
+        "Wave*NativeHandlerModule.cs",
+        "Wave*RecognizerModule.cs",
+    ):
         for f in sorted(native_root.glob(pattern)):
             if f not in catalog_files:
                 catalog_files.append(f)
@@ -1605,6 +1611,37 @@ def _verify_wave2_action_fixture(h_name: str, data: dict[str, Any]) -> list[str]
     return errors
 
 
+def _verify_wave2b_recognizer_fixture(h_name: str, data: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    seen_case_ids: set[str] = set()
+    for case in data.get("cases", []):
+        cid = case.get("id", "<missing>")
+        if cid in seen_case_ids:
+            errors.append(f"wave2b/{h_name}: duplicate case id {cid!r}")
+        seen_case_ids.add(cid)
+
+        frame = case.get("frame", "blank_720p")
+        if frame not in WAVE2_VALID_FRAMES:
+            errors.append(f"wave2b/{h_name} case '{cid}': unknown frame preset {frame!r}")
+
+        if not isinstance(case.get("custom_recognition_param"), str):
+            errors.append(f"wave2b/{h_name} case '{cid}': missing string 'custom_recognition_param'")
+
+        expected = case.get("expected")
+        if not isinstance(expected, dict) or not isinstance(expected.get("matched"), bool):
+            errors.append(f"wave2b/{h_name} case '{cid}': missing 'expected.matched' boolean")
+            continue
+
+        if expected["matched"]:
+            box = expected.get("box")
+            if not isinstance(box, list) or len(box) != 4 or not all(isinstance(v, int) for v in box):
+                errors.append(f"wave2b/{h_name} case '{cid}': matched case requires 4-int 'expected.box'")
+            if not isinstance(expected.get("detail"), dict):
+                errors.append(f"wave2b/{h_name} case '{cid}': matched case requires object 'expected.detail'")
+
+    return errors
+
+
 def verify_wave1_action_fixtures(repo_root: Path, manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     for wave in manifest.get("waves", []):
@@ -1617,6 +1654,9 @@ def verify_wave1_action_fixtures(repo_root: Path, manifest: dict[str, Any]) -> l
             schema = data.get("schema")
             if schema == WAVE2_ACTION_SCHEMA:
                 errors.extend(_verify_wave2_action_fixture(h_name, data))
+                continue
+            if schema == WAVE2B_RECOGNIZER_SCHEMA:
+                errors.extend(_verify_wave2b_recognizer_fixture(h_name, data))
                 continue
             if schema != WAVE1_ACTION_SCHEMA:
                 errors.append(f"Handler {h_name!r} fixture has unsupported schema {schema!r}")
@@ -1681,7 +1721,9 @@ def verify_legacy_repo(
         for h in wave.get("handlers", []):
             name = h["name"]
             if name not in decorators:
-                errors.append(f"Active handler {name!r} missing @AgentServer.custom_action decorator in {agent_dir}")
+                errors.append(
+                    f"Active handler {name!r} missing @AgentServer.custom_action / @AgentServer.custom_recognition decorator in {agent_dir}"
+                )
             legacy_src = h.get("legacy_source")
             if legacy_src and not (legacy_path / legacy_src).is_file():
                 errors.append(f"Declared legacy_source for {name!r} missing: {legacy_path / legacy_src}")

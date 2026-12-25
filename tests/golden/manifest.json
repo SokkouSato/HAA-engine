@@ -3,7 +3,7 @@
   "legacy_repo": {
     "name": "HAA-wt-exp-lite",
     "commit_sha": "d958492f47bfbcff527fabe17d1b34ab040b6fc0",
-    "captured_at_utc": "2026-12-25T19:16:22Z",
+    "captured_at_utc": "2026-12-25T19:40:41Z",
     "source": "legacy_checkout",
     "discovered_decorators": [
       "AutoCombat",
@@ -142,6 +142,29 @@
           "schema": "wave2_action_golden.v1",
           "legacy_source": "src/agent/custom/action/weekly_mission.py",
           "sha256": "50e85aee27b90bcfff3cdc55b6cd6fccd842e956bf299e642be0d15b59a6e505"
+        }
+      ]
+    },
+    {
+      "id": "wave2b",
+      "status": "active",
+      "description": "Wave 2B in-process native custom recognizers (TraverseMatch, GroupAvatarInfo) powered by pure C# AvatarIdentifierV2.",
+      "handlers": [
+        {
+          "name": "GroupAvatarInfo",
+          "kind": "custom_recognition",
+          "fixture": "tests/golden/wave2b/group_avatar_info.v1.json",
+          "schema": "wave2b_recognizer_golden.v1",
+          "legacy_source": "src/agent/custom/reco/recutils.py",
+          "sha256": "9ebf4a82d26100ccfffcbf33e3407286123b1e9baa7840d6e8ef6043d4271871"
+        },
+        {
+          "name": "TraverseMatch",
+          "kind": "custom_recognition",
+          "fixture": "tests/golden/wave2b/traverse_match.v1.json",
+          "schema": "wave2b_recognizer_golden.v1",
+          "legacy_source": "src/agent/custom/reco/recutils.py",
+          "sha256": "4badd6b75b6dfda9614eaf579396b7ffcfcfb54695d813eab01b2cdfe2cde61a"
         }
       ]
     }

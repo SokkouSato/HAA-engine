@@ -7,6 +7,7 @@ using Haa.Engine;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent;
 using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Recognizers;
 using Haa.Engine.NativeAgent.Rules;
 
 namespace Haa.Engine.NativeAgent.Tests;
@@ -14,7 +15,7 @@ namespace Haa.Engine.NativeAgent.Tests;
 internal static class GoldenReplayTests
 {
     private static readonly Regex CommitShaRegex = new("^[0-9a-f]{40}$", RegexOptions.Compiled);
-    private static readonly Regex LegacyDecoratorRegex = new("""@AgentServer\.custom_action\(\s*["']([^"']+)["']\s*\)""", RegexOptions.Compiled);
+    private static readonly Regex LegacyDecoratorRegex = new("""@AgentServer\.custom_(?:action|recognition)\(\s*["']([^"']+)["']\s*\)""", RegexOptions.Compiled);
 
     public static string FindRepoRoot()
     {
@@ -108,11 +109,11 @@ internal static class GoldenReplayTests
 
         using var tmp = new TempDir();
         var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(manifestHandlers.Count, reg.RegisteredActionNames.Count,
-            $"Registered native handler count ({reg.RegisteredActionNames.Count}) does not match active manifest count ({manifestHandlers.Count}).");
+        Assert.Equal(manifestHandlers.Count, reg.AllRegisteredNames.Count,
+            $"Registered native handler count ({reg.AllRegisteredNames.Count}) does not match active manifest count ({manifestHandlers.Count}).");
         for (var i = 0; i < manifestHandlers.Count; i++)
         {
-            Assert.Equal(manifestHandlers[i], reg.RegisteredActionNames[i],
+            Assert.Equal(manifestHandlers[i], reg.AllRegisteredNames[i],
                 $"Registered native handler mismatch at index {i}.");
         }
 
@@ -138,10 +139,10 @@ internal static class GoldenReplayTests
                 pythonRegistered.Add(m.Groups[1].Value);
         }
 
-        foreach (var nativeName in reg.RegisteredActionNames)
+        foreach (var nativeName in reg.AllRegisteredNames)
         {
             Assert.True(pythonRegistered.Contains(nativeName),
-                $"Native Wave 1 handler '{nativeName}' not found in HAA_LEGACY_REPO_DIR @AgentServer.custom_action decorators.");
+                $"Native handler '{nativeName}' not found in HAA_LEGACY_REPO_DIR @AgentServer.custom_action/custom_recognition decorators.");
         }
 
         return Task.CompletedTask;
@@ -354,6 +355,219 @@ internal static class GoldenReplayTests
 
         Assert.True(totalCases >= 10, $"Expected at least 10 Wave 2A golden action cases, ran {totalCases}.");
         return Task.CompletedTask;
+    }
+
+    public static Task TestWave2BRecognizerGoldenFixturesAsync()
+    {
+        var repoRoot = FindRepoRoot();
+        var manifestPath = Path.Combine(repoRoot, "tests", "golden", "manifest.json");
+        var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+
+        var totalCases = 0;
+        foreach (var wave in manifest["waves"]!.AsArray().OfType<JsonObject>())
+        {
+            if (!string.Equals(wave["status"]?.GetValue<string>(), "active", StringComparison.Ordinal))
+                continue;
+
+            foreach (var h in wave["handlers"]!.AsArray().OfType<JsonObject>())
+            {
+                if (!string.Equals(h["schema"]?.GetValue<string>(), "wave2b_recognizer_golden.v1", StringComparison.Ordinal))
+                    continue;
+
+                var handlerName = h["name"]!.GetValue<string>();
+                var rel = h["fixture"]!.GetValue<string>();
+                var fullPath = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                var fixture = JsonNode.Parse(File.ReadAllText(fullPath))!.AsObject();
+
+                Assert.Equal("wave2b_recognizer_golden.v1", fixture["schema"]!.GetValue<string>());
+                Assert.Equal(handlerName, fixture["handler_name"]!.GetValue<string>());
+
+                foreach (var testCase in fixture["cases"]!.AsArray().OfType<JsonObject>())
+                {
+                    var caseId = testCase["id"]!.GetValue<string>();
+                    RunWave2BRecognizerCase($"wave2b/{handlerName}/{caseId}", handlerName, testCase);
+                    totalCases++;
+                }
+            }
+        }
+
+        Assert.True(totalCases >= 8, $"Expected at least 8 Wave 2B golden recognizer cases, ran {totalCases}.");
+        return Task.CompletedTask;
+    }
+
+    private static void RunWave2BRecognizerCase(string prefix, string handlerName, JsonObject testCase)
+    {
+        var framePreset = testCase["frame"]?.GetValue<string>() ?? "blank_720p";
+        var frame = ScriptedWave2ActionContext.CreateFrame(framePreset);
+        var customParam = testCase["custom_recognition_param"]?.GetValue<string>() ?? "";
+
+        var responses = new List<JsonObject>();
+        if (testCase["recognition_responses"] is JsonArray recoArr)
+            responses.AddRange(recoArr.OfType<JsonObject>());
+        var consumed = new bool[responses.Count];
+
+        var ctx = new ScriptedWave2ActionContext
+        {
+            OnRunRecognition = (entry, _, overrideJson) =>
+            {
+                for (var i = 0; i < responses.Count; i++)
+                {
+                    if (consumed[i])
+                        continue;
+                    var r = responses[i];
+                    if (!string.Equals(r["entry"]?.GetValue<string>(), entry, StringComparison.Ordinal))
+                        continue;
+                    var tplFilter = r["template"]?.GetValue<string>();
+                    if (!string.IsNullOrEmpty(tplFilter) && !overrideJson.Contains(tplFilter, StringComparison.Ordinal))
+                        continue;
+
+                    consumed[i] = true;
+                    var hit = r["hit"]?.GetValue<bool>() ?? false;
+                    var box = ParseRectOrNull(r["box"] as JsonArray);
+                    var rawDetail = r["raw_detail_json"]?.GetValue<string>();
+
+                    if (string.IsNullOrEmpty(rawDetail) && r["filtered"] is JsonArray fArr)
+                    {
+                        var detailObj = new JsonObject { ["filtered"] = fArr.DeepClone() };
+                        if (box.HasValue)
+                            detailObj["best"] = new JsonObject { ["box"] = new JsonArray(box.Value.X, box.Value.Y, box.Value.Width, box.Value.Height) };
+                        rawDetail = detailObj.ToJsonString();
+                    }
+
+                    var filteredItems = ParseOcrItems(r["filtered_results"] as JsonArray);
+                    var allItems = ParseOcrItems(r["all_results"] as JsonArray);
+                    if (allItems.Count == 0)
+                        allItems = filteredItems;
+
+                    return new MaaRecognitionDetail(1, entry, "Custom", hit, box, rawDetail ?? "{}", filteredItems, allItems);
+                }
+                return new MaaRecognitionDetail(1, entry, "Custom", false, null, "{}", [], []);
+            }
+        };
+
+        IMaaCustomRecognizer recognizer;
+        if (handlerName == TraverseMatchRecognizer.HandlerName)
+        {
+            var meta = ParseTraverseMetadata(testCase["metadata"] as JsonObject);
+            var tplMap = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+            if (testCase["templates"] is JsonObject tplObj)
+            {
+                foreach (var (k, v) in tplObj)
+                {
+                    if (v is JsonArray arr)
+                        tplMap[k.Replace('\\', '/')] = [.. arr.Select(x => x!.GetValue<string>())];
+                }
+            }
+
+            recognizer = new TraverseMatchRecognizer(
+                workspaceRoot: "",
+                metadata: meta,
+                avatarIndexProvider: () => null,
+                imageBaseDir: "",
+                templateEnumerator: path =>
+                {
+                    var key = path.Replace('\\', '/');
+                    return tplMap.TryGetValue(key, out var list) ? list : [];
+                },
+                pathExistsOverride: _ => true);
+        }
+        else if (handlerName == GroupAvatarInfoRecognizer.HandlerName)
+        {
+            recognizer = new GroupAvatarInfoRecognizer(workspaceRoot: "", avatarIndexProvider: () => null);
+        }
+        else
+        {
+            throw new InvalidOperationException($"Unsupported Wave 2B recognizer: '{handlerName}'.");
+        }
+
+        var actual = recognizer.Analyze(ctx, new MaaRecognitionParam(1, handlerName, handlerName, customParam, frame, default));
+        var expected = testCase["expected"]!.AsObject();
+        var expectedMatched = expected["matched"]!.GetValue<bool>();
+        Assert.Equal(expectedMatched, actual.Matched, $"{prefix}: matched mismatch.");
+        if (!expectedMatched)
+            return;
+
+        var expectedBox = ParseRectOrNull(expected["box"] as JsonArray)!.Value;
+        Assert.Equal(expectedBox, actual.Box, $"{prefix}: box mismatch.");
+
+        var actualDetail = JsonNode.Parse(actual.DetailJson);
+        AssertJsonEquivalent(expected["detail"], actualDetail, $"{prefix}: detail");
+    }
+
+    private static TraverseMetadataCatalog ParseTraverseMetadata(JsonObject? metaObj)
+    {
+        if (metaObj is null)
+            return TraverseMetadataCatalog.Empty;
+
+        var chars = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        if (metaObj["characters"] is JsonObject cObj)
+        {
+            foreach (var (name, idNode) in cObj)
+            {
+                if (idNode is not JsonObject idMap) continue;
+                var inner = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (idKey, pathNode) in idMap)
+                    inner[idKey] = pathNode!.GetValue<string>();
+                chars[name] = inner;
+            }
+        }
+
+        var lowstar = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        if (metaObj["lowstar"] is JsonObject lObj)
+        {
+            foreach (var (name, elemNode) in lObj)
+            {
+                if (elemNode is not JsonObject elemMap) continue;
+                var inner = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (elemKey, pathNode) in elemMap)
+                    inner[elemKey] = pathNode!.GetValue<string>();
+                lowstar[name] = inner;
+            }
+        }
+
+        var ars = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (metaObj["ar"] is JsonObject arObj)
+        {
+            foreach (var (k, v) in arObj)
+                ars[k] = v!.GetValue<string>();
+        }
+
+        return new TraverseMetadataCatalog(chars, lowstar, ars);
+    }
+
+    private static void AssertJsonEquivalent(JsonNode? expected, JsonNode? actual, string path)
+    {
+        if (expected is null)
+        {
+            Assert.True(actual is null, $"{path}: expected null, got {actual?.ToJsonString()}.");
+            return;
+        }
+        Assert.NotNull(actual, $"{path}: expected {expected.ToJsonString()}, got null.");
+
+        if (expected is JsonObject expObj)
+        {
+            Assert.True(actual is JsonObject, $"{path}: expected object, got {actual!.ToJsonString()}.");
+            var actObj = (JsonObject)actual!;
+            Assert.Equal(expObj.Count, actObj.Count, $"{path}: object key count mismatch (expected {expObj.ToJsonString()}, got {actObj.ToJsonString()}).");
+            foreach (var (k, v) in expObj)
+            {
+                Assert.True(actObj.ContainsKey(k), $"{path}: missing key '{k}'.");
+                AssertJsonEquivalent(v, actObj[k], $"{path}.{k}");
+            }
+            return;
+        }
+
+        if (expected is JsonArray expArr)
+        {
+            Assert.True(actual is JsonArray, $"{path}: expected array, got {actual!.ToJsonString()}.");
+            var actArr = (JsonArray)actual!;
+            Assert.Equal(expArr.Count, actArr.Count, $"{path}: array length mismatch.");
+            for (var i = 0; i < expArr.Count; i++)
+                AssertJsonEquivalent(expArr[i], actArr[i], $"{path}[{i}]");
+            return;
+        }
+
+        Assert.Equal(expected.ToJsonString(), actual!.ToJsonString(), $"{path}: value mismatch.");
     }
 
     private static void RunWave2ActionCase(string prefix, string handlerName, JsonObject testCase)

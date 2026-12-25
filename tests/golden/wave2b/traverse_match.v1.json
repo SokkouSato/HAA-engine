@@ -1,0 +1,208 @@
+{
+  "schema": "wave2b_recognizer_golden.v1",
+  "wave": "wave2b",
+  "handler_name": "TraverseMatch",
+  "legacy_source": "src/agent/custom/reco/recutils.py",
+  "cases": [
+    {
+      "id": "single_character_clusters_duplicates_and_picks_highest_count",
+      "description": "Multiple templates matching the same box location cluster into one object and keep the highest FeatureMatch count.",
+      "frame": "blank_720p",
+      "metadata": {
+        "characters": {
+          "kyouma": {
+            "02": "character/kyouma/02"
+          }
+        }
+      },
+      "templates": {
+        "character/kyouma/02": [
+          "character/kyouma/02/default/icon_kyouma02_default.png",
+          "character/kyouma/02/skin1/icon_kyouma02_skin1.png"
+        ]
+      },
+      "recognition_responses": [
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "character/kyouma/02/default/icon_kyouma02_default.png",
+          "hit": true,
+          "filtered": [
+            { "box": [490, 120, 96, 96], "count": 21 }
+          ]
+        },
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "character/kyouma/02/skin1/icon_kyouma02_skin1.png",
+          "hit": true,
+          "filtered": [
+            { "box": [493, 122, 96, 96], "count": 46 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2}",
+      "expected": {
+        "matched": true,
+        "box": [493, 122, 96, 96],
+        "detail": {
+          "skin": "skin1",
+          "path": "character/kyouma/02/skin1/icon_kyouma02_skin1.png",
+          "name": "kyouma",
+          "id": "02",
+          "iffriend": false
+        }
+      }
+    },
+    {
+      "id": "multi_object_character_returns_unit_box_and_sorted_res_entries",
+      "description": "Two distinct character box locations return box=[0,0,1,1] and res_0/res_1 sorted descending by count.",
+      "frame": "blank_720p",
+      "metadata": {
+        "characters": {
+          "kyouma": {
+            "02": "character/kyouma/02"
+          }
+        }
+      },
+      "templates": {
+        "character/kyouma/02": [
+          "character/kyouma/02/default/icon_kyouma02_default.png"
+        ]
+      },
+      "recognition_responses": [
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "character/kyouma/02/default/icon_kyouma02_default.png",
+          "hit": true,
+          "filtered": [
+            { "box": [490, 120, 96, 96], "count": 20 },
+            { "box": [490, 310, 96, 96], "count": 38 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":\"2\"}",
+      "expected": {
+        "matched": true,
+        "box": [0, 0, 1, 1],
+        "detail": {
+          "res_0": {
+            "skin": "default",
+            "path": "character/kyouma/02/default/icon_kyouma02_default.png",
+            "box": [490, 310, 96, 96],
+            "name": "kyouma",
+            "id": "02",
+            "count": 38,
+            "iffriend": false
+          },
+          "res_1": {
+            "skin": "default",
+            "path": "character/kyouma/02/default/icon_kyouma02_default.png",
+            "box": [490, 120, 96, 96],
+            "name": "kyouma",
+            "id": "02",
+            "count": 20,
+            "iffriend": false
+          }
+        }
+      }
+    },
+    {
+      "id": "single_target_rejects_ambiguous_multi_cluster_without_dominance",
+      "description": "In single_target mode, two similar-count clusters fail dominance (top < 1.6 * second) and return unmatched.",
+      "frame": "blank_720p",
+      "metadata": {
+        "characters": {
+          "kyouma": {
+            "02": "character/kyouma/02"
+          }
+        }
+      },
+      "templates": {
+        "character/kyouma/02": [
+          "character/kyouma/02/default/icon_kyouma02_default.png"
+        ]
+      },
+      "recognition_responses": [
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "character/kyouma/02/default/icon_kyouma02_default.png",
+          "hit": true,
+          "filtered": [
+            { "box": [490, 120, 96, 96], "count": 26 },
+            { "box": [490, 310, 96, 96], "count": 20 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2,\"single_target\":true}",
+      "expected": {
+        "matched": false
+      }
+    },
+    {
+      "id": "lowstar_element_mode_matches_valid_element_and_filters_x_zero",
+      "description": "Low-star character without id uses element path and skips invalid x==0 hits.",
+      "frame": "blank_720p",
+      "metadata": {
+        "lowstar": {
+          "agent": {
+            "fire": "character/agent/fire"
+          }
+        }
+      },
+      "templates": {
+        "character/agent/fire": [
+          "character/agent/fire/default/icon_agentfire01.png"
+        ]
+      },
+      "recognition_responses": [
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "character/agent/fire/default/icon_agentfire01.png",
+          "hit": true,
+          "filtered": [
+            { "box": [0, 120, 96, 96], "count": 40 },
+            { "box": [500, 200, 96, 96], "count": 19 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"agent\",\"element\":\"fire\"}",
+      "expected": {
+        "matched": true,
+        "box": [500, 200, 96, 96],
+        "detail": {
+          "skin": "icon_agentfire01",
+          "path": "character/agent/fire/default/icon_agentfire01.png",
+          "name": "agent",
+          "id": null,
+          "iffriend": false
+        }
+      }
+    },
+    {
+      "id": "ar_mode_matches_best_box_with_roi",
+      "description": "AR recognition mode resolves AR template path and returns matched box and detail.",
+      "frame": "blank_720p",
+      "metadata": {
+        "ar": {
+          "ar_test_card": "ar/ar_test_card.png"
+        }
+      },
+      "recognition_responses": [
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "ar/ar_test_card.png",
+          "hit": true,
+          "box": [612, 118, 100, 100]
+        }
+      ],
+      "custom_recognition_param": "{\"AR\":{\"name\":\"ar_test_card\"},\"roi\":[600,110,128,124]}",
+      "expected": {
+        "matched": true,
+        "box": [612, 118, 100, 100],
+        "detail": {
+          "path": "ar/ar_test_card.png",
+          "name": "ar_test_card"
+        }
+      }
+    }
+  ]
+}

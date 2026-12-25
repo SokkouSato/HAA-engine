@@ -430,7 +430,7 @@ internal static class Wave2ActionTests
         using var tmp = new TempDir();
         var (autoMode, autoSelected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("auto");
         Assert.Equal("auto", autoMode);
-        Assert.Equal(11, autoSelected.Count);
+        Assert.Equal(13, autoSelected.Count);
 
         var (_, wave1Selected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("wave1");
         Assert.Equal(6, wave1Selected.Count);
@@ -445,9 +445,10 @@ internal static class Wave2ActionTests
 
         var reg = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto");
         Assert.Equal(11, reg.RegisteredActionNames.Count);
+        Assert.Equal(2, reg.RegisteredRecognitionNames.Count);
         var diag = NativeAgentCatalog.Default.BuildDiagnosticCheck(reg, "auto", tmp.Root);
         Assert.Equal("ok", diag.Status);
-        Assert.Contains("modules=wave1,wave2", diag.Message);
+        Assert.Contains("modules=wave1,wave2,wave2b", diag.Message);
         Assert.Contains("QuestSelect", diag.Message);
 
         return Task.CompletedTask;

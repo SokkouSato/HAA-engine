@@ -215,11 +215,18 @@ public static class Program
             ("GoldenReplay (support_replay.v1): passes scoring, filtering, OCR fallback, and action trace episodes", GoldenReplayTests.TestSupportReplayV1GoldenAsync),
             ("GoldenParity (wave1_action_golden.v1): passes all six Wave 1 native action golden fixtures", GoldenReplayTests.TestWave1ActionGoldenFixturesAsync),
             ("GoldenParity (wave2_action_golden.v1): passes all five Wave 2A native action golden fixtures", GoldenReplayTests.TestWave2ActionGoldenFixturesAsync),
+            ("GoldenParity (wave2b_recognizer_golden.v1): passes TraverseMatch and GroupAvatarInfo golden fixtures", GoldenReplayTests.TestWave2BRecognizerGoldenFixturesAsync),
             ("Wave2A: GoBack homepage pixel check, announcement filter, revive guard, TOCTOU, and modal recovery", Wave2ActionTests.TestGoBackActionAsync),
             ("Wave2A: WeeklyMission JP/TW/CN scan, cross-language progress migration, and atomic state persistence", Wave2ActionTests.TestWeeklyMissionActionAsync),
             ("Wave2A: TeamSelect and CloseTeamSelect scroll direction, stall guard, RANK abort, and modal close", Wave2ActionTests.TestTeamSelectAndCloseActionsAsync),
             ("Wave2A: QuestSelect bracket variants, split-row merge, AP cost extraction, and consume_ap budget guard", Wave2ActionTests.TestQuestSelectActionAsync),
             ("Wave2A: Wave2NativeAgentModule registered in NativeAgentCatalog.Default (auto/wave1/wave2)", Wave2ActionTests.TestWave2ModuleRegistrationAndCatalogAsync),
+            ("Wave2B: AvatarIndexV2 missing/corrupt/pickle/truncated fail-closed NPY/NPZ loader", VisionAndRecognizerTests.TestAvatarIndexV2ErrorHandlingAsync),
+            ("Wave2B: AvatarIdentifierV2 synthetic Y24C8/11-variants/chroma-bank/color-trust/AR parity", VisionAndRecognizerTests.TestAvatarIdentifierV2SyntheticParityAsync),
+            ("Wave2B: AvatarIdentifierV2 real-index 4,091-char parity and latency benchmark", VisionAndRecognizerTests.TestAvatarIdentifierV2RealIndexAndBenchmarkAsync),
+            ("Wave2B: TraverseMatchRecognizer early-stop, dominance, portrait verification, and jpg fallback", VisionAndRecognizerTests.TestTraverseMatchRecognizerUnitAsync),
+            ("Wave2B: GroupAvatarInfoRecognizer AvatarIdentifierV2 fast path, fallback, fuzzy OCR, and seed stats", VisionAndRecognizerTests.TestGroupAvatarInfoRecognizerUnitAsync),
+            ("Wave2B: Wave2BRecognizerModule and 13-handler NativeAgentCatalog C-ABI lifecycle", VisionAndRecognizerTests.TestWave2BModuleAnd13HandlerCatalogAsync),
             ("Wave0: MaaCustomHandlerRegistry GCHandle lifecycle, rollback on failure, and C-ABI callback pointers", TestCustomHandlerRegistryLifecycleAsync),
             ("Wave0: MaaExecutionBackend registers native handlers and injects HAA_AGENT_SKIP_HANDLERS", TestSkipHandlersEnvPropagationAsync),
             ("CLI/Diagnostics: --native-handlers auto|none|<csv> wiring in haa doctor and haa_diagnose_inspect", TestCliAndDoctorNativeHandlersAsync)
@@ -629,8 +636,8 @@ public static class Program
     {
         using var tmp = new TempDir();
         var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(11, reg.Count);
-        Assert.Equal("CloseTeamSelect,Counter,Debug,DungeonFail,GoBack,InfoShareAction,MissionLogic,QuestSelect,ResourceRecord,TeamSelect,WeeklyMission", reg.BuildSkipHandlersEnvValue());
+        Assert.Equal(13, reg.Count);
+        Assert.Equal("CloseTeamSelect,Counter,Debug,DungeonFail,GoBack,GroupAvatarInfo,InfoShareAction,MissionLogic,QuestSelect,ResourceRecord,TeamSelect,TraverseMatch,WeeklyMission", reg.BuildSkipHandlersEnvValue());
 
         var actionPtr = MaaCustomHandlerRegistry.GetActionCallbackPointer();
         var recoPtr = MaaCustomHandlerRegistry.GetRecognitionCallbackPointer();
@@ -638,22 +645,29 @@ public static class Program
         Assert.True(recoPtr != nint.Zero, "Expected non-zero [UnmanagedCallersOnly] recognition callback pointer.");
 
         var registered = new List<(string Name, nint Cb, nint Arg)>();
+        var registeredRecos = new List<(string Name, nint Cb, nint Arg)>();
         var unregistered = new List<string>();
+        var unregisteredRecos = new List<string>();
 
         var binding = reg.AttachToResource(
             resourceHandle: new nint(0x1234),
             registerAction: (_, name, cb, arg) => { registered.Add((name, cb, arg)); return true; },
             unregisterAction: (_, name) => { unregistered.Add(name); return true; },
-            registerRecognition: (_, _, _, _) => true,
-            unregisterRecognition: (_, _) => true);
+            registerRecognition: (_, name, cb, arg) => { registeredRecos.Add((name, cb, arg)); return true; },
+            unregisterRecognition: (_, name) => { unregisteredRecos.Add(name); return true; });
 
         Assert.Equal(11, binding.RegisteredActionCount);
-        Assert.Equal(11, binding.ActivePinCount);
+        Assert.Equal(2, binding.RegisteredRecognitionCount);
+        Assert.Equal(13, binding.ActivePinCount);
         Assert.Equal(11, registered.Count);
+        Assert.Equal(2, registeredRecos.Count);
         Assert.True(registered.All(r => r.Cb == actionPtr && r.Arg != nint.Zero));
+        Assert.True(registeredRecos.All(r => r.Cb == recoPtr && r.Arg != nint.Zero));
 
         // Verify all GCHandles are alive before Dispose
         foreach (var (_, _, arg) in registered)
+            Assert.True(GCHandle.FromIntPtr(arg).IsAllocated);
+        foreach (var (_, _, arg) in registeredRecos)
             Assert.True(GCHandle.FromIntPtr(arg).IsAllocated);
 
         // Dispose frees all GCHandles and unregisters all handlers (idempotent)
@@ -661,8 +675,10 @@ public static class Program
         Assert.True(binding.IsDisposed);
         Assert.Equal(0, binding.ActivePinCount);
         Assert.Equal(11, unregistered.Count);
+        Assert.Equal(2, unregisteredRecos.Count);
         binding.Dispose(); // idempotent second call must not throw
         Assert.Equal(11, unregistered.Count);
+        Assert.Equal(2, unregisteredRecos.Count);
 
         // Rollback test: if 3rd registration fails, first 2 GCHandles MUST be unregistered & freed
         var failUnreg = new List<string>();
@@ -736,7 +752,7 @@ public static class Program
         // Mode parser checks
         var (mAuto, listAuto) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("auto");
         Assert.Equal("auto", mAuto);
-        Assert.Equal(11, listAuto.Count);
+        Assert.Equal(13, listAuto.Count);
 
         var (mNone, listNone) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("none");
         Assert.Equal("none", mNone);

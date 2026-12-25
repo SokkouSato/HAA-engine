@@ -1,6 +1,7 @@
 using Haa.Engine.Abstractions;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent;
 
@@ -22,8 +23,18 @@ public sealed class NativeHandlerRegistrationContext(
     ITinyOcrEngine tinyOcrEngine,
     NativeTimeoutGuard timeoutGuard,
     Func<DateTimeOffset>? clock = null,
-    Action<string>? log = null)
+    Action<string>? log = null,
+    AvatarIndexV2? avatarIndex = null,
+    string? avatarIndexPath = null)
 {
+    private readonly Lazy<AvatarIndexV2?> _lazyAvatarIndex = avatarIndex is not null
+        ? new Lazy<AvatarIndexV2?>(avatarIndex)
+        : new Lazy<AvatarIndexV2?>(() =>
+        {
+            var resolved = AvatarIndexV2.ResolveIndexPath(workspaceRoot, avatarIndexPath);
+            return resolved is not null ? AvatarIndexV2.TryLoad(resolved, out _) : null;
+        });
+
     public string WorkspaceRoot { get; } = workspaceRoot;
     public NativeSessionStore SessionStore { get; } = sessionStore ?? throw new ArgumentNullException(nameof(sessionStore));
     public AtomicStateStore StateStore { get; } = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
@@ -31,6 +42,7 @@ public sealed class NativeHandlerRegistrationContext(
     public NativeTimeoutGuard TimeoutGuard { get; } = timeoutGuard ?? throw new ArgumentNullException(nameof(timeoutGuard));
     public Func<DateTimeOffset>? Clock { get; } = clock;
     public Action<string>? Log { get; } = log;
+    public AvatarIndexV2? GetAvatarIndex() => _lazyAvatarIndex.Value;
 }
 
 /// <summary>
@@ -94,7 +106,11 @@ public sealed class Wave1NativeHandlerModule : INativeHandlerModule
 /// </summary>
 public sealed class NativeAgentCatalog
 {
-    public static NativeAgentCatalog Default { get; } = new([new Wave1NativeHandlerModule(), new Wave2NativeAgentModule()]);
+    public static NativeAgentCatalog Default { get; } = new([
+        new Wave1NativeHandlerModule(),
+        new Wave2NativeAgentModule(),
+        new Wave2BRecognizerModule()
+    ]);
 
     private readonly IReadOnlyList<INativeHandlerModule> _modules;
     private readonly IReadOnlyList<NativeHandlerDescriptor> _allHandlers;
@@ -194,7 +210,9 @@ public sealed class NativeAgentCatalog
             tinyOcrEngine: opts.TinyOcrEngine ?? new TinyOcrBridge(workspaceRoot, opts.TinyOcrDirectory),
             timeoutGuard: opts.TimeoutGuard ?? new NativeTimeoutGuard(opts.Clock),
             clock: opts.Clock,
-            log: opts.Log);
+            log: opts.Log,
+            avatarIndex: opts.AvatarIndex,
+            avatarIndexPath: opts.AvatarIndexPath);
 
         var count = 0;
         foreach (var name in selected)

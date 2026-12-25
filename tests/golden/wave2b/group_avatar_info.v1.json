@@ -1,0 +1,213 @@
+{
+  "schema": "wave2b_recognizer_golden.v1",
+  "wave": "wave2b",
+  "handler_name": "GroupAvatarInfo",
+  "legacy_source": "src/agent/custom/reco/recutils.py",
+  "cases": [
+    {
+      "id": "template_a_single_avatar_with_ocr_and_ar_match",
+      "description": "Single-object Template A parses Level, Skill/S.A.Lv, HP, ATK via adjacent OCR and matches AR via TraverseMatch fallback.",
+      "frame": "blank_720p",
+      "recognition_responses": [
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [490, 120, 96, 96],
+          "raw_detail_json": "{\"best\":{\"box\":[490,120,96,96],\"detail\":{\"skin\":\"default\",\"path\":\"character/kyouma/02/default/icon.png\",\"name\":\"kyouma\",\"id\":\"02\",\"iffriend\":false}}}"
+        },
+        {
+          "entry": "UtilsOCR",
+          "hit": true,
+          "all_results": [
+            { "text": "Level", "box": [760, 110, 60, 22], "score": 0.98 },
+            { "text": "Skill/S.A.Lv", "box": [760, 140, 100, 22], "score": 0.96 },
+            { "text": "HP", "box": [760, 170, 40, 22], "score": 0.99 },
+            { "text": "ATK", "box": [760, 200, 48, 22], "score": 0.99 }
+          ],
+          "filtered_results": [
+            { "text": "80/80", "box": [870, 112, 60, 20], "score": 0.97 },
+            { "text": "100/5", "box": [870, 142, 60, 20], "score": 0.95 },
+            { "text": "6543", "box": [870, 171, 60, 20], "score": 0.98 },
+            { "text": "4321", "box": [870, 201, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [612, 118, 96, 96],
+          "raw_detail_json": "{\"best\":{\"box\":[612,118,96,96],\"detail\":{\"path\":\"ar/ar_7th.png\",\"name\":\"ar_7th\"}}}"
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2,\"Level\":70,\"AR\":{\"name\":\"ar_7th\"}}",
+      "expected": {
+        "matched": true,
+        "box": [34, 99, 965, 155],
+        "detail": {
+          "kyouma": {
+            "2": {
+              "res_0": {
+                "Level": 80,
+                "SLevel": null,
+                "Skill": 100,
+                "SSkill": null,
+                "S.A.Lv": 5,
+                "ATK": 4321,
+                "SATK": null,
+                "HP": 6543,
+                "SHP": null,
+                "AR": { "name": "ar_7th", "matched": true },
+                "iffriend": true,
+                "path": "character/kyouma/02/default/icon.png",
+                "box": [490, 120, 96, 96]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "template_b_seed_stats_sorted_by_y",
+      "description": "Template B parses SLevel, SSkill, SHP, SATK from Y-sorted seed OCR results.",
+      "frame": "blank_720p",
+      "recognition_responses": [
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [490, 120, 96, 96],
+          "raw_detail_json": "{\"best\":{\"box\":[490,120,96,96],\"detail\":{\"path\":\"character/kyouma/02/default/icon.png\",\"name\":\"kyouma\",\"id\":\"02\"}}}"
+        },
+        {
+          "entry": "UtilsOCR",
+          "hit": true,
+          "filtered_results": [
+            { "text": "1000", "box": [950, 210, 50, 20], "score": 0.95 },
+            { "text": "10", "box": [950, 120, 40, 20], "score": 0.96 },
+            { "text": "1000", "box": [950, 180, 50, 20], "score": 0.95 },
+            { "text": "20", "box": [950, 150, 40, 20], "score": 0.95 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2,\"SLevel\":5}",
+      "expected": {
+        "matched": true,
+        "box": [34, 99, 965, 155],
+        "detail": {
+          "kyouma": {
+            "2": {
+              "res_0": {
+                "Level": null,
+                "SLevel": 10,
+                "Skill": null,
+                "SSkill": 20,
+                "S.A.Lv": 1,
+                "ATK": null,
+                "SATK": 1000,
+                "HP": null,
+                "SHP": 1000,
+                "AR": { "name": null, "matched": true },
+                "iffriend": true,
+                "path": "character/kyouma/02/default/icon.png",
+                "box": [490, 120, 96, 96]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "multi_avatar_groups_res0_and_res1_with_skin_and_ar_miss",
+      "description": "Multi-object TraverseMatch hit emits box=[0,0,1,1] and nested res_0/res_1 entries.",
+      "frame": "blank_720p",
+      "recognition_responses": [
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [0, 0, 1, 1],
+          "raw_detail_json": "{\"best\":{\"box\":[0,0,1,1],\"detail\":{\"res_0\":{\"skin\":\"default\",\"path\":\"character/kyouma/02/default/a.png\",\"box\":[490,120,96,96],\"count\":40},\"res_1\":{\"skin\":\"skin1\",\"path\":\"character/kyouma/02/skin1/b.png\",\"box\":[490,320,96,96],\"count\":30}}}}"
+        },
+        {
+          "entry": "UtilsOCR",
+          "hit": true,
+          "all_results": [
+            { "text": "ATK", "box": [760, 120, 48, 22], "score": 0.98 }
+          ],
+          "filtered_results": [
+            { "text": "5000", "box": [860, 120, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": false
+        },
+        {
+          "entry": "UtilsOCR",
+          "hit": true,
+          "all_results": [
+            { "text": "ATK", "box": [760, 320, 48, 22], "score": 0.98 }
+          ],
+          "filtered_results": [
+            { "text": "6000", "box": [860, 320, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [610, 318, 96, 96]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2,\"ATK\":1,\"AR\":{\"name\":\"ar_7th\"}}",
+      "expected": {
+        "matched": true,
+        "box": [0, 0, 1, 1],
+        "detail": {
+          "kyouma": {
+            "2": {
+              "res_0": {
+                "Level": 70,
+                "SLevel": null,
+                "Skill": 100,
+                "SSkill": null,
+                "S.A.Lv": 1,
+                "ATK": 5000,
+                "SATK": null,
+                "HP": 0,
+                "SHP": null,
+                "AR": { "name": "ar_7th", "matched": false },
+                "iffriend": true,
+                "path": "character/kyouma/02/default/a.png",
+                "skin": "default",
+                "box": [490, 120, 96, 96]
+              },
+              "res_1": {
+                "Level": 70,
+                "SLevel": null,
+                "Skill": 100,
+                "SSkill": null,
+                "S.A.Lv": 1,
+                "ATK": 6000,
+                "SATK": null,
+                "HP": 0,
+                "SHP": null,
+                "AR": { "name": "ar_7th", "matched": true },
+                "iffriend": true,
+                "path": "character/kyouma/02/skin1/b.png",
+                "skin": "skin1",
+                "box": [490, 320, 96, 96]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "empty_filter_skips_scan_fail_closed",
+      "description": "Empty object without name or AR returns unmatched immediately without scanning.",
+      "frame": "blank_720p",
+      "recognition_responses": [],
+      "custom_recognition_param": "{}",
+      "expected": {
+        "matched": false
+      }
+    }
+  ]
+}
