@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "diagonal": "implicit",
+  "description": "HAA-engine strict lower-triangular FR-DP architecture matrix with project reference enforcement.",
+  "layer_order": [
+    "abstractions",
+    "core",
+    "adapter",
+    "cli"
+  ],
+  "items": [
+    {
+      "id": "engine_abstractions",
+      "kind": "core",
+      "layer": "abstractions",
+      "project": "src/Haa.Engine.Abstractions/Haa.Engine.Abstractions.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-1 Shared immutable contracts, DTOs, schemas, and backend/store interfaces",
+      "dp": "DP-1 Haa.Engine.Abstractions (zero dependencies, NativeAOT JSON source generation)",
+      "depends_on": []
+    },
+    {
+      "id": "catalog_compiler",
+      "kind": "core",
+      "layer": "core",
+      "project": "src/Haa.Engine/Haa.Engine.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-2 Strict catalog loading and zero-drift option compilation",
+      "dp": "DP-2 CatalogLoader and StrictOptionCompiler (Haa.Engine)",
+      "depends_on": [
+        "engine_abstractions"
+      ]
+    },
+    {
+      "id": "state_inventory",
+      "kind": "core",
+      "layer": "core",
+      "project": "src/Haa.Engine/Haa.Engine.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-3 Freshness-checked app state reading and monotonic haa.inventory.v1 store",
+      "dp": "DP-3 AppStateReader and InventoryStore (Haa.Engine)",
+      "depends_on": [
+        "engine_abstractions"
+      ]
+    },
+    {
+      "id": "execution_kernel",
+      "kind": "core",
+      "layer": "core",
+      "project": "src/Haa.Engine/Haa.Engine.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-4 Preview commitment, atomic JSON ledger, crash-safe serialized execution, and device gating",
+      "dp": "DP-4 RunPreviewService, ExecutionLedger, RunCoordinator, DeviceService, EngineRuntime (Haa.Engine)",
+      "depends_on": [
+        "engine_abstractions",
+        "catalog_compiler",
+        "state_inventory"
+      ]
+    },
+    {
+      "id": "ipc_transport",
+      "kind": "adapter",
+      "layer": "adapter",
+      "project": "src/Haa.Engine.Ipc/Haa.Engine.Ipc.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-5 Current-user path-scoped Named Pipe JSON-RPC 2.0 host and client",
+      "dp": "DP-5 PipeFraming, EnginePipeServer, EnginePipeClient (Haa.Engine.Ipc)",
+      "depends_on": [
+        "engine_abstractions",
+        "execution_kernel"
+      ]
+    },
+    {
+      "id": "cli_mcp_host",
+      "kind": "tool",
+      "layer": "cli",
+      "project": "src/Haa.Cli/Haa.Cli.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-6 Orthogonal CLI commands, permission-gated stdio MCP server, and host runner",
+      "dp": "DP-6 Program, PermissionPolicy, McpProtocol, CliEngineClient (Haa.Cli)",
+      "depends_on": [
+        "engine_abstractions",
+        "execution_kernel",
+        "ipc_transport"
+      ]
+    }
+  ]
+}

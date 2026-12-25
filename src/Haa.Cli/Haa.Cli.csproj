@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>Haa.Cli</RootNamespace>
+    <AssemblyName>haa</AssemblyName>
+    <Version>0.1.0</Version>
+    <Description>HAA-engine CLI and stdio MCP server</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
+    <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
+    <ProjectReference Include="..\Haa.Engine.Ipc\Haa.Engine.Ipc.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,309 @@
+using System.Collections.Concurrent;
+using System.IO.Pipes;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Haa.Engine.Abstractions;
+
+namespace Haa.Engine.Ipc;
+
+/// <summary>
+/// Named Pipe JSON-RPC 2.0 server with PipeOptions.CurrentUserOnly and pre-allocated
+/// next listener instance to eliminate accept gaps under concurrent client connections.
+/// </summary>
+public sealed class EnginePipeServer : IAsyncDisposable
+{
+    private readonly EngineRuntime _runtime;
+    private readonly string _pipeName;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly ConcurrentBag<Task> _connectionTasks = [];
+    private Task? _acceptLoopTask;
+    private NamedPipeServerStream? _initialListener;
+
+    public EnginePipeServer(EngineRuntime runtime, string? pipeName = null)
+    {
+        _runtime = runtime;
+        _pipeName = string.IsNullOrWhiteSpace(pipeName)
+            ? PathHashing.BuildEnginePipeName(runtime.RootDirectory)
+            : pipeName.Trim();
+    }
+
+    public string PipeName => _pipeName;
+
+    public void Start()
+    {
+        if (_acceptLoopTask is not null)
+            return;
+
+        // Pre-allocate the very first listener synchronously before Start() returns,
+        // so clients can connect immediately without racing the background accept loop.
+        _initialListener = CreateListener();
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_initialListener));
+    }
+
+    private NamedPipeServerStream CreateListener()
+    {
+        return new NamedPipeServerStream(
+            _pipeName,
+            PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    }
+
+    private async Task AcceptLoopAsync(NamedPipeServerStream firstListener)
+    {
+        NamedPipeServerStream? active = firstListener;
+        NamedPipeServerStream? standby = null;
+
+        try
+        {
+            // Keep one pre-allocated standby instance ready while waiting on active.
+            standby = CreateListener();
+
+            while (!_cts.IsCancellationRequested)
+            {
+                try
+                {
+                    await active.WaitForConnectionAsync(_cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (IOException)
+                {
+                    await active.DisposeAsync().ConfigureAwait(false);
+                    active = standby;
+                    standby = CreateListener();
+                    continue;
+                }
+
+                var connected = active;
+                // Immediately promote standby and pre-allocate a fresh standby (zero accept gap).
+                active = standby;
+                standby = CreateListener();
+
+                var task = Task.Run(() => HandleConnectionAsync(connected));
+                _connectionTasks.Add(task);
+            }
+        }
+        finally
+        {
+            if (active is not null)
+                await active.DisposeAsync().ConfigureAwait(false);
+            if (standby is not null)
+                await standby.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task HandleConnectionAsync(NamedPipeServerStream pipe)
+    {
+        await using (pipe)
+        {
+            try
+            {
+                while (!_cts.IsCancellationRequested && pipe.IsConnected)
+                {
+                    var frame = await PipeFraming.ReadFrameAsync(pipe, _cts.Token).ConfigureAwait(false);
+                    if (frame is null)
+                        break;
+
+                    var response = await DispatchFrameAsync(frame, _cts.Token).ConfigureAwait(false);
+                    if (response is not null)
+                    {
+                        var outJson = JsonSerializer.Serialize(response, EngineIpcJsonContext.Default.PipeRpcResponse);
+                        await PipeFraming.WriteFrameAsync(pipe, outJson, _cts.Token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Server shutting down.
+            }
+            catch (IOException)
+            {
+                // Client disconnected.
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[haa-ipc] Connection error: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task<PipeRpcResponse?> DispatchFrameAsync(string frame, CancellationToken ct)
+    {
+        PipeRpcRequest? req;
+        try
+        {
+            req = JsonSerializer.Deserialize(frame, EngineIpcJsonContext.Default.PipeRpcRequest);
+        }
+        catch (Exception ex)
+        {
+            return new PipeRpcResponse("2.0", null, null, new PipeRpcError(-32700, $"Parse error: {ex.Message}", "PARSE_ERROR"));
+        }
+
+        if (req is null || !string.Equals(req.Jsonrpc, "2.0", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(req.Method))
+        {
+            return new PipeRpcResponse("2.0", req?.Id, null, new PipeRpcError(-32600, "Invalid JSON-RPC 2.0 request.", "INVALID_REQUEST"));
+        }
+
+        try
+        {
+            JsonNode? resultNode = req.Method switch
+            {
+                "host.ping" => ToNode(
+                    new PingResult(true, _pipeName, _runtime.InstallHash, DateTimeOffset.UtcNow),
+                    EngineIpcJsonContext.Default.PingResult),
+
+                "catalog.describe" => HandleCatalogDescribe(req.Params),
+
+                "state.snapshot" => ToNode(
+                    _runtime.GetStateSnapshot(),
+                    EngineIpcJsonContext.Default.EngineStateSnapshot),
+
+                "device.discover" => ToNode(
+                    await _runtime.Devices.DiscoverAsync(ct).ConfigureAwait(false),
+                    EngineIpcJsonContext.Default.DeviceDiscoverResult),
+
+                "device.capture_screen" => await HandleCaptureScreenAsync(req.Params, ct).ConfigureAwait(false),
+
+                "run.preview" => HandleRunPreview(req.Params),
+
+                "run.submit" => await HandleRunSubmitAsync(req.Params, ct).ConfigureAwait(false),
+
+                "run.cancel" => await HandleRunCancelAsync(req.Params, ct).ConfigureAwait(false),
+
+                "events.read" => HandleEventsRead(req.Params),
+
+                "inventory.import" => HandleInventoryImport(req.Params),
+
+                _ => null
+            };
+
+            if (resultNode is null)
+            {
+                return new PipeRpcResponse(
+                    "2.0",
+                    req.Id,
+                    null,
+                    new PipeRpcError(-32601, $"Method not found: '{req.Method}'.", "METHOD_NOT_FOUND"));
+            }
+
+            return new PipeRpcResponse("2.0", req.Id, resultNode, null);
+        }
+        catch (JsonException ex)
+        {
+            return new PipeRpcResponse(
+                "2.0",
+                req.Id,
+                null,
+                new PipeRpcError(-32602, $"Invalid params: {ex.Message}", "INVALID_PARAMS"));
+        }
+        catch (Exception ex)
+        {
+            return new PipeRpcResponse(
+                "2.0",
+                req.Id,
+                null,
+                new PipeRpcError(-32000, ex.Message, "INTERNAL_ERROR"));
+        }
+    }
+
+    private JsonNode HandleCatalogDescribe(JsonElement? p)
+    {
+        var lang = "zh_cn";
+        if (p.HasValue && p.Value.ValueKind == JsonValueKind.Object)
+        {
+            var parsed = p.Value.Deserialize(EngineIpcJsonContext.Default.CatalogDescribeParams);
+            if (!string.IsNullOrWhiteSpace(parsed?.LanguageCode))
+                lang = parsed.LanguageCode;
+        }
+        return ToNode(_runtime.DescribeCatalog(lang), EngineIpcJsonContext.Default.CatalogDescribeResult);
+    }
+
+    private async Task<JsonNode> HandleCaptureScreenAsync(JsonElement? p, CancellationToken ct)
+    {
+        var req = RequireParams(p, EngineIpcJsonContext.Default.ScreenCaptureRequest);
+        var res = await _runtime.Devices.CaptureScreenAsync(req.DeviceId, req.Reason, ct).ConfigureAwait(false);
+        return ToNode(res, EngineIpcJsonContext.Default.ScreenCaptureResult);
+    }
+
+    private JsonNode HandleRunPreview(JsonElement? p)
+    {
+        var draft = RequireParams(p, EngineIpcJsonContext.Default.RunDraft);
+        var res = _runtime.Coordinator.Preview(draft);
+        return ToNode(res, EngineIpcJsonContext.Default.RunPreviewResult);
+    }
+
+    private async Task<JsonNode> HandleRunSubmitAsync(JsonElement? p, CancellationToken ct)
+    {
+        var req = RequireParams(p, EngineIpcJsonContext.Default.RunSubmitRequest);
+        var res = await _runtime.Coordinator.SubmitAsync(req, cancellationToken: ct).ConfigureAwait(false);
+        return ToNode(res, EngineIpcJsonContext.Default.RunSubmitResult);
+    }
+
+    private async Task<JsonNode> HandleRunCancelAsync(JsonElement? p, CancellationToken ct)
+    {
+        var req = RequireParams(p, EngineIpcJsonContext.Default.RunCancelRequest);
+        var res = await _runtime.Coordinator.CancelAsync(req, ct).ConfigureAwait(false);
+        return ToNode(res, EngineIpcJsonContext.Default.RunCancelResult);
+    }
+
+    private JsonNode HandleEventsRead(JsonElement? p)
+    {
+        var req = p.HasValue && p.Value.ValueKind == JsonValueKind.Object
+            ? p.Value.Deserialize(EngineIpcJsonContext.Default.EventsReadRequest) ?? new EventsReadRequest()
+            : new EventsReadRequest();
+        var res = _runtime.Coordinator.ReadEvents(req);
+        return ToNode(res, EngineIpcJsonContext.Default.EventsReadResult);
+    }
+
+    private JsonNode HandleInventoryImport(JsonElement? p)
+    {
+        var snap = RequireParams(p, EngineIpcJsonContext.Default.InventorySnapshotV1);
+        var res = _runtime.Inventory.Import(snap);
+        return ToNode(res, EngineIpcJsonContext.Default.InventoryImportResult);
+    }
+
+    private static T RequireParams<T>(JsonElement? p, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+    {
+        if (!p.HasValue || p.Value.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Params object is required.");
+        return p.Value.Deserialize(typeInfo) ?? throw new JsonException("Failed to deserialize params.");
+    }
+
+    private static JsonNode ToNode<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+        => JsonSerializer.SerializeToNode(value, typeInfo)
+           ?? throw new InvalidOperationException("Serialization produced null node.");
+
+    public async ValueTask DisposeAsync()
+    {
+        _cts.Cancel();
+        if (_acceptLoopTask is not null)
+        {
+            try
+            {
+                await _acceptLoopTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore shutdown cancellation.
+            }
+        }
+
+        if (!_connectionTasks.IsEmpty)
+        {
+            try
+            {
+                await Task.WhenAll(_connectionTasks).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore hung client connections on shutdown.
+            }
+        }
+
+        _cts.Dispose();
+    }
+}

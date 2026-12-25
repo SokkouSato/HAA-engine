@@ -1,0 +1,86 @@
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Haa.Engine;
+
+public static class PathHashing
+{
+    public static string NormalizeInstallDirectory(string? installDirectory)
+    {
+        var raw = string.IsNullOrWhiteSpace(installDirectory)
+            ? AppContext.BaseDirectory
+            : installDirectory.Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+
+        var full = Path.GetFullPath(raw);
+        return full
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            .ToLowerInvariant();
+    }
+
+    public static string ComputeInstallPathHash(string? installDirectory)
+    {
+        var normalized = NormalizeInstallDirectory(installDirectory);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return Convert.ToHexString(hash.AsSpan(0, 8));
+    }
+
+    public static string BuildEnginePipeName(string? installDirectory)
+        => $"HAA_ENGINE_{ComputeInstallPathHash(installDirectory)}";
+}
+
+public static class AtomicFileWriter
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    public static void WriteAllTextAtomic(string targetPath, string content)
+    {
+        var fullTarget = Path.GetFullPath(targetPath);
+        var directory = Path.GetDirectoryName(fullTarget)
+            ?? throw new InvalidOperationException($"Cannot determine directory for '{targetPath}'.");
+        Directory.CreateDirectory(directory);
+
+        var fileName = Path.GetFileName(fullTarget);
+        var tmpPath = Path.Combine(directory, $".{fileName}.{Guid.NewGuid():N}.tmp");
+        var bakPath = Path.Combine(directory, $"{fileName}.bak");
+
+        try
+        {
+            var bytes = Utf8NoBom.GetBytes(content);
+            using (var fs = new FileStream(
+                tmpPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            if (File.Exists(fullTarget))
+            {
+                File.Replace(tmpPath, fullTarget, bakPath, ignoreMetadataErrors: true);
+            }
+            else
+            {
+                File.Move(tmpPath, fullTarget, overwrite: true);
+            }
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                    File.Delete(tmpPath);
+            }
+            catch
+            {
+                // Best-effort cleanup of temp file.
+            }
+            throw;
+        }
+    }
+}

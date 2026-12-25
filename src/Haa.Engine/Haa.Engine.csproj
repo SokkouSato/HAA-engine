@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>Haa.Engine</RootNamespace>
+    <AssemblyName>Haa.Engine</AssemblyName>
+    <Version>0.1.0</Version>
+    <Description>HAA-engine strict lower-triangular automation core (zero external NuGet dependencies)</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

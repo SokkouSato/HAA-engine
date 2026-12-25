@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>Haa.Engine.Ipc</RootNamespace>
+    <AssemblyName>Haa.Engine.Ipc</AssemblyName>
+    <Version>0.1.0</Version>
+    <Description>HAA-engine Named Pipe JSON-RPC 2.0 transport (length-prefixed, CurrentUserOnly)</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
+    <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,120 @@
+"""Pytest tests for tools/check_fr_dp_matrix.py enforcing strict lower-triangularity and csproj checks."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import check_fr_dp_matrix as gate  # noqa: E402
+
+
+def test_real_repo_matrix_passes() -> None:
+    errors = gate.validate_matrix(REPO_ROOT / "docs" / "architecture" / "fr_dp_matrix.json", REPO_ROOT)
+    assert errors == []
+
+
+def test_rejects_core_to_adapter_back_edge() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_frdp_") as tmp:
+        tmp_path = Path(tmp)
+        src = tmp_path / "src"
+        (src / "Core").mkdir(parents=True)
+        (src / "Adapter").mkdir(parents=True)
+        (src / "Core" / "Core.csproj").write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+            '<ProjectReference Include="../Adapter/Adapter.csproj" />'
+            "</ItemGroup></Project>",
+            encoding="utf-8",
+        )
+        (src / "Adapter" / "Adapter.csproj").write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+            encoding="utf-8",
+        )
+
+        matrix = {
+            "schema_version": 1,
+            "diagonal": "implicit",
+            "layer_order": ["core", "adapter"],
+            "items": [
+                {
+                    "id": "core_mod",
+                    "kind": "core",
+                    "layer": "core",
+                    "project": "src/Core/Core.csproj",
+                    "allow_external_packages": False,
+                    "fr": "FR-1",
+                    "dp": "DP-1",
+                    "depends_on": ["adapter_mod"],
+                },
+                {
+                    "id": "adapter_mod",
+                    "kind": "adapter",
+                    "layer": "adapter",
+                    "project": "src/Adapter/Adapter.csproj",
+                    "allow_external_packages": False,
+                    "fr": "FR-2",
+                    "dp": "DP-2",
+                    "depends_on": [],
+                },
+            ],
+        }
+        matrix_path = tmp_path / "matrix.json"
+        matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+
+        errors = gate.validate_matrix(matrix_path, tmp_path)
+        assert any("Strict lower-triangular violation" in e for e in errors)
+        assert any("Forbidden back-edge" in e for e in errors)
+
+
+def test_rejects_undeclared_csproj_reference_and_external_package() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_frdp_") as tmp:
+        tmp_path = Path(tmp)
+        src = tmp_path / "src"
+        (src / "Abs").mkdir(parents=True)
+        (src / "Core").mkdir(parents=True)
+        (src / "Abs" / "Abs.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+        (src / "Core" / "Core.csproj").write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+            '<ProjectReference Include="../Abs/Abs.csproj" />'
+            '<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />'
+            "</ItemGroup></Project>",
+            encoding="utf-8",
+        )
+
+        matrix = {
+            "schema_version": 1,
+            "diagonal": "implicit",
+            "layer_order": ["abstractions", "core"],
+            "items": [
+                {
+                    "id": "abs_mod",
+                    "kind": "core",
+                    "layer": "abstractions",
+                    "project": "src/Abs/Abs.csproj",
+                    "allow_external_packages": False,
+                    "fr": "FR-1",
+                    "dp": "DP-1",
+                    "depends_on": [],
+                },
+                {
+                    "id": "core_mod",
+                    "kind": "core",
+                    "layer": "core",
+                    "project": "src/Core/Core.csproj",
+                    "allow_external_packages": False,
+                    "fr": "FR-2",
+                    "dp": "DP-2",
+                    "depends_on": [],
+                },
+            ],
+        }
+        matrix_path = tmp_path / "matrix.json"
+        matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+
+        errors = gate.validate_matrix(matrix_path, tmp_path)
+        assert any("undeclared/forbidden ProjectReference" in e for e in errors)
+        assert any("forbids external PackageReference" in e for e in errors)

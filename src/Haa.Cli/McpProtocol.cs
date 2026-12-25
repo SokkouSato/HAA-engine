@@ -1,0 +1,729 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Haa.Engine.Abstractions;
+
+namespace Haa.Cli;
+
+/// <summary>
+/// Standards-compliant stdio MCP server:
+/// - Protocol version negotiation (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05)
+/// - Full JSON-RPC 2.0 semantics (jsonrpc=="2.0", notification vs id:null, notifications/cancelled)
+/// - Non-blocking async request dispatch with synchronized stdout framing
+/// - Strict stderr-only logging
+/// - Tool annotations, outputSchema, and dual content[0].text + structuredContent + isError
+/// </summary>
+public sealed class McpServer
+{
+    public static readonly IReadOnlyList<string> SupportedProtocolVersions =
+    [
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05"
+    ];
+
+    private static readonly JsonSerializerOptions WireJsonOptions = new()
+    {
+        WriteIndented = false,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private readonly CliEngineClient _engine;
+    private readonly PermissionPolicy _permissions;
+    private readonly TextWriter _log;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _inflight = new(StringComparer.Ordinal);
+    private readonly Func<string, CancellationToken, Task>? _beforeToolHook;
+
+    public McpServer(
+        CliEngineClient engine,
+        PermissionPolicy permissions,
+        TextWriter? logWriter = null,
+        Func<string, CancellationToken, Task>? beforeToolHook = null)
+    {
+        _engine = engine;
+        _permissions = permissions;
+        _log = logWriter ?? Console.Error;
+        _beforeToolHook = beforeToolHook;
+    }
+
+    public static string NegotiateProtocolVersion(string? requestedVersion)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedVersion))
+        {
+            var trimmed = requestedVersion.Trim();
+            foreach (var supported in SupportedProtocolVersions)
+            {
+                if (string.Equals(supported, trimmed, StringComparison.Ordinal))
+                    return supported;
+            }
+        }
+        return SupportedProtocolVersions[0];
+    }
+
+    public async Task RunAsync(TextReader input, TextWriter output, CancellationToken cancellationToken = default)
+    {
+        var pendingTasks = new ConcurrentDictionary<Task, byte>();
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            string? line;
+            try
+            {
+                line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            if (line is null)
+                break;
+
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+
+            var task = Task.Run(() => ProcessLineAsync(line, output, cancellationToken));
+            pendingTasks[task] = 0;
+            _ = task.ContinueWith(t => pendingTasks.TryRemove(t, out _), TaskScheduler.Default);
+        }
+
+        if (!pendingTasks.IsEmpty)
+        {
+            try
+            {
+                await Task.WhenAll(pendingTasks.Keys).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort drain on EOF/shutdown.
+            }
+        }
+    }
+
+    private async Task ProcessLineAsync(string line, TextWriter output, CancellationToken serverCt)
+    {
+        JsonObject? req;
+        try
+        {
+            req = JsonNode.Parse(line) as JsonObject;
+        }
+        catch (Exception ex)
+        {
+            await WriteJsonAsync(output, BuildErrorResponse(null, -32700, $"Parse error: {ex.Message}"), serverCt).ConfigureAwait(false);
+            return;
+        }
+
+        if (req is null)
+        {
+            await WriteJsonAsync(output, BuildErrorResponse(null, -32600, "Invalid Request: expected JSON object."), serverCt).ConfigureAwait(false);
+            return;
+        }
+
+        var hasId = req.ContainsKey("id");
+        JsonNode? idNode = hasId ? req["id"]?.DeepClone() : null;
+
+        var jsonrpc = req["jsonrpc"]?.GetValueKind() == JsonValueKind.String
+            ? req["jsonrpc"]!.GetValue<string>()
+            : null;
+        var method = req["method"]?.GetValueKind() == JsonValueKind.String
+            ? req["method"]!.GetValue<string>()
+            : null;
+
+        if (!string.Equals(jsonrpc, "2.0", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(method))
+        {
+            if (hasId)
+            {
+                await WriteJsonAsync(
+                    output,
+                    BuildErrorResponse(idNode, -32600, "Invalid Request: jsonrpc must be '2.0' and method must be a non-empty string."),
+                    serverCt).ConfigureAwait(false);
+            }
+            return;
+        }
+
+        var paramsObj = req["params"] as JsonObject;
+
+        // Handle notifications (no `id` member at all -> never send a JSON-RPC response).
+        if (!hasId)
+        {
+            HandleNotification(method, paramsObj);
+            return;
+        }
+
+        // Track request for cancellation via `notifications/cancelled`.
+        var reqKey = CanonicalIdKey(idNode);
+        using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        if (reqKey is not null)
+            _inflight[reqKey] = reqCts;
+
+        try
+        {
+            JsonObject response = method switch
+            {
+                "initialize" => HandleInitialize(idNode, paramsObj),
+                "ping" => BuildResultResponse(idNode, new JsonObject()),
+                "tools/list" => BuildResultResponse(idNode, BuildToolsListResult()),
+                "tools/call" => await HandleToolsCallAsync(idNode, paramsObj, reqCts.Token).ConfigureAwait(false),
+                _ => BuildErrorResponse(idNode, -32601, $"Method not found: '{method}'.")
+            };
+
+            if (!reqCts.IsCancellationRequested)
+            {
+                await WriteJsonAsync(output, response, serverCt).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (reqCts.IsCancellationRequested && !serverCt.IsCancellationRequested)
+        {
+            await _log.WriteLineAsync($"[haa-mcp] Request '{reqKey}' cancelled by client.").ConfigureAwait(false);
+            await WriteJsonAsync(output, BuildErrorResponse(idNode, -32800, "Request cancelled."), serverCt).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await _log.WriteLineAsync($"[haa-mcp] Internal error handling '{method}': {ex.Message}").ConfigureAwait(false);
+            await WriteJsonAsync(output, BuildErrorResponse(idNode, -32603, $"Internal error: {ex.Message}"), serverCt).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (reqKey is not null)
+                _inflight.TryRemove(reqKey, out _);
+        }
+    }
+
+    private void HandleNotification(string method, JsonObject? paramsObj)
+    {
+        switch (method)
+        {
+            case "notifications/initialized":
+                _log.WriteLine("[haa-mcp] Client initialized.");
+                break;
+
+            case "notifications/cancelled":
+                if (paramsObj is not null && paramsObj.ContainsKey("requestId"))
+                {
+                    var key = CanonicalIdKey(paramsObj["requestId"]);
+                    if (key is not null && _inflight.TryGetValue(key, out var cts))
+                    {
+                        try
+                        {
+                            cts.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // Already completed.
+                        }
+                    }
+                }
+                break;
+
+            default:
+                _log.WriteLine($"[haa-mcp] Ignored notification '{method}'.");
+                break;
+        }
+    }
+
+    private JsonObject HandleInitialize(JsonNode? idNode, JsonObject? paramsObj)
+    {
+        var requestedVersion = paramsObj?["protocolVersion"]?.GetValueKind() == JsonValueKind.String
+            ? paramsObj["protocolVersion"]!.GetValue<string>()
+            : null;
+
+        var negotiated = NegotiateProtocolVersion(requestedVersion);
+
+        var result = new JsonObject
+        {
+            ["protocolVersion"] = negotiated,
+            ["capabilities"] = new JsonObject
+            {
+                ["tools"] = new JsonObject
+                {
+                    ["listChanged"] = false
+                }
+            },
+            ["serverInfo"] = new JsonObject
+            {
+                ["name"] = "haa-engine",
+                ["version"] = "0.1.0"
+            },
+            ["instructions"] = "HAA-engine strict lower-triangular automation server. All run execution requires preview commitment digest before submit."
+        };
+
+        return BuildResultResponse(idNode, result);
+    }
+
+    private async Task<JsonObject> HandleToolsCallAsync(JsonNode? idNode, JsonObject? paramsObj, CancellationToken ct)
+    {
+        if (paramsObj is null)
+            return BuildErrorResponse(idNode, -32602, "Invalid params: expected object.");
+
+        var toolName = paramsObj["name"]?.GetValueKind() == JsonValueKind.String
+            ? paramsObj["name"]!.GetValue<string>()
+            : null;
+        if (string.IsNullOrWhiteSpace(toolName))
+            return BuildErrorResponse(idNode, -32602, "Invalid params: 'name' is required.");
+
+        var arguments = paramsObj["arguments"] as JsonObject ?? new JsonObject();
+
+        var perm = _permissions.CheckToolCall(toolName, arguments);
+        if (!perm.Allowed)
+        {
+            return BuildResultResponse(idNode, BuildToolResult(
+                isError: true,
+                structured: new JsonObject
+                {
+                    ["ok"] = false,
+                    ["errorCode"] = perm.ErrorCode,
+                    ["message"] = perm.Message
+                }));
+        }
+
+        if (_beforeToolHook is not null)
+            await _beforeToolHook(toolName, ct).ConfigureAwait(false);
+
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            return toolName switch
+            {
+                "haa_catalog_describe" => await CallCatalogDescribeAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_state_snapshot" => await CallStateSnapshotAsync(idNode, ct).ConfigureAwait(false),
+                "haa_device_discover" => await CallDeviceDiscoverAsync(idNode, ct).ConfigureAwait(false),
+                "haa_device_capture_screen" => await CallDeviceCaptureScreenAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_run_preview" => await CallRunPreviewAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_run_submit" => await CallRunSubmitAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_run_cancel" => await CallRunCancelAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_events_read" => await CallEventsReadAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_inventory_import" => await CallInventoryImportAsync(idNode, arguments, ct).ConfigureAwait(false),
+                _ => BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
+                {
+                    ["ok"] = false,
+                    ["errorCode"] = "UNKNOWN_TOOL",
+                    ["message"] = $"Unknown tool '{toolName}'."
+                }))
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
+            {
+                ["ok"] = false,
+                ["errorCode"] = "TOOL_EXECUTION_ERROR",
+                ["message"] = ex.Message
+            }));
+        }
+    }
+
+    private async Task<JsonObject> CallCatalogDescribeAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var lang = args["languageCode"]?.GetValueKind() == JsonValueKind.String
+            ? args["languageCode"]!.GetValue<string>()
+            : "zh_cn";
+        var res = await _engine.DescribeCatalogAsync(lang, ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.CatalogDescribeResult)!.AsObject();
+        node["ok"] = true;
+        return BuildResultResponse(idNode, BuildToolResult(false, node));
+    }
+
+    private async Task<JsonObject> CallStateSnapshotAsync(JsonNode? idNode, CancellationToken ct)
+    {
+        var res = await _engine.GetStateSnapshotAsync(ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.EngineStateSnapshot)!.AsObject();
+        node["ok"] = true;
+        return BuildResultResponse(idNode, BuildToolResult(false, node));
+    }
+
+    private async Task<JsonObject> CallDeviceDiscoverAsync(JsonNode? idNode, CancellationToken ct)
+    {
+        var res = await _engine.DiscoverDevicesAsync(ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.DeviceDiscoverResult)!.AsObject();
+        node["ok"] = true;
+        return BuildResultResponse(idNode, BuildToolResult(false, node));
+    }
+
+    private async Task<JsonObject> CallDeviceCaptureScreenAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var deviceId = args["deviceId"]?.GetValueKind() == JsonValueKind.String
+            ? args["deviceId"]!.GetValue<string>()
+            : "";
+        var reason = args["reason"]?.GetValueKind() == JsonValueKind.String
+            ? args["reason"]!.GetValue<string>()
+            : null;
+        var res = await _engine.CaptureScreenAsync(new ScreenCaptureRequest(deviceId, reason), ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.ScreenCaptureResult)!.AsObject();
+        return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private async Task<JsonObject> CallRunPreviewAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var draftNode = args["draft"] as JsonObject ?? args;
+        var draft = JsonSerializer.Deserialize(draftNode.ToJsonString(WireJsonOptions), EngineJsonContext.Default.RunDraft);
+        if (draft is null)
+        {
+            return BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
+            {
+                ["ok"] = false,
+                ["errorCode"] = "INVALID_DRAFT",
+                ["message"] = "Could not deserialize RunDraft."
+            }));
+        }
+
+        var res = await _engine.PreviewAsync(draft, ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.RunPreviewResult)!.AsObject();
+        return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private async Task<JsonObject> CallRunSubmitAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var digest = args["previewDigest"]?.GetValueKind() == JsonValueKind.String
+            ? args["previewDigest"]!.GetValue<string>()
+            : "";
+        var key = args["idempotencyKey"]?.GetValueKind() == JsonValueKind.String
+            ? args["idempotencyKey"]!.GetValue<string>()
+            : "";
+        var caller = args["caller"]?.GetValueKind() == JsonValueKind.String
+            ? args["caller"]!.GetValue<string>()
+            : "mcp";
+
+        var res = await _engine.SubmitAsync(new RunSubmitRequest(digest, key, caller), ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.RunSubmitResult)!.AsObject();
+        return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private async Task<JsonObject> CallRunCancelAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var intentId = args["intentId"]?.GetValueKind() == JsonValueKind.String
+            ? args["intentId"]!.GetValue<string>()
+            : "";
+        var force = args["force"]?.GetValueKind() is JsonValueKind.True;
+
+        var res = await _engine.CancelAsync(new RunCancelRequest(intentId, force), ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.RunCancelResult)!.AsObject();
+        return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private async Task<JsonObject> CallEventsReadAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        long afterSeq = 0;
+        if (args["afterSeq"] is JsonValue av && av.TryGetValue<long>(out var parsedSeq))
+            afterSeq = parsedSeq;
+        int limit = 100;
+        if (args["limit"] is JsonValue lv && lv.TryGetValue<int>(out var parsedLimit))
+            limit = parsedLimit;
+        var intentId = args["intentId"]?.GetValueKind() == JsonValueKind.String
+            ? args["intentId"]!.GetValue<string>()
+            : null;
+
+        var res = await _engine.ReadEventsAsync(new EventsReadRequest(afterSeq, limit, intentId), ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.EventsReadResult)!.AsObject();
+        node["ok"] = true;
+        return BuildResultResponse(idNode, BuildToolResult(false, node));
+    }
+
+    private async Task<JsonObject> CallInventoryImportAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var snapNode = args["snapshot"] as JsonObject ?? args;
+        var snap = JsonSerializer.Deserialize(snapNode.ToJsonString(WireJsonOptions), EngineJsonContext.Default.InventorySnapshotV1);
+        if (snap is null)
+        {
+            return BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
+            {
+                ["ok"] = false,
+                ["errorCode"] = "INVALID_SNAPSHOT",
+                ["message"] = "Could not deserialize haa.inventory.v1 snapshot."
+            }));
+        }
+
+        var res = await _engine.ImportInventoryAsync(snap, ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.InventoryImportResult)!.AsObject();
+        return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private static JsonObject BuildToolsListResult()
+    {
+        var tools = new JsonArray(
+            BuildToolDef(
+                name: "haa_catalog_describe",
+                description: "Describe tasks, options, and capabilities directly from interface.json and task_capabilities.json.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["languageCode"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = "Locale code such as zh_cn, en_us, ja_jp, or zh_tw."
+                        }
+                    },
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok", "tasks", "options"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_state_snapshot",
+                description: "Read current engine state, freshness-checked app resources, recent runs, and inventory summary.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject(),
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok", "installHash", "appState"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_device_discover",
+                description: "Discover online devices without exposing arbitrary shell execution.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject(),
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok", "devices"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_device_capture_screen",
+                description: "Capture a single frame from an online device. Requires --allow-screen and blocks account/auth screens.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["deviceId"] = new JsonObject { ["type"] = "string" },
+                        ["reason"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["required"] = new JsonArray(JsonValue.Create("deviceId")),
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_run_preview",
+                description: "Strictly compile a RunDraft into an immutable CompiledCommitment with SHA-256 contentDigest.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["draft"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["description"] = "RunDraft containing tasks, budget, optional policy, deviceId, playerSpaceId, and languageCode."
+                        }
+                    },
+                    ["additionalProperties"] = true
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_run_submit",
+                description: "Submit an idempotent run by previewDigest. Requires --allow-run.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["previewDigest"] = new JsonObject { ["type"] = "string" },
+                        ["idempotencyKey"] = new JsonObject { ["type"] = "string" },
+                        ["caller"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["required"] = new JsonArray(JsonValue.Create("previewDigest"), JsonValue.Create("idempotencyKey")),
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                readOnly: false,
+                destructive: true,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_run_cancel",
+                description: "Cancel a pending or active run (force=false graceful, force=true force stop). Requires --allow-run.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["intentId"] = new JsonObject { ["type"] = "string" },
+                        ["force"] = new JsonObject { ["type"] = "boolean" }
+                    },
+                    ["required"] = new JsonArray(JsonValue.Create("intentId")),
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                readOnly: false,
+                destructive: true,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_events_read",
+                description: "Read monotonic execution events and terminal receipt after a cursor sequence number.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["afterSeq"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
+                        ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 1000 },
+                        ["intentId"] = new JsonObject { ["type"] = "string" }
+                    },
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok", "events", "nextAfterSeq"),
+                readOnly: true,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_inventory_import",
+                description: "Import and merge a haa.inventory.v1 snapshot with eventId deduplication and monotonic timestamp protection. Requires --allow-config-write.",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["snapshot"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["description"] = "haa.inventory.v1 JSON object."
+                        }
+                    },
+                    ["additionalProperties"] = true
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                readOnly: false,
+                destructive: false,
+                idempotent: true)
+        );
+
+        return new JsonObject { ["tools"] = tools };
+    }
+
+    private static JsonObject BuildGenericObjectOutputSchema(params string[] requiredKeys)
+    {
+        var props = new JsonObject();
+        var req = new JsonArray();
+        foreach (var k in requiredKeys)
+        {
+            props[k] = k == "ok"
+                ? new JsonObject { ["type"] = "boolean" }
+                : new JsonObject();
+            req.Add((JsonNode)JsonValue.Create(k));
+        }
+
+        return new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = props,
+            ["required"] = req,
+            ["additionalProperties"] = true
+        };
+    }
+
+    private static JsonObject BuildToolDef(
+        string name,
+        string description,
+        JsonObject inputSchema,
+        JsonObject outputSchema,
+        bool readOnly,
+        bool destructive,
+        bool idempotent)
+    {
+        return new JsonObject
+        {
+            ["name"] = name,
+            ["description"] = description,
+            ["inputSchema"] = inputSchema,
+            ["outputSchema"] = outputSchema,
+            ["annotations"] = new JsonObject
+            {
+                ["readOnlyHint"] = readOnly,
+                ["destructiveHint"] = destructive,
+                ["idempotentHint"] = idempotent,
+                ["openWorldHint"] = false
+            }
+        };
+    }
+
+    private static JsonObject BuildToolResult(bool isError, JsonObject structured)
+    {
+        var text = structured.ToJsonString(WireJsonOptions);
+        return new JsonObject
+        {
+            ["content"] = new JsonArray(
+                new JsonObject
+                {
+                    ["type"] = "text",
+                    ["text"] = text
+                }
+            ),
+            ["structuredContent"] = structured,
+            ["isError"] = isError
+        };
+    }
+
+    private static JsonObject BuildResultResponse(JsonNode? idNode, JsonObject result)
+    {
+        return new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = idNode?.DeepClone(),
+            ["result"] = result
+        };
+    }
+
+    private static JsonObject BuildErrorResponse(JsonNode? idNode, int code, string message)
+    {
+        return new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = idNode?.DeepClone(),
+            ["error"] = new JsonObject
+            {
+                ["code"] = code,
+                ["message"] = message
+            }
+        };
+    }
+
+    private static string? CanonicalIdKey(JsonNode? idNode)
+    {
+        if (idNode is null) return null;
+        return idNode.ToJsonString(WireJsonOptions);
+    }
+
+    private async Task WriteJsonAsync(TextWriter output, JsonObject payload, CancellationToken ct)
+    {
+        var line = payload.ToJsonString(WireJsonOptions);
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await output.WriteLineAsync(line).ConfigureAwait(false);
+            await output.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+}

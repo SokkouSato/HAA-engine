@@ -1,0 +1,307 @@
+"""Live E2E smoke test for `haa serve` + `haa mcp` using the official MCP Python SDK.
+
+Tests:
+1. Live `haa serve` Named Pipe host + `haa mcp` attached over Named Pipe
+   (catalog_describe, state_snapshot, device_discover, device_capture_screen + auth block,
+   run_preview strict reject + valid compile, run_submit + idempotent replay, events_read,
+   inventory_import + duplicate dedup).
+2. Read-only default `haa mcp --standalone` permission negative tests
+   (blocks run_submit, inventory_import, device_capture_screen, and AuthKey/shutdown).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path
+import site
+import subprocess
+import sys
+import tempfile
+import uuid
+
+
+def _bootstrap_sdk() -> None:
+    extra = os.environ.get("MCP_SDK_PATH")
+    if extra and Path(extra).is_dir():
+        sys.path.insert(0, extra)
+        site.addsitedir(extra)
+
+
+_bootstrap_sdk()
+from mcp import ClientSession, StdioServerParameters  # noqa: E402
+from mcp.client.stdio import stdio_client  # noqa: E402
+
+
+async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
+    haa_dll = repo_root / "src" / "Haa.Cli" / "bin" / "Release" / "net10.0" / "haa.dll"
+    if not haa_dll.is_file():
+        raise FileNotFoundError(f"Built CLI not found: {haa_dll}")
+
+    with tempfile.TemporaryDirectory(prefix="haa_engine_e2e_") as tmp:
+        root_dir = Path(tmp)
+        pipe_name = f"HAA_ENGINE_E2E_{uuid.uuid4().hex[:12].upper()}"
+
+        # Start live `haa serve` Named Pipe host
+        host_proc = subprocess.Popen(
+            [
+                dotnet_exe,
+                str(haa_dll),
+                "serve",
+                "--root",
+                str(root_dir),
+                "--assets",
+                str(assets_dir),
+                "--pipe",
+                pipe_name,
+                "--demo-devices",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+        try:
+            ready_line = host_proc.stdout.readline().strip() if host_proc.stdout else ""
+            if ready_line != f"READY {pipe_name}":
+                stderr_out = host_proc.stderr.read() if host_proc.stderr else ""
+                raise RuntimeError(f"Host failed to start: stdout={ready_line!r}, stderr={stderr_out!r}")
+
+            # Session 1: Attached to live pipe with opt-in flags
+            params_full = StdioServerParameters(
+                command=dotnet_exe,
+                args=[
+                    str(haa_dll),
+                    "mcp",
+                    "--root",
+                    str(root_dir),
+                    "--assets",
+                    str(assets_dir),
+                    "--pipe",
+                    pipe_name,
+                    "--allow-run",
+                    "--allow-config-write",
+                    "--allow-screen",
+                ],
+                cwd=str(repo_root),
+            )
+
+            async with stdio_client(params_full) as (rx, tx):
+                async with ClientSession(rx, tx) as session:
+                    init_res = await session.initialize()
+                    tools_res = await session.list_tools()
+                    tool_names = [t.name for t in tools_res.tools]
+                    assert len(tool_names) == 9, f"Expected 9 tools, got {tool_names}"
+
+                    async def call(name: str, **kwargs):
+                        res = await session.call_tool(name, arguments=kwargs)
+                        parsed_text = json.loads(res.content[0].text)
+                        assert res.structuredContent == parsed_text, (
+                            f"structuredContent mismatch for {name}: {res.structuredContent} != {parsed_text}"
+                        )
+                        return res
+
+                    # 1. Real catalog describe
+                    cat_res = await call("haa_catalog_describe", languageCode="en_us")
+                    assert not cat_res.isError
+                    cat = cat_res.structuredContent
+                    assert len(cat["tasks"]) >= 5
+                    choose_stage = cat["options"]["choose_stage_AP"]
+                    leaf_stage = next(c["name"] for c in choose_stage["cases"] if not c["childOptions"])
+
+                    # 2. Strict preview negative: top-level misplaced challenge_goal_value=50 MUST fail
+                    bad_preview = await call(
+                        "haa_run_preview",
+                        draft={
+                            "tasks": [
+                                {
+                                    "taskEntry": "Combat.Entry",
+                                    "options": {
+                                        "choose_stage_AP": {"value": leaf_stage},
+                                        "challenge_goal": {"value": "consume_ap"},
+                                        "challenge_goal_value": {"value": "50"},
+                                    },
+                                }
+                            ]
+                        },
+                    )
+                    assert bad_preview.isError
+                    assert any(e["code"] == "UNCONSUMED_OPTION_KEY" for e in bad_preview.structuredContent["errors"])
+
+                    # 3. Valid preview -> submit -> idempotent replay -> terminal events
+                    good_preview = await call(
+                        "haa_run_preview",
+                        draft={
+                            "tasks": [
+                                {
+                                    "taskEntry": "Combat.Entry",
+                                    "options": {
+                                        "choose_stage_AP": {"value": leaf_stage},
+                                        "challenge_goal": {
+                                            "value": "consume_ap",
+                                            "children": {
+                                                "challenge_goal_ap_value": {
+                                                    "inputs": {"challenge_goal_value": "50"}
+                                                }
+                                            },
+                                        },
+                                    },
+                                }
+                            ],
+                            "budget": {
+                                "maxSpentAp": 50,
+                                "maxRuns": 2,
+                                "allowPremium": False,
+                                "maxMiniPotions": 0,
+                                "maxHalfPotions": 0,
+                                "maxFullPotions": 0,
+                            },
+                        },
+                    )
+                    assert not good_preview.isError
+                    digest = good_preview.structuredContent["commitment"]["contentDigest"]
+                    assert digest.startswith("sha256:")
+
+                    sub1 = await call("haa_run_submit", previewDigest=digest, idempotencyKey="sdk-e2e-key-1")
+                    assert not sub1.isError
+                    assert not sub1.structuredContent["idempotentReplay"]
+                    intent_id = sub1.structuredContent["intentId"]
+
+                    sub2 = await call("haa_run_submit", previewDigest=digest, idempotencyKey="sdk-e2e-key-1")
+                    assert not sub2.isError
+                    assert sub2.structuredContent["idempotentReplay"]
+                    assert sub2.structuredContent["intentId"] == intent_id
+
+                    # Poll monotonic events until terminal receipt
+                    receipt = None
+                    events_seen = []
+                    cursor = 0
+                    for _ in range(50):
+                        ev_res = await call("haa_events_read", afterSeq=cursor, limit=50, intentId=intent_id)
+                        payload = ev_res.structuredContent
+                        events_seen.extend(payload["events"])
+                        cursor = payload["nextAfterSeq"]
+                        receipt = payload.get("latestReceipt")
+                        if receipt is not None:
+                            break
+                        await asyncio.sleep(0.05)
+
+                    assert receipt is not None, "Expected terminal receipt"
+                    assert receipt["terminalState"] == "Succeeded"
+
+                    # 4. Device discover + screen capture + auth screen block
+                    devs = await call("haa_device_discover")
+                    assert not devs.isError
+                    assert len(devs.structuredContent["devices"]) == 2
+
+                    scr_ok = await call("haa_device_capture_screen", deviceId="emu-1", reason="inspect")
+                    assert not scr_ok.isError
+                    assert scr_ok.structuredContent["ok"]
+
+                    scr_auth = await call("haa_device_capture_screen", deviceId="emu-auth", reason="inspect")
+                    assert scr_auth.isError
+                    assert scr_auth.structuredContent["errorCode"] == "AUTH_SCREEN_BLOCKED"
+
+                    # 5. haa.inventory.v1 import + duplicate dedup
+                    inv_snap = {
+                        "schemaVersion": 1,
+                        "eventId": "e2e-inv-001",
+                        "capturedAtUtc": "2026-12-25T08:00:00Z",
+                        "source": "e2e-test",
+                        "playerSpaceId": "p1",
+                        "scope": "full",
+                        "resources": {"coin": {"value": 12345}},
+                        "items": {"item_1": {"quantity": 7, "name": "Seed", "category": "mat"}},
+                        "characters": [{"cardId": "c_100", "level": 60, "limitBreak": 3, "skillLevel": 100}],
+                        "arCards": [{"arId": "ar_10", "level": 50, "limitBreak": 1}],
+                    }
+                    inv1 = await call("haa_inventory_import", snapshot=inv_snap)
+                    assert not inv1.isError
+                    assert not inv1.structuredContent["duplicate"]
+                    inv2 = await call("haa_inventory_import", snapshot=inv_snap)
+                    assert not inv2.isError
+                    assert inv2.structuredContent["duplicate"]
+
+                    # 6. State snapshot reflects inventory + recent run
+                    state_res = await call("haa_state_snapshot")
+                    assert not state_res.isError
+                    assert state_res.structuredContent["inventory"]["totalEventsApplied"] == 1
+
+            # Session 2: Standalone read-only default mode verifies permission negative gates
+            params_ro = StdioServerParameters(
+                command=dotnet_exe,
+                args=[
+                    str(haa_dll),
+                    "mcp",
+                    "--root",
+                    str(root_dir),
+                    "--assets",
+                    str(assets_dir),
+                    "--standalone",
+                    "--read-only",
+                ],
+                cwd=str(repo_root),
+            )
+            async with stdio_client(params_ro) as (rx, tx):
+                async with ClientSession(rx, tx) as ro_session:
+                    await ro_session.initialize()
+                    ro_sub = await ro_session.call_tool(
+                        "haa_run_submit",
+                        arguments={"previewDigest": "sha256:0", "idempotencyKey": "k"},
+                    )
+                    assert ro_sub.isError
+                    assert ro_sub.structuredContent["errorCode"] == "PERMISSION_DENIED"
+
+                    ro_scr = await ro_session.call_tool(
+                        "haa_device_capture_screen",
+                        arguments={"deviceId": "emu-1"},
+                    )
+                    assert ro_scr.isError
+                    assert ro_scr.structuredContent["errorCode"] == "PERMISSION_DENIED"
+
+                    ro_forbidden = await ro_session.call_tool(
+                        "haa_run_preview",
+                        arguments={
+                            "draft": {
+                                "tasks": [{"taskEntry": "Combat.Entry"}],
+                                "policy": {"shutdown": True},
+                            }
+                        },
+                    )
+                    assert ro_forbidden.isError
+                    assert ro_forbidden.structuredContent["errorCode"] == "PERMANENTLY_FORBIDDEN"
+
+            return {
+                "mcpSdkVersion": version("mcp"),
+                "negotiatedProtocol": init_res.protocolVersion,
+                "toolCount": len(tool_names),
+                "tools": tool_names,
+                "catalogTasks": len(cat["tasks"]),
+                "intentId": intent_id,
+                "terminalState": receipt["terminalState"],
+                "eventCount": len(events_seen),
+                "readOnlyNegativeGatesPassed": True,
+            }
+        finally:
+            host_proc.terminate()
+            try:
+                host_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                host_proc.kill()
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parents[1]
+    dotnet_exe = os.environ.get("DOTNET_EXE", "dotnet")
+    assets_dir = Path(os.environ.get("HAA_ASSETS_DIR", r"D:\agywork\HAA-wt-exp-lite\assets"))
+    summary = asyncio.run(asyncio.wait_for(run_e2e(repo_root, dotnet_exe, assets_dir), timeout=45))
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

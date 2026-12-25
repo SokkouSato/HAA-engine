@@ -1,0 +1,323 @@
+using System.Text;
+using System.Text.Json;
+using Haa.Engine.Abstractions;
+
+namespace Haa.Engine;
+
+/// <summary>
+/// Persists and merges `haa.inventory.v1` snapshots (shared contract with HAA-mitm-reader)
+/// with idempotent eventId deduplication, monotonic timestamp protection, and partial/full scoping.
+/// </summary>
+public sealed class InventoryStore
+{
+    public const int SupportedSchemaVersion = 1;
+    public static readonly TimeSpan FutureSkewTolerance = TimeSpan.FromSeconds(5);
+
+    private readonly object _lock = new();
+    private readonly string _storePath;
+    private readonly InventoryStoreDocument _doc;
+
+    public InventoryStore(string rootDirectory)
+    {
+        var invDir = Path.Combine(Path.GetFullPath(rootDirectory), "data", "inventory");
+        Directory.CreateDirectory(invDir);
+        _storePath = Path.Combine(invDir, "inventory.json");
+        _doc = LoadOrInitialize();
+    }
+
+    public string StorePath => _storePath;
+
+    public InventoryImportResult Import(InventorySnapshotV1 snapshot, DateTimeOffset? nowUtc = null)
+    {
+        var now = nowUtc ?? DateTimeOffset.UtcNow;
+
+        if (snapshot.SchemaVersion != SupportedSchemaVersion)
+        {
+            return Error("UNSUPPORTED_SCHEMA_VERSION", $"Expected schemaVersion={SupportedSchemaVersion}, got {snapshot.SchemaVersion}.", snapshot);
+        }
+        if (string.IsNullOrWhiteSpace(snapshot.EventId))
+        {
+            return Error("INVALID_EVENT_ID", "eventId is required.", snapshot);
+        }
+        if (string.IsNullOrWhiteSpace(snapshot.Source))
+        {
+            return Error("INVALID_SOURCE", "source is required.", snapshot);
+        }
+        if (string.IsNullOrWhiteSpace(snapshot.PlayerSpaceId))
+        {
+            return Error("INVALID_PLAYER_SPACE", "playerSpaceId is required.", snapshot);
+        }
+
+        var scope = (snapshot.Scope ?? "").Trim().ToLowerInvariant();
+        if (scope is not ("partial" or "full"))
+        {
+            return Error("INVALID_SCOPE", $"scope must be 'partial' or 'full', got '{snapshot.Scope}'.", snapshot);
+        }
+
+        var capturedAt = snapshot.CapturedAtUtc.ToUniversalTime();
+        if (capturedAt > now + FutureSkewTolerance)
+        {
+            return Error("FUTURE_TIMESTAMP_REJECTED", $"capturedAtUtc '{capturedAt:O}' is in the future relative to '{now:O}'.", snapshot);
+        }
+
+        var eventId = snapshot.EventId.Trim();
+        var spaceId = snapshot.PlayerSpaceId.Trim();
+        var source = snapshot.Source.Trim();
+
+        lock (_lock)
+        {
+            if (!_doc.Spaces.TryGetValue(spaceId, out var space))
+            {
+                space = new InventoryPlayerSpaceDocument { PlayerSpaceId = spaceId };
+                _doc.Spaces[spaceId] = space;
+            }
+
+            if (space.AppliedEventIds.Contains(eventId, StringComparer.Ordinal))
+            {
+                return new InventoryImportResult(
+                    Ok: true,
+                    ErrorCode: null,
+                    Message: $"Snapshot eventId '{eventId}' already applied (idempotent duplicate).",
+                    EventId: eventId,
+                    PlayerSpaceId: spaceId,
+                    Scope: scope,
+                    Duplicate: true,
+                    AppliedCount: 0,
+                    SkippedStaleCount: 0,
+                    PrunedCount: 0,
+                    TotalItems: space.Items.Count,
+                    TotalCharacters: space.Characters.Count,
+                    TotalArCards: space.ArCards.Count);
+            }
+
+            var applied = 0;
+            var skippedStale = 0;
+            var pruned = 0;
+
+            // Validate and merge resources.
+            if (snapshot.Resources is not null)
+            {
+                foreach (var (resKey, resVal) in snapshot.Resources)
+                {
+                    if (string.IsNullOrWhiteSpace(resKey)) continue;
+                    var obsAt = (resVal.ObservedAtUtc ?? capturedAt).ToUniversalTime();
+                    if (obsAt > now + FutureSkewTolerance)
+                        return Error("FUTURE_TIMESTAMP_REJECTED", $"Resource '{resKey}' has future observedAtUtc '{obsAt:O}'.", snapshot);
+
+                    if (ShouldApply(space.Resources, resKey, obsAt))
+                    {
+                        space.Resources[resKey] = new StoredInventoryFact<InventoryResourceValue>
+                        {
+                            Value = resVal with { ObservedAtUtc = obsAt },
+                            ObservedAtUtc = obsAt,
+                            Source = source,
+                            EventId = eventId
+                        };
+                        applied++;
+                    }
+                    else
+                    {
+                        skippedStale++;
+                    }
+                }
+            }
+
+            // Merge items.
+            var incomingItemIds = new HashSet<string>(StringComparer.Ordinal);
+            if (snapshot.Items is not null)
+            {
+                foreach (var (itemId, entry) in snapshot.Items)
+                {
+                    if (string.IsNullOrWhiteSpace(itemId)) continue;
+                    incomingItemIds.Add(itemId);
+                    var obsAt = (entry.ObservedAtUtc ?? capturedAt).ToUniversalTime();
+                    if (obsAt > now + FutureSkewTolerance)
+                        return Error("FUTURE_TIMESTAMP_REJECTED", $"Item '{itemId}' has future observedAtUtc '{obsAt:O}'.", snapshot);
+
+                    if (ShouldApply(space.Items, itemId, obsAt))
+                    {
+                        space.Items[itemId] = new StoredInventoryFact<InventoryItemEntry>
+                        {
+                            Value = entry with { ObservedAtUtc = obsAt },
+                            ObservedAtUtc = obsAt,
+                            Source = source,
+                            EventId = eventId
+                        };
+                        applied++;
+                    }
+                    else
+                    {
+                        skippedStale++;
+                    }
+                }
+            }
+
+            // Merge characters.
+            var incomingCharIds = new HashSet<string>(StringComparer.Ordinal);
+            if (snapshot.Characters is not null)
+            {
+                foreach (var ch in snapshot.Characters)
+                {
+                    if (string.IsNullOrWhiteSpace(ch.CardId)) continue;
+                    var cardId = ch.CardId.Trim();
+                    incomingCharIds.Add(cardId);
+                    var obsAt = (ch.ObservedAtUtc ?? capturedAt).ToUniversalTime();
+                    if (obsAt > now + FutureSkewTolerance)
+                        return Error("FUTURE_TIMESTAMP_REJECTED", $"Character '{cardId}' has future observedAtUtc '{obsAt:O}'.", snapshot);
+
+                    if (ShouldApply(space.Characters, cardId, obsAt))
+                    {
+                        space.Characters[cardId] = new StoredInventoryFact<InventoryCharacterEntry>
+                        {
+                            Value = ch with { CardId = cardId, ObservedAtUtc = obsAt },
+                            ObservedAtUtc = obsAt,
+                            Source = source,
+                            EventId = eventId
+                        };
+                        applied++;
+                    }
+                    else
+                    {
+                        skippedStale++;
+                    }
+                }
+            }
+
+            // Merge AR cards.
+            var incomingArIds = new HashSet<string>(StringComparer.Ordinal);
+            if (snapshot.ArCards is not null)
+            {
+                foreach (var ar in snapshot.ArCards)
+                {
+                    if (string.IsNullOrWhiteSpace(ar.ArId)) continue;
+                    var arId = ar.ArId.Trim();
+                    incomingArIds.Add(arId);
+                    var obsAt = (ar.ObservedAtUtc ?? capturedAt).ToUniversalTime();
+                    if (obsAt > now + FutureSkewTolerance)
+                        return Error("FUTURE_TIMESTAMP_REJECTED", $"AR card '{arId}' has future observedAtUtc '{obsAt:O}'.", snapshot);
+
+                    if (ShouldApply(space.ArCards, arId, obsAt))
+                    {
+                        space.ArCards[arId] = new StoredInventoryFact<InventoryArCardEntry>
+                        {
+                            Value = ar with { ArId = arId, ObservedAtUtc = obsAt },
+                            ObservedAtUtc = obsAt,
+                            Source = source,
+                            EventId = eventId
+                        };
+                        applied++;
+                    }
+                    else
+                    {
+                        skippedStale++;
+                    }
+                }
+            }
+
+            // Full scope prunes absent facts ONLY if they are strictly older than snapshot.CapturedAtUtc.
+            if (scope == "full")
+            {
+                pruned += PruneOlderAbsent(space.Items, incomingItemIds, capturedAt);
+                pruned += PruneOlderAbsent(space.Characters, incomingCharIds, capturedAt);
+                pruned += PruneOlderAbsent(space.ArCards, incomingArIds, capturedAt);
+            }
+
+            space.AppliedEventIds.Add(eventId);
+            if (!space.LastCapturedAtUtc.HasValue || capturedAt > space.LastCapturedAtUtc.Value)
+                space.LastCapturedAtUtc = capturedAt;
+
+            PersistLocked();
+
+            return new InventoryImportResult(
+                Ok: true,
+                ErrorCode: null,
+                Message: $"Imported haa.inventory.v1 snapshot '{eventId}' ({scope}).",
+                EventId: eventId,
+                PlayerSpaceId: spaceId,
+                Scope: scope,
+                Duplicate: false,
+                AppliedCount: applied,
+                SkippedStaleCount: skippedStale,
+                PrunedCount: pruned,
+                TotalItems: space.Items.Count,
+                TotalCharacters: space.Characters.Count,
+                TotalArCards: space.ArCards.Count);
+        }
+    }
+
+    public InventoryPlayerSpaceDocument? GetPlayerSpace(string playerSpaceId)
+    {
+        lock (_lock)
+        {
+            return _doc.Spaces.TryGetValue(playerSpaceId, out var space) ? space : null;
+        }
+    }
+
+    public InventorySummary GetSummary()
+    {
+        lock (_lock)
+        {
+            var spaces = _doc.Spaces.Values
+                .OrderBy(s => s.PlayerSpaceId, StringComparer.Ordinal)
+                .Select(s => new InventorySpaceSummary(
+                    PlayerSpaceId: s.PlayerSpaceId,
+                    LastCapturedAtUtc: s.LastCapturedAtUtc,
+                    ItemCount: s.Items.Count,
+                    CharacterCount: s.Characters.Count,
+                    ArCardCount: s.ArCards.Count,
+                    ResourceKeys: s.Resources.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList()))
+                .ToList();
+
+            var totalEvents = _doc.Spaces.Values.Sum(s => s.AppliedEventIds.Count);
+            return new InventorySummary(spaces, totalEvents);
+        }
+    }
+
+    private static bool ShouldApply<T>(
+        Dictionary<string, StoredInventoryFact<T>> table,
+        string key,
+        DateTimeOffset incomingObservedAt)
+    {
+        if (!table.TryGetValue(key, out var existing))
+            return true;
+        return incomingObservedAt >= existing.ObservedAtUtc;
+    }
+
+    private static int PruneOlderAbsent<T>(
+        Dictionary<string, StoredInventoryFact<T>> table,
+        HashSet<string> incomingKeys,
+        DateTimeOffset snapshotCapturedAt)
+    {
+        var toRemove = new List<string>();
+        foreach (var (key, fact) in table)
+        {
+            if (!incomingKeys.Contains(key) && fact.ObservedAtUtc < snapshotCapturedAt)
+                toRemove.Add(key);
+        }
+        foreach (var key in toRemove)
+            table.Remove(key);
+        return toRemove.Count;
+    }
+
+    private static InventoryImportResult Error(string code, string message, InventorySnapshotV1 snapshot)
+        => new(false, code, message, snapshot.EventId, snapshot.PlayerSpaceId, snapshot.Scope, false, 0, 0, 0, 0, 0, 0);
+
+    private InventoryStoreDocument LoadOrInitialize()
+    {
+        if (File.Exists(_storePath))
+        {
+            var text = File.ReadAllText(_storePath, Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize(text, EngineJsonContext.Default.InventoryStoreDocument);
+            if (parsed is not null)
+                return parsed;
+        }
+
+        return new InventoryStoreDocument { SchemaVersion = SupportedSchemaVersion };
+    }
+
+    private void PersistLocked()
+    {
+        var json = JsonSerializer.Serialize(_doc, EngineJsonContext.Default.InventoryStoreDocument);
+        AtomicFileWriter.WriteAllTextAtomic(_storePath, json);
+    }
+}
