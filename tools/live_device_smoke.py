@@ -1,11 +1,15 @@
 """Strictly read-only live verification smoke script for MaaFramework + LDPlayer9/ADB.
 
 SAFETY IRON RULE:
-- Strictly READ-ONLY: runs `haa doctor --backend maa`, `haa_diagnose_inspect`,
-  `haa_device_discover`, and gated `haa_device_capture_screen --allow-screen`
-  (writes decoded PNG to a temp file, validates PNG header & dimensions, and deletes it).
-- NEVER taps the screen, NEVER sends input events, NEVER calls `haa_run_submit`,
-  NEVER modifies game files/AuthKey/emulator settings.
+- Strictly READ-ONLY:
+  1. `haa doctor --backend maa` (native MaaFramework.dll load + MaaVersion + ADB discovery)
+  2. MCP `haa_diagnose_inspect`, `haa_device_discover`, negative `AuthKey` & `haa_run_submit`
+     gates, and gated ADB `haa_device_capture_screen --allow-screen` (temp PNG verified & deleted)
+  3. Real MaaFramework native pipeline probe (`haa maa-probe --probe-agent`):
+     `MaaResourceCreate -> MaaResourcePostBundle -> MaaAdbControllerCreate -> PostConnection
+     -> PostScreencap -> CachedImage -> MaaAgentClientCreateTcp -> clean Destroy`
+- NEVER taps the screen, NEVER sends input events (inputsSent == 0), NEVER calls `haa_run_submit`,
+  NEVER modifies game files/AuthKey/user state.json. Always uses a temp `--root` and cleans it up.
 """
 
 from __future__ import annotations
@@ -212,23 +216,80 @@ async def run_live_smoke(
 
                 assert temp_png_deleted is True
 
-                return {
-                    "ok": True,
-                    "readOnlyVerified": True,
-                    "inputsSent": 0,
-                    "negotiatedProtocol": init_res.protocolVersion,
-                    "overallStatus": doctor_report["overallStatus"],
-                    "maaVersion": maa_version,
-                    "adbPath": checks_by_id["maa.adb"]["detail"],
-                    "deviceId": device_id,
-                    "deviceName": target.get("name"),
-                    "deviceResolution": target.get("resolution"),
-                    "screenTag": cap.get("screenTag"),
-                    "pngWidth": hdr_w,
-                    "pngHeight": hdr_h,
-                    "pngBytes": len(raw_png),
-                    "tempPngDeleted": temp_png_deleted,
-                }
+        # 3. Real MaaFramework Controller + Resource Bundle + Screencap + AgentClient handle probe (0 taps)
+        probe_cmd = [
+            dotnet_exe,
+            str(haa_dll),
+            "maa-probe",
+            "--root",
+            str(root_dir),
+            "--assets",
+            str(assets_dir),
+            "--maa-dir",
+            str(maa_dir),
+            "--device",
+            device_id,
+            "--probe-agent",
+        ]
+        if adb_path:
+            probe_cmd.extend(["--adb", adb_path])
+
+        probe_proc = subprocess.run(
+            probe_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=35,
+            check=False,
+        )
+        if probe_proc.returncode != 0:
+            raise RuntimeError(
+                f"haa maa-probe failed (exit={probe_proc.returncode}): stdout={probe_proc.stdout}, stderr={probe_proc.stderr}"
+            )
+        maa_probe = json.loads(probe_proc.stdout)
+        assert maa_probe["ok"] is True, f"haa maa-probe not ok: {maa_probe}"
+        assert maa_probe["inputsSent"] == 0
+        assert maa_probe["resourceLoaded"] is True
+        assert maa_probe["controllerConnected"] is True
+        assert maa_probe["taskerInited"] is True
+        assert maa_probe["screencapSucceeded"] is True
+        assert maa_probe["frameWidth"] > 0 and maa_probe["frameHeight"] > 0 and maa_probe["frameByteCount"] > 0
+        assert maa_probe["agentClientPrepared"] is True
+        assert maa_probe["handlesDestroyedCleanly"] is True
+
+        return {
+            "ok": True,
+            "readOnlyVerified": True,
+            "inputsSent": 0,
+            "negotiatedProtocol": init_res.protocolVersion,
+            "overallStatus": doctor_report["overallStatus"],
+            "maaVersion": maa_version,
+            "adbPath": checks_by_id["maa.adb"]["detail"],
+            "deviceId": device_id,
+            "deviceName": target.get("name"),
+            "deviceResolution": target.get("resolution"),
+            "screenTag": cap.get("screenTag"),
+            "adbPngWidth": hdr_w,
+            "adbPngHeight": hdr_h,
+            "adbPngBytes": len(raw_png),
+            "tempPngDeleted": temp_png_deleted,
+            "maaProbe": {
+                "resourceName": maa_probe.get("resourceName"),
+                "loadedBundleCount": len(maa_probe.get("loadedBundles") or []),
+                "controllerConnected": maa_probe["controllerConnected"],
+                "controllerResolution": maa_probe.get("controllerResolution"),
+                "deviceUuid": maa_probe.get("deviceUuid"),
+                "taskerInited": maa_probe["taskerInited"],
+                "screencapSucceeded": maa_probe["screencapSucceeded"],
+                "frameWidth": maa_probe["frameWidth"],
+                "frameHeight": maa_probe["frameHeight"],
+                "frameChannels": maa_probe["frameChannels"],
+                "frameByteCount": maa_probe["frameByteCount"],
+                "agentClientPrepared": maa_probe["agentClientPrepared"],
+                "handlesDestroyedCleanly": maa_probe["handlesDestroyedCleanly"],
+                "timingsMs": maa_probe.get("timingsMs"),
+            },
+        }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -266,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
                 maa_dir=Path(args.maa_dir),
                 adb_path=args.adb,
             ),
-            timeout=45,
+            timeout=60,
         )
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

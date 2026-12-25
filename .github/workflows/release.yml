@@ -1,0 +1,157 @@
+name: Release NativeAOT (win-x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.1.0). Defaults to v0.1.0-dev.<shortsha>"
+        required: false
+        default: ""
+      publish:
+        description: "Publish GitHub Release (always true for v* tags)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-win-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ github.event.inputs.version }}")) {
+            $tag = "${{ github.event.inputs.version }}".Trim()
+          } else {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            $tag = "v0.1.0-dev.$shortSha"
+          }
+          $assemblyVer = $tag.TrimStart("v").Split("-")[0]
+          if ($assemblyVer -notmatch '^\d+\.\d+\.\d+$') {
+            $assemblyVer = "0.1.0"
+          }
+          $shouldPublish = ($env:GITHUB_REF_TYPE -eq "tag") -or ("${{ github.event.inputs.publish }}" -eq "true")
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "assembly_version=$assemblyVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_publish=$($shouldPublish.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag=$tag assembly_version=$assemblyVer should_publish=$shouldPublish"
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test & MCP SDK dependencies
+        run: python -m pip install --upgrade pytest mcp
+
+      - name: Verify FR-DP strict lower-triangular matrix and zero external NuGet packages
+        run: |
+          python tools/check_fr_dp_matrix.py
+          python -m pytest tests/tools
+
+      - name: Build and run full C# test suite (warnings as errors)
+        run: |
+          dotnet build Haa.Engine.sln -c Release -warnaserror
+          dotnet run --project tests/Haa.Engine.Tests/Haa.Engine.Tests.csproj -c Release --no-build
+          dotnet run --project tests/Haa.Engine.Planner.Tests/Haa.Engine.Planner.Tests.csproj -c Release --no-build
+
+      - name: Publish NativeAOT single-file haa.exe (win-x64)
+        run: |
+          dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -p:Version=${{ steps.ver.outputs.assembly_version }} -warnaserror -o release/bin
+
+      - name: Package zip archive and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $stage = "release/stage"
+          $outDir = "release/out"
+          New-Item -ItemType Directory -Force -Path $stage, "$stage/skills/haa-operator", $outDir | Out-Null
+
+          Copy-Item "release/bin/haa.exe" "$stage/haa.exe"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "skills/haa-operator/SKILL.md" "$stage/skills/haa-operator/SKILL.md"
+
+          $zipName = "HAA-engine-$tag-win-x64.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+
+          Copy-Item "release/bin/haa.exe" (Join-Path $outDir "haa.exe")
+
+          $exeHash = (Get-FileHash (Join-Path $outDir "haa.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$exeHash  haa.exe"
+            "$zipHash  $zipName"
+          ) | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Verify NativeAOT release gates (size <= 8 MB, SHA256, cold-start ms, live MCP E2E)
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $zipPath = "release/out/HAA-engine-$tag-win-x64.zip"
+          $json = python tools/verify_aot_release.py `
+            --haa-exe release/out/haa.exe `
+            --zip $zipPath `
+            --sha256sums release/out/SHA256SUMS.txt `
+            --max-size-mb 8.0
+          Write-Host $json
+          $metrics = $json | ConvertFrom-Json
+          "### Release ${{ steps.ver.outputs.tag }} (win-x64 NativeAOT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- haa.exe size: $($metrics.haaExeMb) MB ($($metrics.haaExeBytes) bytes)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- SHA256 verified: $($metrics.sha256Verified), Zip verified: $($metrics.zipVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HAA-engine-${{ steps.ver.outputs.tag }}-win-x64
+          path: |
+            release/out/HAA-engine-${{ steps.ver.outputs.tag }}-win-x64.zip
+            release/out/SHA256SUMS.txt
+            release/out/haa.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $zipPath = "release/out/HAA-engine-$tag-win-x64.zip"
+          $sumsPath = "release/out/SHA256SUMS.txt"
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch { }
+
+          if ($exists) {
+            gh release upload $tag $zipPath $sumsPath --clobber
+          } else {
+            gh release create $tag $zipPath $sumsPath `
+              --title "HAA-engine $tag" `
+              --notes "NativeAOT single-file win-x64 release of HAA-engine ($tag). Verified by FR-DP matrix gate, C# unit tests, size gate, SHA256SUMS, cold-start check, and official MCP Python SDK E2E smoke."
+          }

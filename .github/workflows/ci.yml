@@ -29,7 +29,7 @@ jobs:
       - name: Verify FR-DP strict lower-triangular matrix, csproj references, core decoupling, and zero external NuGet packages
         run: |
           python tools/check_fr_dp_matrix.py
-          python -m pytest tests/tools/test_fr_dp_matrix.py
+          python -m pytest tests/tools
 
       - name: Verify Haa.Engine core builds standalone with zero reference to Planner or Maa
         run: dotnet build src/Haa.Engine/Haa.Engine.csproj -c Release -warnaserror
@@ -42,3 +42,39 @@ jobs:
 
       - name: Run Haa.Engine.Planner.Tests
         run: dotnet run --project tests/Haa.Engine.Planner.Tests/Haa.Engine.Planner.Tests.csproj -c Release --no-build
+
+  native-aot-win-x64:
+    runs-on: windows-latest
+    needs: build-and-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install official MCP Python SDK for E2E smoke test
+        run: python -m pip install --upgrade mcp
+
+      - name: Publish NativeAOT single-file haa.exe (win-x64, zero AOT/trim warnings)
+        run: |
+          dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -warnaserror -o dist/win-x64
+
+      - name: Verify NativeAOT binary size, cold-start latency, and live MCP E2E smoke
+        shell: pwsh
+        run: |
+          $json = python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-size-mb 8.0
+          Write-Host $json
+          $metrics = $json | ConvertFrom-Json
+          "### NativeAOT win-x64 Verification" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- haa.exe size: $($metrics.haaExeMb) MB ($($metrics.haaExeBytes) bytes, ideal < 5 MB: $($metrics.meetsIdealUnder5Mb))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

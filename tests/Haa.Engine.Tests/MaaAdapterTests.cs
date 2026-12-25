@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haa.Cli;
 using Haa.Engine.Abstractions;
@@ -49,21 +50,78 @@ public static class MaaAdapterTests
     private sealed class FakeMaaSession : IMaaNativeSession
     {
         public string FrameworkVersion => "v6.0.0-test";
+        public bool IsConnected { get; private set; }
+        public bool IsResourceLoaded { get; private set; }
+        public bool IsTaskerInited { get; set; } = true;
+        public bool IsAgentConnected { get; private set; }
         public event Action<MaaNativeEvent>? TaskerEvent;
         public List<(string Entry, string OverrideJson)> ExecutedTasks { get; } = [];
+        public List<string> LoadedBundles { get; } = [];
+        public string? LastAgentBinaryPath { get; private set; }
+        public bool LastUseTcpAgent { get; private set; }
+        public string? LastPreferredAgentId { get; private set; }
         public int PostStopCount;
         public int DisconnectAgentCount;
+        public int DisposeCount;
         public bool IgnoreGracefulStop { get; set; }
+        public bool FailResourceLoad { get; set; }
+        public bool FailControllerConnect { get; set; }
+        public MaaCapturedFrameInfo? FrameToReturn { get; set; } = new(1280, 720, 3, 1280 * 720 * 3);
         public TaskCompletionSource<bool> TaskStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<MaaNativeTaskResult> TaskFinish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public void ConfigureGlobal(string logDir) { }
-        public Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct) => Task.FromResult(true);
-        public Task<bool> ConnectControllerAsync(string adbPath, string deviceAddress, int displayShortSide, TimeSpan timeout, CancellationToken ct) => Task.FromResult(true);
-        public string PrepareAgentClient(int timeoutMs) => "127.0.0.1:45678";
-        public Task<bool> ConnectAgentAsync(TimeSpan timeout, CancellationToken ct) => Task.FromResult(true);
 
-        public void DisconnectAgent() => Interlocked.Increment(ref DisconnectAgentCount);
+        public Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct)
+        {
+            if (FailResourceLoad)
+                return Task.FromResult(false);
+            LoadedBundles.Clear();
+            LoadedBundles.AddRange(bundlePaths);
+            IsResourceLoaded = true;
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> ConnectControllerAsync(
+            string adbPath,
+            string deviceAddress,
+            int displayShortSide,
+            TimeSpan timeout,
+            CancellationToken ct,
+            string? agentBinaryPath = null)
+        {
+            LastAgentBinaryPath = agentBinaryPath;
+            if (FailControllerConnect)
+                return Task.FromResult(false);
+            IsConnected = true;
+            return Task.FromResult(true);
+        }
+
+        public Task<MaaCapturedFrameInfo?> CaptureScreenAsync(TimeSpan timeout, CancellationToken ct)
+            => Task.FromResult(FrameToReturn);
+
+        public (int Width, int Height)? GetResolution() => IsConnected ? (1920, 1080) : null;
+
+        public string? GetDeviceUuid() => IsConnected ? "fake-uuid-5554" : null;
+
+        public string PrepareAgentClient(int timeoutMs, bool useTcp = true, string? preferredIdentifier = null)
+        {
+            LastUseTcpAgent = useTcp;
+            LastPreferredAgentId = preferredIdentifier;
+            return useTcp ? "127.0.0.1:45678" : (preferredIdentifier ?? "haa-ipc-id");
+        }
+
+        public Task<bool> ConnectAgentAsync(TimeSpan timeout, CancellationToken ct)
+        {
+            IsAgentConnected = true;
+            return Task.FromResult(true);
+        }
+
+        public void DisconnectAgent()
+        {
+            IsAgentConnected = false;
+            Interlocked.Increment(ref DisconnectAgentCount);
+        }
 
         public async Task<MaaNativeTaskResult> RunTaskAsync(string entry, string pipelineOverrideJson, CancellationToken ct)
         {
@@ -83,7 +141,7 @@ public static class MaaAdapterTests
 
         public void PostStop() => Interlocked.Increment(ref PostStopCount);
 
-        public void Dispose() { }
+        public void Dispose() => Interlocked.Increment(ref DisposeCount);
     }
 
     private sealed class FakeMaaSessionFactory(MaaRuntimeProbeResult probe, FakeMaaSession? session = null) : IMaaNativeSessionFactory
@@ -462,6 +520,181 @@ public static class MaaAdapterTests
             Assert.Equal("maa", CliEngineClient.NormalizeBackendMode("MAA"));
             await using var maaRuntime = CliEngineClient.CreateRuntime(ws.Root, assets, backendMode: "maa");
             Assert.True(maaRuntime.Devices is AdbDeviceProvider);
+        });
+
+        runner.Add("Haa.Engine.Maa: locator resolves interface.json resource bundles, src/agent/main.py, python, and MaaAgentBinary", () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = Path.Combine(ws.Root, "assets");
+            var baseBundle = Path.Combine(assets, "resource", "base");
+            var enBundle = Path.Combine(assets, "resource", "resource_en");
+            Directory.CreateDirectory(baseBundle);
+            Directory.CreateDirectory(enBundle);
+
+            File.WriteAllText(Path.Combine(assets, "interface.json"), """
+            {
+              "interface_version": 2,
+              "resource": [
+                { "name": "Official_CN", "path": ["resource/base"] },
+                { "name": "Official_EN", "path": ["resource/base", "resource/resource_en"] }
+              ]
+            }
+            """);
+
+            var cnRes = MaaExecutionBackend.ResolveResourceBundles(assets, languageCode: "zh_cn");
+            Assert.Null(cnRes.ErrorMessage);
+            Assert.Equal("Official_CN", cnRes.ResourceName);
+            Assert.Equal(1, cnRes.BundlePaths.Count);
+            Assert.Equal(Path.GetFullPath(baseBundle), cnRes.BundlePaths[0]);
+
+            var enRes = MaaExecutionBackend.ResolveResourceBundles(assets, languageCode: "en_us");
+            Assert.Null(enRes.ErrorMessage);
+            Assert.Equal("Official_EN", enRes.ResourceName);
+            Assert.Equal(2, enRes.BundlePaths.Count);
+            Assert.Equal(Path.GetFullPath(enBundle), enRes.BundlePaths[1]);
+
+            var missingRes = MaaExecutionBackend.ResolveResourceBundles(assets, resourceName: "NoSuchResource");
+            Assert.NotNull(missingRes.ErrorMessage);
+
+            // Agent script auto-discovery under <root>/src/agent/main.py
+            var srcAgent = Path.Combine(ws.Root, "src", "agent", "main.py");
+            Directory.CreateDirectory(Path.GetDirectoryName(srcAgent)!);
+            File.WriteAllText(srcAgent, "# agent\n");
+            Assert.Equal(Path.GetFullPath(srcAgent), MaaExecutionBackend.ResolveAgentScriptPath(ws.Root, assets));
+
+            // MaaAgentBinary discovery adjacent to site-packages/maa/bin
+            var sitePackages = Path.Combine(ws.Root, "venv", "Lib", "site-packages");
+            var maaBin = Path.Combine(sitePackages, "maa", "bin");
+            var agentBin = Path.Combine(sitePackages, "MaaAgentBinary");
+            Directory.CreateDirectory(maaBin);
+            Directory.CreateDirectory(agentBin);
+            Assert.Equal(Path.GetFullPath(agentBin), MaaExecutionBackend.ResolveAgentBinaryDirectory(ws.Root, maaBin));
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: MaaExecutionBackend explicit missing agent/python/tasker errors and clean teardown", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
+            var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
+
+            // 1. Explicit missing --agent-script -> AGENT_SCRIPT_NOT_FOUND
+            var badAgentBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    AssetsDirectory: assets,
+                    AgentScriptPath: Path.Combine(ws.Root, "missing_agent.py")),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root])),
+                adbPathResolver: () => @"C:\mock\adb.exe");
+            var rAgent = await badAgentBackend.ExecuteAsync(new ExecutionContextInfo("run_bad_agent", commitment, ws.Root), CancellationToken.None);
+            Assert.False(rAgent.Succeeded);
+            Assert.Equal("AGENT_SCRIPT_NOT_FOUND", rAgent.ReasonCode);
+
+            // 2. Tasker not initialized -> MAA_TASKER_NOT_INITED + session disposed cleanly
+            var uninitSession = new FakeMaaSession { IsTaskerInited = false };
+            var uninitBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, DisableAgent: true),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), uninitSession),
+                adbPathResolver: () => @"C:\mock\adb.exe");
+            var rUninit = await uninitBackend.ExecuteAsync(new ExecutionContextInfo("run_uninit", commitment, ws.Root), CancellationToken.None);
+            Assert.False(rUninit.Succeeded);
+            Assert.Equal("MAA_TASKER_NOT_INITED", rUninit.ReasonCode);
+            Assert.Equal(1, uninitSession.DisposeCount);
+
+            // 3. Full happy path with DisableAgent=true completes cleanly and disposes handles
+            var okSession = new FakeMaaSession();
+            okSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+            var events = new List<EngineEvent>();
+            var okBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, DisableAgent: true),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), okSession),
+                adbPathResolver: () => @"C:\mock\adb.exe");
+            var rOk = await okBackend.ExecuteAsync(new ExecutionContextInfo("run_ok", commitment, ws.Root, e => events.Add(e)), CancellationToken.None);
+            Assert.True(rOk.Succeeded, rOk.Message);
+            Assert.Equal("COMPLETED", rOk.ReasonCode);
+            Assert.Equal(1, okSession.ExecutedTasks.Count);
+            Assert.Equal(1, okSession.DisposeCount);
+            Assert.True(events.Any(e => e.EventType == "maa.teardown"));
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: MaaLiveProbeService read-only probe, AUTH_SCREEN_BLOCKED guard, teardown, and AOT JSON roundtrip", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = Path.Combine(ws.Root, "assets");
+            var baseBundle = Path.Combine(assets, "resource", "base");
+            Directory.CreateDirectory(baseBundle);
+            File.WriteAllText(Path.Combine(assets, "interface.json"), """
+            { "interface_version": 2, "resource": [ { "name": "Official_CN", "path": ["resource/base"] } ] }
+            """);
+
+            var runnerMock = new FakeAdbCommandRunner();
+            var focusWindow = "  mCurrentFocus=Window{111 u0 jp.co.lifewonders.housamo/com.unity3d.player.UnityPlayerActivity}";
+            runnerMock.OnText = (_, args) =>
+            {
+                var cmd = string.Join(" ", args);
+                if (cmd == "devices -l")
+                    return new AdbTextCommandResult(0, "List of devices attached\nemulator-5554 device model:LDPlayer9\n", "", false);
+                if (cmd.Contains("dumpsys window displays", StringComparison.Ordinal))
+                    return new AdbTextCommandResult(0, focusWindow, "", false);
+                return new AdbTextCommandResult(0, "", "", false);
+            };
+
+            var session = new FakeMaaSession();
+            var factory = new FakeMaaSessionFactory(
+                new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", "MaaAgentClient.dll", [ws.Root]),
+                session);
+            var probeSvc = new MaaLiveProbeService(factory, runnerMock, new FakeAdbEnvironment(@"C:\mock\adb.exe"));
+
+            var res = await probeSvc.ProbeAsync(new MaaLiveProbeOptions(
+                WorkspaceRoot: ws.Root,
+                MaaRuntimeDirectory: ws.Root,
+                AssetsDirectory: assets,
+                DeviceId: "emulator-5554",
+                ProbeAgentClient: true));
+
+            Assert.True(res.Ok, res.Message);
+            Assert.Equal(0, res.InputsSent);
+            Assert.Equal(0, session.ExecutedTasks.Count);
+            Assert.True(res.ResourceLoaded);
+            Assert.Equal("Official_CN", res.ResourceName);
+            Assert.True(res.ControllerConnected);
+            Assert.Equal("1920x1080", res.ControllerResolution);
+            Assert.Equal("fake-uuid-5554", res.DeviceUuid);
+            Assert.True(res.TaskerInited);
+            Assert.True(res.ScreencapSucceeded);
+            Assert.Equal(1280, res.FrameWidth);
+            Assert.Equal(720, res.FrameHeight);
+            Assert.Equal(3, res.FrameChannels);
+            Assert.True(res.AgentClientPrepared);
+            Assert.True(res.HandlesDestroyedCleanly);
+            Assert.Equal(1, session.DisposeCount);
+
+            // NativeAOT source-generated JSON roundtrip for MaaLiveProbeResult
+            var json = JsonSerializer.Serialize(res, MaaProbeJsonContext.Default.MaaLiveProbeResult);
+            var roundtrip = JsonSerializer.Deserialize(json, MaaProbeJsonContext.Default.MaaLiveProbeResult);
+            Assert.NotNull(roundtrip);
+            Assert.Equal(res.DeviceId, roundtrip!.DeviceId);
+            Assert.Equal(res.FrameByteCount, roundtrip.FrameByteCount);
+            Assert.Equal(0, roundtrip.InputsSent);
+
+            // Auth screen focused -> MUST abort with AUTH_SCREEN_BLOCKED before creating session
+            focusWindow = "  mCurrentFocus=Window{999 u0 jp.co.lifewonders.housamo/.AccountTransferAuthActivity}";
+            var blockedSession = new FakeMaaSession();
+            var blockedProbe = new MaaLiveProbeService(
+                new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), blockedSession),
+                runnerMock,
+                new FakeAdbEnvironment(@"C:\mock\adb.exe"));
+            var blockedRes = await blockedProbe.ProbeAsync(new MaaLiveProbeOptions(
+                WorkspaceRoot: ws.Root,
+                MaaRuntimeDirectory: ws.Root,
+                AssetsDirectory: assets));
+            Assert.False(blockedRes.Ok);
+            Assert.Equal("AUTH_SCREEN_BLOCKED", blockedRes.ErrorCode);
+            Assert.Equal(0, blockedRes.InputsSent);
+            Assert.False(blockedRes.ScreencapSucceeded);
         });
     }
 }

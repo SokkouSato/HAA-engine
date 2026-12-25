@@ -40,6 +40,7 @@ public static class Program
                 "events" => await RunEventsAsync(rest),
                 "inventory" => await RunInventoryAsync(rest),
                 "doctor" => await RunDoctorAsync(rest),
+                "maa-probe" => await RunMaaProbeAsync(rest),
                 "plan" => await RunPlanAsync(rest),
                 _ => Fail($"Unknown command '{cmd}'. Run 'haa --help' for usage.")
             };
@@ -60,7 +61,7 @@ public static class Program
     private static async Task<int> RunServeAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipeName = GetOption(args, "--pipe");
         var demoDevices = HasFlag(args, "--demo-devices");
         var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
@@ -103,7 +104,7 @@ public static class Program
     private static async Task<int> RunMcpAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipeName = GetOption(args, "--pipe");
         var standaloneOnly = HasFlag(args, "--standalone");
         var demoDevices = HasFlag(args, "--demo-devices");
@@ -133,7 +134,7 @@ public static class Program
     private static async Task<int> RunCatalogAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var lang = GetOption(args, "--lang") ?? "zh_cn";
 
@@ -146,7 +147,7 @@ public static class Program
     private static async Task<int> RunStateAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
 
         await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
@@ -158,7 +159,7 @@ public static class Program
     private static async Task<int> RunPreviewAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var draftFile = GetOption(args, "--draft");
         if (string.IsNullOrWhiteSpace(draftFile) || !File.Exists(draftFile))
@@ -192,7 +193,7 @@ public static class Program
         }
 
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var digest = GetOption(args, "--digest");
         var key = GetOption(args, "--key");
@@ -228,7 +229,7 @@ public static class Program
         }
 
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var intentId = GetOption(args, "--intent");
         var force = HasFlag(args, "--force");
@@ -244,7 +245,7 @@ public static class Program
     private static async Task<int> RunEventsAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         long.TryParse(GetOption(args, "--after"), out var afterSeq);
         var limit = int.TryParse(GetOption(args, "--limit"), out var parsedLimit) ? parsedLimit : 100;
@@ -295,7 +296,7 @@ public static class Program
         }
 
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var file = GetOption(args, "--file");
         if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
@@ -314,7 +315,7 @@ public static class Program
     private static async Task<int> RunInventoryQueryAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
 
         var playerSpaceId = GetOption(args, "--player-space") ?? GetOption(args, "--space");
@@ -370,7 +371,7 @@ public static class Program
     private static async Task<int> RunDoctorAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var standaloneOnly = HasFlag(args, "--standalone");
         var demoDevices = HasFlag(args, "--demo-devices");
@@ -391,6 +392,36 @@ public static class Program
         return report.Ok ? 0 : 2;
     }
 
+    private static async Task<int> RunMaaProbeAsync(string[] args)
+    {
+        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
+        var maaDir = GetOption(args, "--maa-dir") ?? GetOption(args, "--maa-root");
+        var adbPath = GetOption(args, "--adb-path") ?? GetOption(args, "--adb");
+        var deviceId = GetOption(args, "--device");
+        var lang = GetOption(args, "--lang");
+        var resourceName = GetOption(args, "--resource");
+        var probeAgent = HasFlag(args, "--probe-agent");
+        var shortSide = TryGetIntOption(args, "--display-short-side", out var parsedShortSide)
+            ? parsedShortSide
+            : 720;
+
+        var probeService = new MaaLiveProbeService();
+        var result = await probeService.ProbeAsync(new MaaLiveProbeOptions(
+            WorkspaceRoot: root,
+            MaaRuntimeDirectory: maaDir,
+            AssetsDirectory: assets,
+            AdbPath: adbPath,
+            DeviceId: deviceId,
+            LanguageCode: lang,
+            ResourceName: resourceName,
+            DisplayShortSide: shortSide,
+            ProbeAgentClient: probeAgent));
+
+        Console.WriteLine(JsonSerializer.Serialize(result, MaaProbeJsonContext.Default.MaaLiveProbeResult));
+        return result.Ok ? 0 : 2;
+    }
+
     private static async Task<int> RunPlanAsync(string[] args)
     {
         if (args.Length == 0)
@@ -408,7 +439,7 @@ public static class Program
     private static async Task<int> RunPlanApAsync(string[] args)
     {
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(args, "--assets");
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var standaloneOnly = HasFlag(args, "--standalone");
         var requestFile = GetOption(args, "--request");
@@ -538,12 +569,15 @@ public static class Program
 
     private static MaaBackendOptions ReadMaaOptions(string[] args, string? assets)
     {
+        var resolvedAssets = assets ?? GetOption(args, "--assets-root");
         return new MaaBackendOptions(
             MaaRuntimeDirectory: GetOption(args, "--maa-dir") ?? GetOption(args, "--maa-root"),
-            AssetsDirectory: assets,
+            AssetsDirectory: resolvedAssets,
             AdbPath: GetOption(args, "--adb-path") ?? GetOption(args, "--adb"),
-            PythonExecutable: GetOption(args, "--python-exe"),
-            AgentScriptPath: GetOption(args, "--agent-script"));
+            PythonExecutable: GetOption(args, "--python") ?? GetOption(args, "--python-exe"),
+            AgentScriptPath: GetOption(args, "--agent-script"),
+            ResourceName: GetOption(args, "--resource"),
+            DisableAgent: HasFlag(args, "--no-agent"));
     }
 
     private static bool ResolveBoolOption(string[] args, string includeFlag, string noFlag, bool defaultValue)
@@ -583,9 +617,10 @@ public static class Program
             haa - HAA-engine CLI and stdio MCP server
 
             Commands:
-              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--adb <path>] [--maa-dir <dir>] [--demo-devices]
+              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--adb <path>] [--maa-dir <dir>] [--python <path>] [--agent-script <path>] [--demo-devices]
               haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
               haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|maa] [--adb <path>] [--maa-dir <dir>] [--standalone]
+              haa maa-probe [--root <dir>] [--assets <dir>] [--maa-dir <dir>] [--adb <path>] [--device <serial>] [--lang <lang>] [--resource <name>] [--probe-agent]
               haa plan ap [--root <dir>] [--assets <dir>] [--request <plan.json>] [--current-ap <n>] [--max-ap <n>] [--stage <id:cost[:label[:entry]]>] [--allow-potions] [--mini-potions <n>] [--half-potions <n>] [--full-potions <n>] [--material-target <itemId:qty>]
               haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>]
               haa state [--root <dir>] [--assets <dir>]

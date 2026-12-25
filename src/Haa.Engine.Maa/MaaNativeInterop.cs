@@ -425,6 +425,36 @@ public static partial class MaaNativeInterop
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaStringBufferSet(nint handle, string str);
 
+    // ---- ImageBuffer ----
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaImageBufferCreate();
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial void MaaImageBufferDestroy(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaImageBufferGetRawData(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial int MaaImageBufferWidth(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial int MaaImageBufferHeight(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial int MaaImageBufferChannels(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaImageBufferIsEmpty(nint handle);
+
     // ---- Controller ----
 
     [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
@@ -448,6 +478,14 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial long MaaControllerPostConnection(nint ctrl);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostScreencap(nint ctrl);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaControllerCachedImage(nint ctrl, nint imageBuffer);
 
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]

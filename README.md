@@ -16,15 +16,16 @@ src/
   Haa.Engine.Ipc/            4-byte length-prefixed Named Pipe JSON-RPC 2.0 (CurrentUserOnly,
                              HAA_ENGINE_<hash>, pre-allocated next listener, up to 4 MiB frames)
   Haa.Engine.Maa/            Real MaaFramework native P/Invoke adapter, MaaRuntimeLocator.ProbeRuntime,
-                             MaaDiagnosticsProvider, Windows Job Object (KILL_ON_JOB_CLOSE) Python Agent
-                             lifecycle, budget.v1 injection, and AdbDeviceProvider with focused-window
-                             AUTH_SCREEN_BLOCKED guard
+                             MaaDiagnosticsProvider, MaaLiveProbeService (strictly read-only native
+                             controller/resource/screencap probe), Windows Job Object (KILL_ON_JOB_CLOSE)
+                             Python Agent lifecycle, budget.v1 injection, and AdbDeviceProvider with
+                             focused-window AUTH_SCREEN_BLOCKED guard
   Haa.Engine.Planner/        Pure deterministic AP regen bounds, 1D knapsack fragmented-AP solver,
                              potion budgeting, material-gap estimator, and RunDraft suggestion
                              (depends ONLY on Abstractions; wired solely into Haa.Cli)
-  Haa.Cli/                   `haa` console CLI (`serve`, `mcp`, `doctor`, `plan ap`, `catalog`,
-                             `state`, `preview`, `submit`, `cancel`, `events`, `inventory`)
-                             and 12-tool stdio MCP server with `--backend dry-run|maa` selection
+  Haa.Cli/                   `haa` NativeAOT-ready console CLI (`serve`, `mcp`, `doctor`, `maa-probe`,
+                             `plan ap`, `catalog`, `state`, `preview`, `submit`, `cancel`, `events`,
+                             `inventory`) and 12-tool stdio MCP server with `--backend dry-run|maa`
 tests/
   Haa.Engine.Tests/          Zero-dependency console test runner for core, IPC, Maa, diagnostics, CLI/MCP
   Haa.Engine.Planner.Tests/  Zero-dependency console test runner for Haa.Engine.Planner
@@ -36,6 +37,7 @@ tools/
   check_fr_dp_matrix.py      Pure Python stdlib gate verifying matrix + real .csproj edges + core decoupling
   e2e_mcp_smoke.py           Official MCP Python SDK E2E smoke test covering all 12 MCP tools
   live_device_smoke.py       Strictly read-only live verification against MaaFramework DLLs and LDPlayer9/ADB
+  verify_aot_release.py      NativeAOT single-file size, cold-start, SHA256SUMS, and MCP E2E release gate
 ```
 
 ## Key Safety Invariants
@@ -74,11 +76,19 @@ dotnet run --project tests/Haa.Engine.Tests/Haa.Engine.Tests.csproj -c Release -
 dotnet run --project tests/Haa.Engine.Planner.Tests/Haa.Engine.Planner.Tests.csproj -c Release --no-build
 ```
 
-Run diagnostics (`haa doctor`) or plan AP allocation (`haa plan ap`):
+Run diagnostics (`haa doctor`), strictly read-only MaaFramework live probe (`haa maa-probe`, 0 taps), or plan AP allocation (`haa plan ap`):
 
 ```powershell
 haa doctor --root <workspace-dir> --assets <assets-dir> --backend maa --maa-dir <maa-bin-dir>
+haa maa-probe --root <temp-dir> --assets <assets-dir> --maa-dir <maa-bin-dir> --probe-agent
 haa plan ap --root <workspace-dir> --assets <assets-dir> --current-ap 90 --max-ap 120 --stage stage.coin.n3:25:CoinN3:Combat.Entry
+```
+
+Publish NativeAOT single-file `win-x64` `haa.exe` (automated on GitHub Actions `windows-latest` in `.github/workflows/ci.yml` and `.github/workflows/release.yml`, with `JsonSerializerIsReflectionEnabledByDefault=false`, `InvariantGlobalization=true`, `OptimizationPreference=Size`, and zero IL2xxx/IL3xxx warnings):
+
+```powershell
+dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -warnaserror -o dist/win-x64
+python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-size-mb 8.0
 ```
 
 Run Named Pipe host (`--backend dry-run` default for safe offline operation, or `--backend maa` for live MaaFramework/ADB):

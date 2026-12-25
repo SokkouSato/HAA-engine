@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using Haa.Engine.Abstractions;
 
 namespace Haa.Engine.Maa;
@@ -14,20 +15,45 @@ public sealed record MaaBackendOptions(
     string? AgentScriptPath = null,
     int DisplayShortSide = 720,
     TimeSpan? ConnectTimeout = null,
-    TimeSpan? AgentConnectTimeout = null);
+    TimeSpan? AgentConnectTimeout = null,
+    string? ResourceName = null,
+    string? AgentBinaryDirectory = null,
+    bool UseTcpAgent = true,
+    string? PreferredAgentIdentifier = null,
+    bool DisableAgent = false);
 
 public sealed record MaaNativeEvent(string Message, string DetailsJson);
 
 public sealed record MaaNativeTaskResult(bool Succeeded, MaaStatus Status, string Message);
 
+public sealed record MaaCapturedFrameInfo(int Width, int Height, int Channels, int ByteCount);
+
+public sealed record MaaResourceBundleResolution(
+    IReadOnlyList<string> BundlePaths,
+    string? ResourceName,
+    string? ErrorMessage);
+
 public interface IMaaNativeSession : IDisposable
 {
     string FrameworkVersion { get; }
+    bool IsConnected { get; }
+    bool IsResourceLoaded { get; }
+    bool IsTaskerInited { get; }
+    bool IsAgentConnected { get; }
     event Action<MaaNativeEvent>? TaskerEvent;
     void ConfigureGlobal(string logDir);
     Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct);
-    Task<bool> ConnectControllerAsync(string adbPath, string deviceAddress, int displayShortSide, TimeSpan timeout, CancellationToken ct);
-    string PrepareAgentClient(int timeoutMs);
+    Task<bool> ConnectControllerAsync(
+        string adbPath,
+        string deviceAddress,
+        int displayShortSide,
+        TimeSpan timeout,
+        CancellationToken ct,
+        string? agentBinaryPath = null);
+    Task<MaaCapturedFrameInfo?> CaptureScreenAsync(TimeSpan timeout, CancellationToken ct);
+    (int Width, int Height)? GetResolution();
+    string? GetDeviceUuid();
+    string PrepareAgentClient(int timeoutMs, bool useTcp = true, string? preferredIdentifier = null);
     Task<bool> ConnectAgentAsync(TimeSpan timeout, CancellationToken ct);
     void DisconnectAgent();
     Task<MaaNativeTaskResult> RunTaskAsync(string entry, string pipelineOverrideJson, CancellationToken ct);
@@ -79,12 +105,59 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     private nint _controller;
     private nint _tasker;
     private nint _agentClient;
+    private Task<bool>? _activeAgentConnectTask;
+    private bool _controllerBound;
+    private bool _controllerSinkRegistered;
     private long _sinkId;
     private MaaEventCallback? _callback;
     private GCHandle _callbackPin;
     private bool _disposed;
 
     public string FrameworkVersion => MaaNativeInterop.GetVersionString();
+
+    public bool IsConnected
+    {
+        get
+        {
+            nint ctrl;
+            lock (_lock)
+                ctrl = _controller;
+            return !_disposed && ctrl != nint.Zero && MaaNativeInterop.MaaControllerConnected(ctrl) != 0;
+        }
+    }
+
+    public bool IsResourceLoaded
+    {
+        get
+        {
+            nint res;
+            lock (_lock)
+                res = _resource;
+            return !_disposed && res != nint.Zero && MaaNativeInterop.MaaResourceLoaded(res) != 0;
+        }
+    }
+
+    public bool IsTaskerInited
+    {
+        get
+        {
+            nint tasker;
+            lock (_lock)
+                tasker = _tasker;
+            return !_disposed && tasker != nint.Zero && MaaNativeInterop.MaaTaskerInited(tasker) != 0;
+        }
+    }
+
+    public bool IsAgentConnected
+    {
+        get
+        {
+            nint client;
+            lock (_lock)
+                client = _agentClient;
+            return !_disposed && client != nint.Zero && MaaNativeInterop.MaaAgentClientConnected(client) != 0;
+        }
+    }
 
     public event Action<MaaNativeEvent>? TaskerEvent;
 
@@ -125,12 +198,14 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
     public void ConfigureGlobal(string logDir)
     {
+        ThrowIfDisposed();
         if (!string.IsNullOrWhiteSpace(logDir))
             MaaNativeInterop.SetGlobalLogDir(logDir);
     }
 
     public async Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct)
     {
+        ThrowIfDisposed();
         MaaNativeInterop.MaaResourceClear(_resource);
         foreach (var path in bundlePaths)
         {
@@ -139,6 +214,8 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             if (id == 0)
                 return false;
             var status = await WaitJobAsync(() => MaaNativeInterop.MaaResourceStatus(_resource, id), TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+            if (status == MaaStatus.Cancelled && ct.IsCancellationRequested)
+                ct.ThrowIfCancellationRequested();
             if (status != MaaStatus.Succeeded)
                 return false;
         }
@@ -150,16 +227,11 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         string deviceAddress,
         int displayShortSide,
         TimeSpan timeout,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? agentBinaryPath = null)
     {
-        nint oldCtrl;
-        lock (_lock)
-        {
-            oldCtrl = _controller;
-            _controller = nint.Zero;
-        }
-        if (oldCtrl != nint.Zero)
-            MaaNativeInterop.MaaControllerDestroy(oldCtrl);
+        ThrowIfDisposed();
+        DestroyController();
 
         var ctrl = MaaNativeInterop.MaaAdbControllerCreate(
             adbPath,
@@ -167,13 +239,22 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             MaaAdbScreencapMethods.Default,
             MaaAdbInputMethods.Default,
             "{}",
-            "");
+            agentBinaryPath ?? "");
 
         if (ctrl == nint.Zero)
             return false;
 
         lock (_lock)
+        {
+            if (_disposed)
+            {
+                MaaNativeInterop.MaaControllerDestroy(ctrl);
+                return false;
+            }
             _controller = ctrl;
+            _controllerBound = false;
+            _controllerSinkRegistered = false;
+        }
 
         if (displayShortSide > 0)
             MaaNativeInterop.SetControllerIntOption(ctrl, MaaCtrlOption.ScreenshotTargetShortSide, displayShortSide);
@@ -183,6 +264,8 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             return false;
 
         var status = await WaitJobAsync(() => MaaNativeInterop.MaaControllerStatus(ctrl, connId), timeout, ct).ConfigureAwait(false);
+        if (status == MaaStatus.Cancelled && ct.IsCancellationRequested)
+            ct.ThrowIfCancellationRequested();
         if (status != MaaStatus.Succeeded || MaaNativeInterop.MaaControllerConnected(ctrl) == 0)
             return false;
 
@@ -190,28 +273,129 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         {
             if (_disposed || _controller != ctrl)
                 return false;
-            MaaNativeInterop.MaaTaskerBindController(_tasker, ctrl);
-            if (_agentClient != nint.Zero)
+            if (_tasker != nint.Zero)
+                MaaNativeInterop.MaaTaskerBindController(_tasker, ctrl);
+            _controllerBound = true;
+            if (_agentClient != nint.Zero && !_controllerSinkRegistered)
+            {
                 MaaNativeInterop.MaaAgentClientRegisterControllerSink(_agentClient, ctrl);
+                _controllerSinkRegistered = true;
+            }
         }
         return true;
     }
 
-    public string PrepareAgentClient(int timeoutMs)
+    public async Task<MaaCapturedFrameInfo?> CaptureScreenAsync(TimeSpan timeout, CancellationToken ct)
     {
-        nint oldClient;
+        ThrowIfDisposed();
+        nint ctrl;
         lock (_lock)
+            ctrl = _controller;
+
+        if (ctrl == nint.Zero || MaaNativeInterop.MaaControllerConnected(ctrl) == 0)
+            return null;
+
+        var capId = MaaNativeInterop.MaaControllerPostScreencap(ctrl);
+        if (capId == 0)
+            return null;
+
+        var status = await WaitJobAsync(() => MaaNativeInterop.MaaControllerStatus(ctrl, capId), timeout, ct).ConfigureAwait(false);
+        if (status == MaaStatus.Cancelled && ct.IsCancellationRequested)
+            ct.ThrowIfCancellationRequested();
+        if (status != MaaStatus.Succeeded)
+            return null;
+
+        var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
+        if (imgBuf == nint.Zero)
+            return null;
+
+        try
         {
-            oldClient = _agentClient;
-            _agentClient = nint.Zero;
+            if (MaaNativeInterop.MaaControllerCachedImage(ctrl, imgBuf) == 0)
+                return null;
+            if (MaaNativeInterop.MaaImageBufferIsEmpty(imgBuf) != 0)
+                return null;
+
+            var width = MaaNativeInterop.MaaImageBufferWidth(imgBuf);
+            var height = MaaNativeInterop.MaaImageBufferHeight(imgBuf);
+            var channels = MaaNativeInterop.MaaImageBufferChannels(imgBuf);
+            var rawPtr = MaaNativeInterop.MaaImageBufferGetRawData(imgBuf);
+            if (width <= 0 || height <= 0 || channels <= 0 || rawPtr == nint.Zero)
+                return null;
+
+            var byteCount = checked(width * height * channels);
+            return new MaaCapturedFrameInfo(width, height, channels, byteCount);
         }
-        if (oldClient != nint.Zero)
+        finally
         {
-            try { MaaNativeInterop.MaaAgentClientDisconnect(oldClient); } catch { }
-            try { MaaNativeInterop.MaaAgentClientDestroy(oldClient); } catch { }
+            MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+        }
+    }
+
+    public (int Width, int Height)? GetResolution()
+    {
+        nint ctrl;
+        lock (_lock)
+            ctrl = _controller;
+        if (_disposed || ctrl == nint.Zero)
+            return null;
+        return MaaNativeInterop.MaaControllerGetResolution(ctrl, out var w, out var h) != 0
+            ? (w, h)
+            : null;
+    }
+
+    public string? GetDeviceUuid()
+    {
+        nint ctrl;
+        lock (_lock)
+            ctrl = _controller;
+        if (_disposed || ctrl == nint.Zero)
+            return null;
+
+        var buf = MaaNativeInterop.MaaStringBufferCreate();
+        if (buf == nint.Zero)
+            return null;
+        try
+        {
+            if (MaaNativeInterop.MaaControllerGetUuid(ctrl, buf) == 0)
+                return null;
+            var uuid = MaaNativeInterop.ReadStringBuffer(buf);
+            return string.IsNullOrWhiteSpace(uuid) ? null : uuid.Trim();
+        }
+        finally
+        {
+            MaaNativeInterop.MaaStringBufferDestroy(buf);
+        }
+    }
+
+    public string PrepareAgentClient(int timeoutMs, bool useTcp = true, string? preferredIdentifier = null)
+    {
+        ThrowIfDisposed();
+        DestroyAgentClient();
+
+        nint client;
+        if (useTcp)
+        {
+            client = MaaNativeInterop.MaaAgentClientCreateTcp(0);
+        }
+        else if (!string.IsNullOrWhiteSpace(preferredIdentifier))
+        {
+            var idBuf = MaaNativeInterop.MaaStringBufferCreate();
+            try
+            {
+                MaaNativeInterop.MaaStringBufferSet(idBuf, preferredIdentifier.Trim());
+                client = MaaNativeInterop.MaaAgentClientCreateV2(idBuf);
+            }
+            finally
+            {
+                MaaNativeInterop.MaaStringBufferDestroy(idBuf);
+            }
+        }
+        else
+        {
+            client = MaaNativeInterop.MaaAgentClientCreateV2(nint.Zero);
         }
 
-        var client = MaaNativeInterop.MaaAgentClientCreateTcp(0);
         if (client == nint.Zero)
             throw new InvalidOperationException("Failed to create MaaAgentClient.");
 
@@ -222,9 +406,18 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
         lock (_lock)
         {
+            if (_disposed)
+            {
+                MaaNativeInterop.MaaAgentClientDestroy(client);
+                ThrowIfDisposed();
+            }
             _agentClient = client;
-            if (_controller != nint.Zero)
+            _controllerSinkRegistered = false;
+            if (_controller != nint.Zero && _controllerBound)
+            {
                 MaaNativeInterop.MaaAgentClientRegisterControllerSink(client, _controller);
+                _controllerSinkRegistered = true;
+            }
         }
 
         var buf = MaaNativeInterop.MaaStringBufferCreate();
@@ -243,26 +436,43 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     public async Task<bool> ConnectAgentAsync(TimeSpan timeout, CancellationToken ct)
     {
         nint client;
+        Task<bool> connectTask;
         lock (_lock)
-            client = _agentClient;
-        if (client == nint.Zero)
-            return false;
-
-        MaaNativeInterop.MaaAgentClientSetTimeout(client, (long)Math.Max(1000, timeout.TotalMilliseconds));
-        var connectTask = Task.Run(() => MaaNativeInterop.MaaAgentClientConnect(client) != 0);
-        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var delayTask = Task.Delay(timeout + TimeSpan.FromSeconds(2), delayCts.Token);
-        var winner = await Task.WhenAny(connectTask, delayTask).ConfigureAwait(false);
-        if (winner != connectTask)
         {
-            DisconnectAgent();
-            try { await connectTask.ConfigureAwait(false); } catch { }
-            ct.ThrowIfCancellationRequested();
-            return false;
+            ThrowIfDisposed();
+            client = _agentClient;
+            if (client == nint.Zero)
+                return false;
+
+            MaaNativeInterop.MaaAgentClientSetTimeout(client, (long)Math.Max(1000, timeout.TotalMilliseconds));
+            connectTask = Task.Run(() => MaaNativeInterop.MaaAgentClientConnect(client) != 0);
+            _activeAgentConnectTask = connectTask;
         }
 
-        delayCts.Cancel();
-        return await connectTask.ConfigureAwait(false);
+        try
+        {
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var delayTask = Task.Delay(timeout + TimeSpan.FromSeconds(2), delayCts.Token);
+            var winner = await Task.WhenAny(connectTask, delayTask).ConfigureAwait(false);
+            if (winner != connectTask)
+            {
+                DisconnectAgent();
+                try { await connectTask.ConfigureAwait(false); } catch { }
+                ct.ThrowIfCancellationRequested();
+                return false;
+            }
+
+            delayCts.Cancel();
+            return await connectTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                if (ReferenceEquals(_activeAgentConnectTask, connectTask))
+                    _activeAgentConnectTask = null;
+            }
+        }
     }
 
     public void DisconnectAgent()
@@ -279,6 +489,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
     public async Task<MaaNativeTaskResult> RunTaskAsync(string entry, string pipelineOverrideJson, CancellationToken ct)
     {
+        ThrowIfDisposed();
         var taskId = MaaNativeInterop.MaaTaskerPostTask(_tasker, entry, string.IsNullOrWhiteSpace(pipelineOverrideJson) ? "{}" : pipelineOverrideJson);
         if (taskId == 0)
             return new MaaNativeTaskResult(false, MaaStatus.Invalid, $"MaaTaskerPostTask failed for '{entry}'.");
@@ -302,6 +513,52 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             try { MaaNativeInterop.MaaTaskerPostStop(tasker); }
             catch { }
         }
+    }
+
+    private void DestroyController()
+    {
+        nint oldCtrl;
+        lock (_lock)
+        {
+            oldCtrl = _controller;
+            _controller = nint.Zero;
+            _controllerBound = false;
+            _controllerSinkRegistered = false;
+        }
+        if (oldCtrl != nint.Zero)
+            MaaNativeInterop.MaaControllerDestroy(oldCtrl);
+    }
+
+    private void DestroyAgentClient()
+    {
+        nint client;
+        Task<bool>? connectTask;
+        lock (_lock)
+        {
+            client = _agentClient;
+            _agentClient = nint.Zero;
+            connectTask = _activeAgentConnectTask;
+            _controllerSinkRegistered = false;
+        }
+        if (client != nint.Zero)
+        {
+            try { MaaNativeInterop.MaaAgentClientDisconnect(client); } catch { }
+            if (connectTask is not null && !connectTask.IsCompleted)
+            {
+                try { connectTask.GetAwaiter().GetResult(); } catch { }
+            }
+            lock (_lock)
+            {
+                if (ReferenceEquals(_activeAgentConnectTask, connectTask))
+                    _activeAgentConnectTask = null;
+            }
+            try { MaaNativeInterop.MaaAgentClientDestroy(client); } catch { }
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
     private static async Task<MaaStatus> WaitJobAsync(
@@ -339,6 +596,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     {
         nint res, ctrl, tasker, client;
         long sinkId;
+        Task<bool>? connectTask;
         lock (_lock)
         {
             if (_disposed)
@@ -348,12 +606,19 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             ctrl = _controller; _controller = nint.Zero;
             tasker = _tasker; _tasker = nint.Zero;
             client = _agentClient; _agentClient = nint.Zero;
+            connectTask = _activeAgentConnectTask;
+            _controllerBound = false;
+            _controllerSinkRegistered = false;
             sinkId = _sinkId; _sinkId = 0;
         }
 
         if (client != nint.Zero)
         {
             try { MaaNativeInterop.MaaAgentClientDisconnect(client); } catch { }
+            if (connectTask is not null && !connectTask.IsCompleted)
+            {
+                try { connectTask.GetAwaiter().GetResult(); } catch { }
+            }
             try { MaaNativeInterop.MaaAgentClientDestroy(client); } catch { }
         }
         if (tasker != nint.Zero)
@@ -585,7 +850,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         var adbPath = _adbPathResolver();
         if (string.IsNullOrWhiteSpace(adbPath))
         {
-            const string msg = "ADB executable not found. Configure --adb-path or install Android platform-tools / emulator ADB.";
+            const string msg = "ADB executable not found. Configure --adb / --adb-path or install Android platform-tools / emulator ADB.";
             Emit("maa.preflight", "preflight", "ADB_NOT_FOUND", msg);
             return new BackendExecutionResult(false, false, "ADB_NOT_FOUND", msg);
         }
@@ -621,6 +886,52 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             }
         }
 
+        // 5. Resolve resource bundles & optional agent script before allocating native handles.
+        var assetsDir = !string.IsNullOrWhiteSpace(_options.AssetsDirectory)
+            ? Path.GetFullPath(_options.AssetsDirectory)
+            : Path.Combine(context.WorkspaceRoot, "assets");
+        var bundleResolution = ResolveResourceBundles(assetsDir, commitment.LanguageCode, _options.ResourceName);
+        if (!string.IsNullOrWhiteSpace(bundleResolution.ErrorMessage))
+        {
+            Emit("maa.preflight", "preflight", "MAA_RESOURCE_NOT_FOUND", bundleResolution.ErrorMessage);
+            return new BackendExecutionResult(false, false, "MAA_RESOURCE_NOT_FOUND", bundleResolution.ErrorMessage);
+        }
+
+        string? agentScript = null;
+        string? pythonExe = null;
+        if (!_options.DisableAgent)
+        {
+            if (!string.IsNullOrWhiteSpace(_options.AgentScriptPath) && !File.Exists(_options.AgentScriptPath))
+            {
+                var msg = $"Configured agent script not found: '{_options.AgentScriptPath}'.";
+                Emit("maa.preflight", "preflight", "AGENT_SCRIPT_NOT_FOUND", msg);
+                return new BackendExecutionResult(false, false, "AGENT_SCRIPT_NOT_FOUND", msg);
+            }
+
+            agentScript = ResolveAgentScriptPath(context.WorkspaceRoot, assetsDir, _options.AgentScriptPath);
+            if (!string.IsNullOrWhiteSpace(agentScript))
+            {
+                if (!string.IsNullOrWhiteSpace(_options.PythonExecutable) && !File.Exists(_options.PythonExecutable))
+                {
+                    var msg = $"Configured Python executable not found: '{_options.PythonExecutable}'.";
+                    Emit("maa.preflight", "preflight", "PYTHON_NOT_FOUND", msg);
+                    return new BackendExecutionResult(false, false, "PYTHON_NOT_FOUND", msg);
+                }
+
+                pythonExe = ResolvePythonExecutable(context.WorkspaceRoot, _options.PythonExecutable);
+                if (string.IsNullOrWhiteSpace(pythonExe))
+                {
+                    Emit("maa.agent", "startup", "PYTHON_NOT_FOUND", "Python executable not found for Maa Agent.");
+                    return new BackendExecutionResult(false, false, "PYTHON_NOT_FOUND", "Python executable not found for Maa Agent.");
+                }
+            }
+        }
+
+        var agentBinaryDir = ResolveAgentBinaryDirectory(
+            context.WorkspaceRoot,
+            runtimeProbe.RuntimeDirectory,
+            _options.AgentBinaryDirectory);
+
         var handle = new ActiveRunHandle();
         _activeRuns[intentId] = handle;
 
@@ -641,34 +952,27 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             Directory.CreateDirectory(logDir);
             session.ConfigureGlobal(logDir);
 
-            // 5. Load Maa resource bundles from assets directory.
-            var assetsDir = !string.IsNullOrWhiteSpace(_options.AssetsDirectory)
-                ? Path.GetFullPath(_options.AssetsDirectory)
-                : Path.Combine(context.WorkspaceRoot, "assets");
-            var bundlePaths = ResolveResourceBundles(assetsDir);
-            if (bundlePaths.Count > 0)
+            // 6. Load Maa resource bundles from assets directory.
+            if (bundleResolution.BundlePaths.Count > 0)
             {
-                var loaded = await session.LoadResourcesAsync(bundlePaths, gracefulCancellationToken).ConfigureAwait(false);
+                var loaded = await session.LoadResourcesAsync(bundleResolution.BundlePaths, gracefulCancellationToken).ConfigureAwait(false);
                 if (!loaded)
                 {
                     Emit("maa.resources", "startup", "MAA_RESOURCE_LOAD_FAILED", "Failed to load MaaFramework resource bundles.");
                     return new BackendExecutionResult(false, false, "MAA_RESOURCE_LOAD_FAILED", "Failed to load MaaFramework resource bundles.");
                 }
+                Emit("maa.resources_loaded", "startup", "RESOURCES_LOADED",
+                    $"Loaded {bundleResolution.BundlePaths.Count} MaaFramework resource bundle(s) ({bundleResolution.ResourceName ?? "default"}).");
             }
 
-            // 6. Start Python Agent child process inside Windows Job Object if configured/present.
-            var agentScript = ResolveAgentScriptPath(context.WorkspaceRoot, assetsDir);
-            if (!string.IsNullOrWhiteSpace(agentScript))
+            // 7. Start Python Agent child process inside Windows Job Object if configured/present.
+            if (!string.IsNullOrWhiteSpace(agentScript) && !string.IsNullOrWhiteSpace(pythonExe))
             {
-                var pythonExe = ResolvePythonExecutable(context.WorkspaceRoot);
-                if (string.IsNullOrWhiteSpace(pythonExe))
-                {
-                    Emit("maa.agent", "startup", "PYTHON_NOT_FOUND", "Python executable not found for Maa Agent.");
-                    return new BackendExecutionResult(false, false, "PYTHON_NOT_FOUND", "Python executable not found for Maa Agent.");
-                }
-
                 var agentTimeout = _options.AgentConnectTimeout ?? TimeSpan.FromSeconds(20);
-                var identifier = session.PrepareAgentClient((int)agentTimeout.TotalMilliseconds);
+                var identifier = session.PrepareAgentClient(
+                    (int)agentTimeout.TotalMilliseconds,
+                    useTcp: _options.UseTcpAgent,
+                    preferredIdentifier: _options.PreferredAgentIdentifier);
                 var env = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
                     ["HAA_INTENT_ID"] = intentId,
@@ -686,7 +990,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 handle.AgentProcess = agentProc;
 
                 Emit("maa.agent_started", "startup", "AGENT_STARTED",
-                    $"Started Python agent pid={agentProc.ProcessId} jobObject={agentProc.AssignedToJobObject}.");
+                    $"Started Python agent pid={agentProc.ProcessId} jobObject={agentProc.AssignedToJobObject} id={identifier}.");
 
                 var agentConnected = await session.ConnectAgentAsync(agentTimeout, gracefulCancellationToken).ConfigureAwait(false);
                 if (!agentConnected)
@@ -694,21 +998,31 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                     Emit("maa.agent", "startup", "MAA_AGENT_CONNECT_FAILED", "Timed out connecting to Maa Python Agent.");
                     return new BackendExecutionResult(false, false, "MAA_AGENT_CONNECT_FAILED", "Timed out connecting to Maa Python Agent.");
                 }
+
+                Emit("maa.agent_connected", "startup", "AGENT_CONNECTED", $"Connected Maa Python Agent ({identifier}).");
             }
 
-            // 7. Connect ADB controller.
+            // 8. Connect ADB controller.
             var connectTimeout = _options.ConnectTimeout ?? TimeSpan.FromSeconds(15);
             var connected = await session.ConnectControllerAsync(
                 adbPath,
                 targetDevice.DeviceId,
                 _options.DisplayShortSide,
                 connectTimeout,
-                gracefulCancellationToken).ConfigureAwait(false);
+                gracefulCancellationToken,
+                agentBinaryDir).ConfigureAwait(false);
             if (!connected)
             {
                 var msg = $"Failed to connect MaaAdbController to device '{targetDevice.DeviceId}'.";
                 Emit("maa.controller", "startup", "MAA_CONTROLLER_CONNECT_FAILED", msg);
                 return new BackendExecutionResult(false, false, "MAA_CONTROLLER_CONNECT_FAILED", msg);
+            }
+
+            if (!session.IsTaskerInited)
+            {
+                const string msg = "MaaTasker did not initialize after binding resource and controller.";
+                Emit("maa.controller", "startup", "MAA_TASKER_NOT_INITED", msg);
+                return new BackendExecutionResult(false, false, "MAA_TASKER_NOT_INITED", msg);
             }
 
             Emit("maa.controller_connected", "startup", "CONTROLLER_CONNECTED",
@@ -721,7 +1035,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 session.PostStop();
             });
 
-            // 8. Execute each compiled task sequentially with budget.v1 enforced.
+            // 9. Execute each compiled task sequentially with budget.v1 enforced.
             var completedCount = 0;
             foreach (var task in commitment.Tasks)
             {
@@ -783,7 +1097,6 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             if (session is not null)
             {
                 try { session.DisconnectAgent(); } catch { }
-                try { session.Dispose(); } catch { }
             }
 
             if (agentProc is not null)
@@ -796,6 +1109,13 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 catch { }
                 try { agentProc.Dispose(); } catch { }
             }
+
+            if (session is not null)
+            {
+                try { session.Dispose(); } catch { }
+            }
+
+            Emit("maa.teardown", "teardown", "TEARDOWN_COMPLETE", "Released MaaFramework native handles and agent resources.");
         }
     }
 
@@ -814,43 +1134,169 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         return Task.CompletedTask;
     }
 
-    private static IReadOnlyList<string> ResolveResourceBundles(string assetsDir)
+    public static MaaResourceBundleResolution ResolveResourceBundles(
+        string assetsDir,
+        string? languageCode = null,
+        string? resourceName = null)
     {
-        var bundles = new List<string>();
-        var baseDir = Path.Combine(assetsDir, "resource", "base");
+        if (string.IsNullOrWhiteSpace(assetsDir) || !Directory.Exists(assetsDir))
+            return new MaaResourceBundleResolution([], null, null);
+
+        var fullAssets = Path.GetFullPath(assetsDir);
+        var interfacePath = Path.Combine(fullAssets, "interface.json");
+
+        if (File.Exists(interfacePath))
+        {
+            try
+            {
+                var root = JsonNode.Parse(File.ReadAllText(interfacePath, Encoding.UTF8)) as JsonObject;
+                if (root?["resource"] is JsonArray resArr && resArr.Count > 0)
+                {
+                    var specs = new List<(string Name, List<string> Paths)>();
+                    foreach (var item in resArr.OfType<JsonObject>())
+                    {
+                        var name = item["name"]?.GetValue<string>() ?? "";
+                        var paths = new List<string>();
+                        if (item["path"] is JsonArray pathArr)
+                        {
+                            foreach (var p in pathArr)
+                            {
+                                if (p is JsonValue pv && pv.TryGetValue<string>(out var raw) && !string.IsNullOrWhiteSpace(raw))
+                                    paths.Add(raw.Trim());
+                            }
+                        }
+                        if (paths.Count > 0)
+                            specs.Add((name, paths));
+                    }
+
+                    if (specs.Count > 0)
+                    {
+                        var selected = specs[0];
+                        var found = false;
+
+                        if (!string.IsNullOrWhiteSpace(resourceName))
+                        {
+                            var want = resourceName.Trim();
+                            foreach (var s in specs)
+                            {
+                                if (string.Equals(s.Name, want, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    selected = s;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found)
+                            {
+                                return new MaaResourceBundleResolution(
+                                    [],
+                                    null,
+                                    $"Requested resource '{want}' was not found in '{interfacePath}'.");
+                            }
+                        }
+
+                        if (!found && !string.IsNullOrWhiteSpace(languageCode))
+                        {
+                            var langHint = languageCode.Trim().ToLowerInvariant() switch
+                            {
+                                "en_us" or "en" => "Official_EN",
+                                "ja_jp" or "ja" or "jp" => "Official_JP",
+                                "zh_tw" or "tw" => "Official_TW",
+                                "zh_cn" or "zh" or "cn" => "Official_CN",
+                                _ => null
+                            };
+                            if (langHint is not null)
+                            {
+                                foreach (var s in specs)
+                                {
+                                    if (string.Equals(s.Name, langHint, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        selected = s;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        var resolved = new List<string>(selected.Paths.Count);
+                        foreach (var rel in selected.Paths)
+                        {
+                            var full = Path.GetFullPath(Path.Combine(fullAssets, rel.Replace('/', Path.DirectorySeparatorChar)));
+                            if (!Directory.Exists(full))
+                            {
+                                return new MaaResourceBundleResolution(
+                                    [],
+                                    selected.Name,
+                                    $"Resource bundle directory not found for '{selected.Name}': '{full}'.");
+                            }
+                            resolved.Add(full);
+                        }
+
+                        return new MaaResourceBundleResolution(resolved, selected.Name, null);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                return new MaaResourceBundleResolution([], null, $"Failed to parse resource bundles from '{interfacePath}': {ex.Message}");
+            }
+        }
+
+        var fallbackBundles = new List<string>();
+        var baseDir = Path.Combine(fullAssets, "resource", "base");
         if (Directory.Exists(baseDir))
-            bundles.Add(baseDir);
-        else if (Directory.Exists(Path.Combine(assetsDir, "resource")))
-            bundles.Add(Path.Combine(assetsDir, "resource"));
-        return bundles;
+            fallbackBundles.Add(baseDir);
+        else if (Directory.Exists(Path.Combine(fullAssets, "resource")))
+            fallbackBundles.Add(Path.Combine(fullAssets, "resource"));
+
+        return new MaaResourceBundleResolution(fallbackBundles, fallbackBundles.Count > 0 ? "fallback" : null, null);
     }
 
-    private string? ResolveAgentScriptPath(string workspaceRoot, string assetsDir)
+    public static string? ResolveAgentScriptPath(
+        string workspaceRoot,
+        string assetsDir,
+        string? configuredAgentScript = null)
     {
-        if (!string.IsNullOrWhiteSpace(_options.AgentScriptPath))
-            return File.Exists(_options.AgentScriptPath) ? Path.GetFullPath(_options.AgentScriptPath) : null;
+        if (!string.IsNullOrWhiteSpace(configuredAgentScript))
+            return File.Exists(configuredAgentScript) ? Path.GetFullPath(configuredAgentScript) : null;
 
-        var candidates = new[]
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(assetsDir))
         {
-            Path.Combine(assetsDir, "agent", "main.py"),
-            Path.Combine(workspaceRoot, "agent", "main.py")
-        };
+            candidates.Add(Path.Combine(assetsDir, "agent", "main.py"));
+            var assetsParent = Directory.GetParent(Path.GetFullPath(assetsDir))?.FullName;
+            if (!string.IsNullOrWhiteSpace(assetsParent))
+            {
+                candidates.Add(Path.Combine(assetsParent, "src", "agent", "main.py"));
+                candidates.Add(Path.Combine(assetsParent, "agent", "main.py"));
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+        {
+            candidates.Add(Path.Combine(workspaceRoot, "src", "agent", "main.py"));
+            candidates.Add(Path.Combine(workspaceRoot, "agent", "main.py"));
+        }
+
         return candidates.FirstOrDefault(File.Exists);
     }
 
-    private string? ResolvePythonExecutable(string workspaceRoot)
+    public static string? ResolvePythonExecutable(string workspaceRoot, string? configuredPython = null)
     {
-        if (!string.IsNullOrWhiteSpace(_options.PythonExecutable) && File.Exists(_options.PythonExecutable))
-            return Path.GetFullPath(_options.PythonExecutable);
+        if (!string.IsNullOrWhiteSpace(configuredPython))
+            return File.Exists(configuredPython) ? Path.GetFullPath(configuredPython) : null;
 
-        var candidates = new[]
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
         {
-            Path.Combine(workspaceRoot, ".venv", "Scripts", "python.exe"),
-            Path.Combine(workspaceRoot, "python", "python.exe")
-        };
-        var found = candidates.FirstOrDefault(File.Exists);
-        if (found is not null)
-            return found;
+            var candidates = new[]
+            {
+                Path.Combine(workspaceRoot, "runtime", "python", "python.exe"),
+                Path.Combine(workspaceRoot, ".venv", "Scripts", "python.exe"),
+                Path.Combine(workspaceRoot, "python", "python.exe")
+            };
+            var found = candidates.FirstOrDefault(File.Exists);
+            if (found is not null)
+                return Path.GetFullPath(found);
+        }
 
         var pathEnv = Environment.GetEnvironmentVariable("PATH");
         var pyName = OperatingSystem.IsWindows() ? "python.exe" : "python3";
@@ -864,5 +1310,38 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             }
         }
         return null;
+    }
+
+    public static string ResolveAgentBinaryDirectory(
+        string workspaceRoot,
+        string? runtimeDirectory = null,
+        string? configuredAgentBinaryDir = null)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredAgentBinaryDir) && Directory.Exists(configuredAgentBinaryDir))
+            return Path.GetFullPath(configuredAgentBinaryDir);
+
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+        {
+            candidates.Add(Path.Combine(workspaceRoot, "MaaAgentBinary"));
+            candidates.Add(Path.Combine(workspaceRoot, "runtime", "python", "Lib", "site-packages", "MaaAgentBinary"));
+            candidates.Add(Path.Combine(workspaceRoot, ".venv", "Lib", "site-packages", "MaaAgentBinary"));
+        }
+        if (!string.IsNullOrWhiteSpace(runtimeDirectory))
+        {
+            var fullRt = Path.GetFullPath(runtimeDirectory);
+            candidates.Add(Path.Combine(fullRt, "MaaAgentBinary"));
+            var parent1 = Directory.GetParent(fullRt)?.FullName;
+            if (!string.IsNullOrWhiteSpace(parent1))
+            {
+                candidates.Add(Path.Combine(parent1, "MaaAgentBinary"));
+                var parent2 = Directory.GetParent(parent1)?.FullName;
+                if (!string.IsNullOrWhiteSpace(parent2))
+                    candidates.Add(Path.Combine(parent2, "MaaAgentBinary"));
+            }
+        }
+
+        var hit = candidates.FirstOrDefault(Directory.Exists);
+        return hit is not null ? Path.GetFullPath(hit) : "";
     }
 }

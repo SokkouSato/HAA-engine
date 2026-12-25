@@ -27,6 +27,15 @@ public sealed record BudgetV1Document(
 [JsonSerializable(typeof(BudgetV1Document))]
 public sealed partial class MaaAdapterJsonContext : JsonSerializerContext;
 
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    PropertyNameCaseInsensitive = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    WriteIndented = false)]
+[JsonSerializable(typeof(MaaLiveProbeTimings))]
+[JsonSerializable(typeof(MaaLiveProbeResult))]
+public sealed partial class MaaProbeJsonContext : JsonSerializerContext;
+
 /// <summary>
 /// Serializes and injects `budget.v1` configuration into both the runtime budget file
 /// (passed via environment variable to the Python Agent) and task pipeline overrides.

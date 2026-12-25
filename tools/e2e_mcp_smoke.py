@@ -4,13 +4,21 @@ Tests:
 1. Live `haa serve` Named Pipe host + `haa mcp` attached over Named Pipe
    (catalog_describe, state_snapshot, device_discover, device_capture_screen + auth block,
    run_preview strict reject + valid compile, run_submit + idempotent replay, events_read,
-   inventory_import + duplicate dedup).
+   inventory_import + duplicate dedup + inventory_query, diagnose_inspect, plan_ap -> preview).
 2. Read-only default `haa mcp --standalone` permission negative tests
-   (blocks run_submit, inventory_import, device_capture_screen, and AuthKey/shutdown).
+   (blocks run_submit, inventory_import, device_capture_screen, and AuthKey/shutdown;
+   allows inventory_query, diagnose_inspect, plan_ap).
+
+Supports running against either:
+- a NativeAOT single-file `haa.exe` binary (`--haa-bin <path>` or `HAA_BIN`), or
+- a framework-dependent `haa.dll` via `dotnet` (`DOTNET_EXE`).
+When `--assets` is omitted or absent, generates a realistic self-contained synthetic
+assets directory so CI runners without external repositories can run the full E2E suite.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 from importlib.metadata import version
 import json
@@ -30,30 +38,204 @@ def _bootstrap_sdk() -> None:
         site.addsitedir(extra)
 
 
-_bootstrap_sdk()
-from mcp import ClientSession, StdioServerParameters  # noqa: E402
-from mcp.client.stdio import stdio_client  # noqa: E402
+def create_synthetic_assets(base_dir: Path) -> Path:
+    assets_dir = base_dir / "assets"
+    (assets_dir / "resource" / "base").mkdir(parents=True, exist_ok=True)
+    (assets_dir / "resource" / "resource_en").mkdir(parents=True, exist_ok=True)
+    (assets_dir / "data").mkdir(parents=True, exist_ok=True)
+
+    interface_doc = {
+        "interface_version": 2,
+        "name": "HAA-Synthetic",
+        "version": "v1.0.0-e2e",
+        "languages": {
+            "zh_cn": "resource/base/interface_zh.json",
+            "en_us": "resource/resource_en/interface_en.json",
+        },
+        "resource": [
+            {"name": "Official_CN", "label": "Official CN", "path": ["resource/base"], "controller": ["Android"]},
+            {
+                "name": "Official_EN",
+                "label": "Official EN",
+                "path": ["resource/base", "resource/resource_en"],
+                "controller": ["Android"],
+            },
+        ],
+        "controller": [
+            {"name": "Android", "type": "Adb", "display_short_side": 720, "display_raw": False}
+        ],
+        "task": [
+            {"name": "Startup", "label": "$start_game", "entry": "Startup.Entry", "default_check": True, "option": []},
+            {"name": "Daily", "label": "$daily", "entry": "Daily.Entry", "default_check": True, "option": []},
+            {"name": "Dungeon", "label": "$dungeon", "entry": "Dungeon.Entry", "default_check": False, "option": []},
+            {"name": "Resource", "label": "$resource", "entry": "Resource.Entry", "default_check": True, "option": []},
+            {
+                "name": "AP Combat",
+                "label": "$ap_combat",
+                "entry": "Combat.Entry",
+                "default_check": True,
+                "option": ["choose_stage_AP", "challenge_goal"],
+            },
+        ],
+        "option": {
+            "choose_stage_AP": {
+                "type": "select",
+                "label": "Choose Stage",
+                "default_case": "stage.coin.n3",
+                "cases": [
+                    {
+                        "name": "stage.coin.n3",
+                        "label": "Coin N3 (25 AP)",
+                        "stable_id": "coin.n3",
+                        "pipeline_override": {"Combat.StageSelect": {"roi": [10, 20, 30, 40]}},
+                    },
+                    {
+                        "name": "stage.exp.n4",
+                        "label": "EXP N4 (40 AP)",
+                        "stable_id": "exp.n4",
+                        "pipeline_override": {"Combat.StageSelect": {"roi": [50, 60, 70, 80]}},
+                    },
+                ],
+            },
+            "challenge_goal": {
+                "type": "select",
+                "label": "Challenge Goal",
+                "default_case": "consume_ap",
+                "cases": [
+                    {
+                        "name": "consume_ap",
+                        "label": "Consume AP",
+                        "option": ["challenge_goal_ap_value"],
+                        "pipeline_override": {"Combat.Goal": {"mode": "consume_ap"}},
+                    },
+                    {
+                        "name": "challenge_count",
+                        "label": "Challenge Count",
+                        "option": ["challenge_goal_count_value"],
+                        "pipeline_override": {"Combat.Goal": {"mode": "challenge_count"}},
+                    },
+                ],
+            },
+            "challenge_goal_ap_value": {
+                "type": "input",
+                "label": "Target AP",
+                "inputs": [
+                    {
+                        "name": "challenge_goal_value",
+                        "label": "AP Amount",
+                        "default": "50",
+                        "pipeline_type": "int",
+                        "verify": "^[0-9]+$",
+                    }
+                ],
+                "pipeline_override": {"Combat.Goal": {"target_ap": "{challenge_goal_value}"}},
+            },
+            "challenge_goal_count_value": {
+                "type": "input",
+                "label": "Run Count",
+                "inputs": [
+                    {
+                        "name": "challenge_goal_value",
+                        "label": "Count",
+                        "default": "2",
+                        "pipeline_type": "int",
+                        "verify": "^[0-9]+$",
+                    }
+                ],
+                "pipeline_override": {"Combat.Goal": {"target_count": "{challenge_goal_value}"}},
+            },
+        },
+    }
+
+    (assets_dir / "interface.json").write_text(json.dumps(interface_doc, indent=2), encoding="utf-8")
+    (assets_dir / "resource" / "base" / "interface_zh.json").write_text(
+        json.dumps(
+            {
+                "start_game": "Startup",
+                "daily": "Daily",
+                "dungeon": "Dungeon",
+                "resource": "Resource",
+                "ap_combat": "AP Combat",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (assets_dir / "resource" / "resource_en" / "interface_en.json").write_text(
+        json.dumps(
+            {
+                "start_game": "Start Game",
+                "daily": "Daily Quests",
+                "dungeon": "Dungeon",
+                "resource": "Resource Record",
+                "ap_combat": "AP Combat",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (assets_dir / "data" / "task_capabilities.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "tasks": {
+                    "Startup.Entry": {"isStartupPanel": True},
+                    "Combat.Entry": {"supportsFormation": True, "supportsCombatScript": True},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return assets_dir
 
 
-async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
+def resolve_cli_invocation(repo_root: Path, dotnet_exe: str, haa_bin: Path | None) -> tuple[str, list[str], str]:
+    if haa_bin is not None:
+        if not haa_bin.is_file():
+            raise FileNotFoundError(f"Native CLI binary not found: {haa_bin}")
+        return str(haa_bin.resolve()), [], "native-bin"
+
     haa_dll = repo_root / "src" / "Haa.Cli" / "bin" / "Release" / "net10.0" / "haa.dll"
     if not haa_dll.is_file():
         raise FileNotFoundError(f"Built CLI not found: {haa_dll}")
+    return dotnet_exe, [str(haa_dll)], "dotnet-dll"
+
+
+async def run_e2e(
+    repo_root: Path,
+    dotnet_exe: str,
+    assets_dir: Path | None,
+    haa_bin: Path | None = None,
+) -> dict:
+    _bootstrap_sdk()
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    cmd_exe, cmd_prefix, launch_mode = resolve_cli_invocation(repo_root, dotnet_exe, haa_bin)
 
     with tempfile.TemporaryDirectory(prefix="haa_engine_e2e_") as tmp:
-        root_dir = Path(tmp)
+        tmp_path = Path(tmp)
+        root_dir = tmp_path / "workspace"
+        root_dir.mkdir(parents=True, exist_ok=True)
+
+        if assets_dir is not None and (assets_dir / "interface.json").is_file():
+            effective_assets = assets_dir
+            assets_source = "external"
+        else:
+            effective_assets = create_synthetic_assets(tmp_path)
+            assets_source = "synthetic"
+
         pipe_name = f"HAA_ENGINE_E2E_{uuid.uuid4().hex[:12].upper()}"
 
         # Start live `haa serve` Named Pipe host
         host_proc = subprocess.Popen(
             [
-                dotnet_exe,
-                str(haa_dll),
+                cmd_exe,
+                *cmd_prefix,
                 "serve",
                 "--root",
                 str(root_dir),
                 "--assets",
-                str(assets_dir),
+                str(effective_assets),
                 "--pipe",
                 pipe_name,
                 "--demo-devices",
@@ -73,14 +255,14 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
 
             # Session 1: Attached to live pipe with opt-in flags
             params_full = StdioServerParameters(
-                command=dotnet_exe,
+                command=cmd_exe,
                 args=[
-                    str(haa_dll),
+                    *cmd_prefix,
                     "mcp",
                     "--root",
                     str(root_dir),
                     "--assets",
-                    str(assets_dir),
+                    str(effective_assets),
                     "--pipe",
                     pipe_name,
                     "--allow-run",
@@ -307,14 +489,14 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
 
             # Session 2: Standalone --read-only precedence over --allow-* flags + negative gates
             params_ro = StdioServerParameters(
-                command=dotnet_exe,
+                command=cmd_exe,
                 args=[
-                    str(haa_dll),
+                    *cmd_prefix,
                     "mcp",
                     "--root",
                     str(root_dir),
                     "--assets",
-                    str(assets_dir),
+                    str(effective_assets),
                     "--standalone",
                     "--allow-run",
                     "--allow-config-write",
@@ -384,6 +566,8 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     assert ro_forbidden.structuredContent["errorCode"] == "PERMANENTLY_FORBIDDEN"
 
             return {
+                "launchMode": launch_mode,
+                "assetsSource": assets_source,
                 "mcpSdkVersion": version("mcp"),
                 "negotiatedProtocol": init_res.protocolVersion,
                 "toolCount": len(tool_names),
@@ -406,11 +590,28 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                 host_proc.kill()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Live E2E MCP smoke test for HAA-engine.")
+    parser.add_argument(
+        "--haa-bin",
+        default=os.environ.get("HAA_BIN"),
+        help="Optional path to NativeAOT haa.exe binary (defaults to dotnet + built haa.dll).",
+    )
+    parser.add_argument(
+        "--assets",
+        default=os.environ.get("HAA_ASSETS_DIR", r"D:\agywork\HAA-wt-exp-lite\assets"),
+        help="Path to HAA assets directory (falls back to synthetic assets if missing).",
+    )
+    args = parser.parse_args(argv)
+
     repo_root = Path(__file__).resolve().parents[1]
     dotnet_exe = os.environ.get("DOTNET_EXE", "dotnet")
-    assets_dir = Path(os.environ.get("HAA_ASSETS_DIR", r"D:\agywork\HAA-wt-exp-lite\assets"))
-    summary = asyncio.run(asyncio.wait_for(run_e2e(repo_root, dotnet_exe, assets_dir), timeout=45))
+    haa_bin = Path(args.haa_bin) if args.haa_bin else None
+    assets_dir = Path(args.assets) if args.assets else None
+
+    summary = asyncio.run(
+        asyncio.wait_for(run_e2e(repo_root, dotnet_exe, assets_dir, haa_bin=haa_bin), timeout=60)
+    )
     print(json.dumps(summary, indent=2))
     return 0
 
