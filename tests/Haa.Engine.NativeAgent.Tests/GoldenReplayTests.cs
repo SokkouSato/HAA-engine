@@ -36,8 +36,34 @@ internal static class GoldenReplayTests
 
     private static string ComputeSha256Hex(string filePath)
     {
-        var bytes = File.ReadAllBytes(filePath);
-        return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        var raw = File.ReadAllBytes(filePath);
+        var normalized = NormalizeLineEndingsToLf(raw);
+        return Convert.ToHexString(SHA256.HashData(normalized)).ToLowerInvariant();
+    }
+
+    private static byte[] NormalizeLineEndingsToLf(byte[] raw)
+    {
+        var hasCrlf = false;
+        for (var i = 0; i < raw.Length - 1; i++)
+        {
+            if (raw[i] == (byte)'\r' && raw[i + 1] == (byte)'\n')
+            {
+                hasCrlf = true;
+                break;
+            }
+        }
+        if (!hasCrlf)
+            return raw;
+
+        var result = new byte[raw.Length];
+        var len = 0;
+        for (var i = 0; i < raw.Length; i++)
+        {
+            if (raw[i] == (byte)'\r' && i + 1 < raw.Length && raw[i + 1] == (byte)'\n')
+                continue;
+            result[len++] = raw[i];
+        }
+        return result[..len];
     }
 
     public static Task TestManifestAndHandlerParityAsync()

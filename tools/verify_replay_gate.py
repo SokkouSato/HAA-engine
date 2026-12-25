@@ -97,8 +97,9 @@ def is_truthy_env(name: str) -> bool:
 
 
 def sha256_file(path: Path) -> str:
+    raw = path.read_bytes().replace(b"\r\n", b"\n")
     h = hashlib.sha256()
-    h.update(path.read_bytes())
+    h.update(raw)
     return h.hexdigest()
 
 

@@ -97,6 +97,17 @@ def test_gate_fails_closed_on_fixture_sha256_drift(tmp_path: Path) -> None:
     assert any("sha256 mismatch" in err for err in errors)
 
 
+def test_gate_accepts_windows_crlf_line_endings_in_golden_fixtures(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    for fixture in (tmp_path / "tests" / "golden").rglob("*.json"):
+        raw = fixture.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        fixture.write_bytes(raw)
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert ok, f"Replay gate should tolerate Windows CRLF line endings: {errors}"
+    assert errors == []
+
+
 def test_gate_fails_closed_on_replay_behavior_mismatch(tmp_path: Path) -> None:
     _copy_golden_and_native_agent(tmp_path)
     replay_path = tmp_path / "tests" / "golden" / "support_replay_v1.json"

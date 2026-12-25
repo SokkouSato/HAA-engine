@@ -116,7 +116,7 @@ def capture_golden_manifest(
             return False, manifest, [f"Manifest out of date: {manifest_path}"]
         return True, manifest, []
 
-    manifest_path.write_text(rendered, encoding="utf-8")
+    manifest_path.write_text(rendered, encoding="utf-8", newline="\n")
     return True, manifest, []
 
 
