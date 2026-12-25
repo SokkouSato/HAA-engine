@@ -5,7 +5,8 @@ namespace Haa.Engine.Maa;
 
 /// <summary>
 /// Tracks live native registrations and GCHandle pins for custom handlers bound to a MaaResource.
-/// Disposing unregisters handlers from MaaResource (if still alive) and frees every GCHandle cleanly.
+/// Supports two-phase teardown: UnregisterHandlers() before MaaResourceDestroy, then ReleasePins()
+/// only after MaaTaskerDestroy and MaaResourceDestroy complete.
 /// </summary>
 public sealed class MaaNativeCustomHandlerBinding : IDisposable
 {
@@ -15,6 +16,8 @@ public sealed class MaaNativeCustomHandlerBinding : IDisposable
     private readonly List<(string Name, GCHandle Pin)> _recognitionPins;
     private readonly Func<nint, string, bool> _unregisterAction;
     private readonly Func<nint, string, bool> _unregisterRecognition;
+    private bool _handlersUnregistered;
+    private bool _pinsReleased;
     private bool _disposed;
 
     internal MaaNativeCustomHandlerBinding(
@@ -36,7 +39,7 @@ public sealed class MaaNativeCustomHandlerBinding : IDisposable
         get
         {
             lock (_lock)
-                return _disposed ? 0 : _actionPins.Count;
+                return (_disposed || _handlersUnregistered) ? 0 : _actionPins.Count;
         }
     }
 
@@ -45,7 +48,7 @@ public sealed class MaaNativeCustomHandlerBinding : IDisposable
         get
         {
             lock (_lock)
-                return _disposed ? 0 : _recognitionPins.Count;
+                return (_disposed || _handlersUnregistered) ? 0 : _recognitionPins.Count;
         }
     }
 
@@ -74,14 +77,54 @@ public sealed class MaaNativeCustomHandlerBinding : IDisposable
         }
     }
 
-    public void Dispose()
+    /// <summary>
+    /// Phase 1 of safe teardown: unregisters all custom actions and recognizers from MaaResource
+    /// without freeing GCHandle pins yet. Safe to call multiple times.
+    /// </summary>
+    public void UnregisterHandlers()
+    {
+        List<string> actionNames;
+        List<string> recognitionNames;
+        lock (_lock)
+        {
+            if (_handlersUnregistered)
+                return;
+            _handlersUnregistered = true;
+            actionNames = new List<string>(_actionPins.Count);
+            foreach (var (name, _) in _actionPins)
+                actionNames.Add(name);
+            recognitionNames = new List<string>(_recognitionPins.Count);
+            foreach (var (name, _) in _recognitionPins)
+                recognitionNames.Add(name);
+        }
+
+        if (_resourceHandle == nint.Zero)
+            return;
+
+        foreach (var name in actionNames)
+        {
+            try { _unregisterAction(_resourceHandle, name); } catch { }
+        }
+
+        foreach (var name in recognitionNames)
+        {
+            try { _unregisterRecognition(_resourceHandle, name); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Phase 2 of safe teardown: frees all allocated GCHandle pins after native tasker and resource
+    /// handles have been destroyed. Safe to call multiple times.
+    /// </summary>
+    public void ReleasePins()
     {
         List<(string Name, GCHandle Pin)> actions;
         List<(string Name, GCHandle Pin)> recognitions;
         lock (_lock)
         {
-            if (_disposed)
+            if (_pinsReleased)
                 return;
+            _pinsReleased = true;
             _disposed = true;
             actions = [.. _actionPins];
             recognitions = [.. _recognitionPins];
@@ -89,25 +132,23 @@ public sealed class MaaNativeCustomHandlerBinding : IDisposable
             _recognitionPins.Clear();
         }
 
-        foreach (var (name, pin) in actions)
+        foreach (var (_, pin) in actions)
         {
-            if (_resourceHandle != nint.Zero)
-            {
-                try { _unregisterAction(_resourceHandle, name); } catch { }
-            }
             if (pin.IsAllocated)
                 pin.Free();
         }
 
-        foreach (var (name, pin) in recognitions)
+        foreach (var (_, pin) in recognitions)
         {
-            if (_resourceHandle != nint.Zero)
-            {
-                try { _unregisterRecognition(_resourceHandle, name); } catch { }
-            }
             if (pin.IsAllocated)
                 pin.Free();
         }
+    }
+
+    public void Dispose()
+    {
+        UnregisterHandlers();
+        ReleasePins();
     }
 }
 
@@ -120,14 +161,16 @@ public sealed class MaaNativeCustomHandlerBinding : IDisposable
 /// </summary>
 public sealed class MaaCustomHandlerRegistry
 {
-    internal sealed class ActionSlot(IMaaCustomAction action)
+    internal sealed class ActionSlot(IMaaCustomAction action, string? sessionKey = null)
     {
         public IMaaCustomAction Action { get; } = action;
+        public string? SessionKey { get; } = sessionKey;
     }
 
-    internal sealed class RecognitionSlot(IMaaCustomRecognizer recognizer)
+    internal sealed class RecognitionSlot(IMaaCustomRecognizer recognizer, string? sessionKey = null)
     {
         public IMaaCustomRecognizer Recognizer { get; } = recognizer;
+        public string? SessionKey { get; } = sessionKey;
     }
 
     private readonly object _lock = new();
@@ -238,22 +281,24 @@ public sealed class MaaCustomHandlerRegistry
 
     /// <summary>
     /// Attaches all currently registered actions and recognizers to a native MaaResource* handle.
-    /// The returned binding owns all GCHandle pins and MUST be disposed before MaaResourceDestroy.
+    /// The returned binding owns all GCHandle pins and MUST release them only after MaaTaskerDestroy and MaaResourceDestroy.
     /// </summary>
-    public MaaNativeCustomHandlerBinding AttachToResource(nint resourceHandle)
+    public MaaNativeCustomHandlerBinding AttachToResource(nint resourceHandle, string? sessionKey = null)
         => AttachToResource(
             resourceHandle,
             static (res, name, cb, arg) => MaaNativeInterop.MaaResourceRegisterCustomAction(res, name, cb, arg) != 0,
             static (res, name) => MaaNativeInterop.MaaResourceUnregisterCustomAction(res, name) != 0,
             static (res, name, cb, arg) => MaaNativeInterop.MaaResourceRegisterCustomRecognition(res, name, cb, arg) != 0,
-            static (res, name) => MaaNativeInterop.MaaResourceUnregisterCustomRecognition(res, name) != 0);
+            static (res, name) => MaaNativeInterop.MaaResourceUnregisterCustomRecognition(res, name) != 0,
+            sessionKey);
 
     public MaaNativeCustomHandlerBinding AttachToResource(
         nint resourceHandle,
         Func<nint, string, nint, nint, bool> registerAction,
         Func<nint, string, bool> unregisterAction,
         Func<nint, string, nint, nint, bool> registerRecognition,
-        Func<nint, string, bool> unregisterRecognition)
+        Func<nint, string, bool> unregisterRecognition,
+        string? sessionKey = null)
     {
         if (resourceHandle == nint.Zero)
             throw new ArgumentException("MaaResource handle must be non-zero.", nameof(resourceHandle));
@@ -278,7 +323,7 @@ public sealed class MaaCustomHandlerRegistry
             var actionCbPtr = GetActionCallbackPointer();
             foreach (var (name, action) in actionsSnapshot)
             {
-                var pin = GCHandle.Alloc(new ActionSlot(action), GCHandleType.Normal);
+                var pin = GCHandle.Alloc(new ActionSlot(action, sessionKey), GCHandleType.Normal);
                 var ok = false;
                 try
                 {
@@ -299,7 +344,7 @@ public sealed class MaaCustomHandlerRegistry
             var recoCbPtr = GetRecognitionCallbackPointer();
             foreach (var (name, recognizer) in recognizersSnapshot)
             {
-                var pin = GCHandle.Alloc(new RecognitionSlot(recognizer), GCHandleType.Normal);
+                var pin = GCHandle.Alloc(new RecognitionSlot(recognizer, sessionKey), GCHandleType.Normal);
                 var ok = false;
                 try
                 {
@@ -372,7 +417,7 @@ public sealed class MaaCustomHandlerRegistry
             if (!pin.IsAllocated || pin.Target is not ActionSlot slot)
                 return 0;
 
-            var context = new NativeMaaActionContext(contextHandle);
+            var context = new NativeMaaActionContext(contextHandle, slot.SessionKey);
             var nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
             var actionName = customActionNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customActionNameUtf8) ?? "" : slot.Action.Name;
             var actionParam = customActionParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customActionParamUtf8) ?? "" : "";
@@ -415,7 +460,7 @@ public sealed class MaaCustomHandlerRegistry
             if (frame is null)
                 return 0;
 
-            var context = new NativeMaaActionContext(contextHandle);
+            var context = new NativeMaaActionContext(contextHandle, slot.SessionKey);
             var nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
             var recoName = customRecoNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoNameUtf8) ?? "" : slot.Recognizer.Name;
             var recoParam = customRecoParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoParamUtf8) ?? "" : "";

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -20,8 +21,17 @@ public sealed record MaaBackendOptions(
     string? AgentBinaryDirectory = null,
     bool UseTcpAgent = true,
     string? PreferredAgentIdentifier = null,
-    bool DisableAgent = false,
-    string NativeHandlersMode = "auto");
+    string AgentMode = "auto",
+    string NativeHandlersMode = "auto")
+{
+    public static string NormalizeAgentMode(string? raw)
+    {
+        var mode = string.IsNullOrWhiteSpace(raw) ? "auto" : raw.Trim().ToLowerInvariant();
+        if (mode is "auto" or "required" or "disabled")
+            return mode;
+        throw new ArgumentException($"Unsupported --agent-mode '{raw}'. Expected 'auto', 'required', or 'disabled'.", nameof(raw));
+    }
+}
 
 public sealed record MaaNativeEvent(string Message, string DetailsJson);
 
@@ -44,6 +54,7 @@ public interface IMaaNativeSession : IDisposable
     event Action<MaaNativeEvent>? TaskerEvent;
     void ConfigureGlobal(string logDir);
     int RegisterCustomHandlers(MaaCustomHandlerRegistry registry);
+    int RegisterCustomHandlers(MaaCustomHandlerRegistry registry, string? sessionKey) => RegisterCustomHandlers(registry);
     Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct);
     Task<bool> ConnectControllerAsync(
         string adbPath,
@@ -102,7 +113,27 @@ public sealed class NativeMaaSessionFactory : IMaaNativeSessionFactory
 
 public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 {
+    internal sealed class TaskerEventSinkState(Action<MaaNativeEvent> onEvent)
+    {
+        private int _active = 1;
+        public bool IsActive => Volatile.Read(ref _active) != 0;
+        public void Deactivate() => Interlocked.Exchange(ref _active, 0);
+        public void Dispatch(MaaNativeEvent evt) => onEvent(evt);
+    }
+
+    internal sealed class NativeTeardownOps
+    {
+        public Action<nint> TaskerPostStop { get; init; } = static h => MaaNativeInterop.MaaTaskerPostStop(h);
+        public Action<nint, long> TaskerRemoveSink { get; init; } = static (h, id) => MaaNativeInterop.MaaTaskerRemoveSink(h, id);
+        public Action<nint> TaskerDestroy { get; init; } = static h => MaaNativeInterop.MaaTaskerDestroy(h);
+        public Action<nint> AgentDisconnect { get; init; } = static h => MaaNativeInterop.MaaAgentClientDisconnect(h);
+        public Action<nint> AgentDestroy { get; init; } = static h => MaaNativeInterop.MaaAgentClientDestroy(h);
+        public Action<nint> ControllerDestroy { get; init; } = static h => MaaNativeInterop.MaaControllerDestroy(h);
+        public Action<nint> ResourceDestroy { get; init; } = static h => MaaNativeInterop.MaaResourceDestroy(h);
+    }
+
     private readonly object _lock = new();
+    private readonly NativeTeardownOps _teardownOps;
     private nint _resource;
     private nint _controller;
     private nint _tasker;
@@ -111,10 +142,28 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     private bool _controllerBound;
     private bool _controllerSinkRegistered;
     private long _sinkId;
-    private MaaEventCallback? _callback;
-    private GCHandle _callbackPin;
+    private readonly TaskerEventSinkState _eventSinkState;
+    private GCHandle _eventSinkPin;
     private MaaNativeCustomHandlerBinding? _customHandlerBinding;
     private bool _disposed;
+
+    internal bool HasAllocatedEventSinkPin
+    {
+        get
+        {
+            lock (_lock)
+                return _eventSinkPin.IsAllocated;
+        }
+    }
+
+    internal nint EventSinkTransArg
+    {
+        get
+        {
+            lock (_lock)
+                return _eventSinkPin.IsAllocated ? GCHandle.ToIntPtr(_eventSinkPin) : nint.Zero;
+        }
+    }
 
     public string FrameworkVersion => MaaNativeInterop.GetVersionString();
 
@@ -166,6 +215,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
     public NativeMaaSessionAdapter()
     {
+        _teardownOps = new NativeTeardownOps();
         _resource = MaaNativeInterop.MaaResourceCreate();
         if (_resource == nint.Zero)
             throw new InvalidOperationException("Failed to create MaaResource.");
@@ -178,20 +228,83 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             throw new InvalidOperationException("Failed to create MaaTasker.");
         }
 
-        _callback = OnNativeEvent;
-        _callbackPin = GCHandle.Alloc(_callback);
-        var ptr = Marshal.GetFunctionPointerForDelegate(_callback);
-        _sinkId = MaaNativeInterop.MaaTaskerAddSink(_tasker, ptr, nint.Zero);
-        MaaNativeInterop.MaaTaskerBindResource(_tasker, _resource);
+        _eventSinkState = new TaskerEventSinkState(evt => TaskerEvent?.Invoke(evt));
+        _eventSinkPin = GCHandle.Alloc(_eventSinkState, GCHandleType.Normal);
+        try
+        {
+            _sinkId = MaaNativeInterop.MaaTaskerAddSink(
+                _tasker,
+                GetTaskerEventCallbackPointer(),
+                GCHandle.ToIntPtr(_eventSinkPin));
+            MaaNativeInterop.MaaTaskerBindResource(_tasker, _resource);
+        }
+        catch
+        {
+            if (_eventSinkPin.IsAllocated)
+                _eventSinkPin.Free();
+            MaaNativeInterop.MaaTaskerDestroy(_tasker);
+            MaaNativeInterop.MaaResourceDestroy(_resource);
+            _tasker = nint.Zero;
+            _resource = nint.Zero;
+            throw;
+        }
     }
 
-    private void OnNativeEvent(nint handle, nint messageUtf8, nint detailsJsonUtf8, nint transArg)
+    internal NativeMaaSessionAdapter(
+        nint resourceHandle,
+        nint taskerHandle,
+        nint controllerHandle,
+        nint agentClientHandle,
+        long sinkId,
+        MaaNativeCustomHandlerBinding? customHandlerBinding,
+        NativeTeardownOps teardownOps)
+    {
+        _teardownOps = teardownOps ?? throw new ArgumentNullException(nameof(teardownOps));
+        _resource = resourceHandle;
+        _tasker = taskerHandle;
+        _controller = controllerHandle;
+        _agentClient = agentClientHandle;
+        _sinkId = sinkId;
+        _customHandlerBinding = customHandlerBinding;
+        _eventSinkState = new TaskerEventSinkState(evt => TaskerEvent?.Invoke(evt));
+        _eventSinkPin = GCHandle.Alloc(_eventSinkState, GCHandleType.Normal);
+    }
+
+    public static unsafe nint GetTaskerEventCallbackPointer()
+    {
+        delegate* unmanaged[Cdecl]<nint, nint, nint, nint, void> ptr = &OnNativeTaskerEvent;
+        return (nint)ptr;
+    }
+
+    internal static unsafe void InvokeTaskerEventForTesting(
+        nint handle,
+        nint messageUtf8,
+        nint detailsJsonUtf8,
+        nint transArg)
+    {
+        var fn = (delegate* unmanaged[Cdecl]<nint, nint, nint, nint, void>)GetTaskerEventCallbackPointer();
+        fn(handle, messageUtf8, detailsJsonUtf8, transArg);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnNativeTaskerEvent(
+        nint handle,
+        nint messageUtf8,
+        nint detailsJsonUtf8,
+        nint transArg)
     {
         try
         {
+            if (transArg == nint.Zero)
+                return;
+
+            var pin = GCHandle.FromIntPtr(transArg);
+            if (!pin.IsAllocated || pin.Target is not TaskerEventSinkState state || !state.IsActive)
+                return;
+
             var msg = messageUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(messageUtf8) ?? "" : "";
             var details = detailsJsonUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(detailsJsonUtf8) ?? "{}" : "{}";
-            TaskerEvent?.Invoke(new MaaNativeEvent(msg, details));
+            state.Dispatch(new MaaNativeEvent(msg, details));
         }
         catch
         {
@@ -207,22 +320,28 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     }
 
     public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry)
+        => RegisterCustomHandlers(registry, sessionKey: null);
+
+    public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry, string? sessionKey)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ThrowIfDisposed();
 
+        nint res;
         MaaNativeCustomHandlerBinding? oldBinding;
         lock (_lock)
         {
+            ThrowIfDisposed();
+            res = _resource;
             oldBinding = _customHandlerBinding;
             _customHandlerBinding = null;
         }
         oldBinding?.Dispose();
 
-        if (registry.Count == 0)
+        if (registry.Count == 0 || res == nint.Zero)
             return 0;
 
-        var binding = registry.AttachToResource(_resource);
+        var binding = registry.AttachToResource(res, sessionKey);
         lock (_lock)
         {
             if (_disposed)
@@ -521,14 +640,30 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
     public async Task<MaaNativeTaskResult> RunTaskAsync(string entry, string pipelineOverrideJson, CancellationToken ct)
     {
-        ThrowIfDisposed();
-        var taskId = MaaNativeInterop.MaaTaskerPostTask(_tasker, entry, string.IsNullOrWhiteSpace(pipelineOverrideJson) ? "{}" : pipelineOverrideJson);
+        nint tasker;
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            tasker = _tasker;
+        }
+        if (tasker == nint.Zero)
+            return new MaaNativeTaskResult(false, MaaStatus.Invalid, $"MaaTasker is not available for '{entry}'.");
+
+        var taskId = MaaNativeInterop.MaaTaskerPostTask(tasker, entry, string.IsNullOrWhiteSpace(pipelineOverrideJson) ? "{}" : pipelineOverrideJson);
         if (taskId == 0)
             return new MaaNativeTaskResult(false, MaaStatus.Invalid, $"MaaTaskerPostTask failed for '{entry}'.");
 
         using var reg = ct.Register(PostStop);
         var status = await WaitJobAsync(
-            () => MaaNativeInterop.MaaTaskerStatus(_tasker, taskId),
+            () =>
+            {
+                lock (_lock)
+                {
+                    if (_disposed || _tasker != tasker)
+                        return MaaStatus.Cancelled;
+                    return MaaNativeInterop.MaaTaskerStatus(tasker, taskId);
+                }
+            },
             TimeSpan.FromHours(12),
             ct,
             cancelGrace: TimeSpan.FromSeconds(3)).ConfigureAwait(false);
@@ -630,11 +765,13 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         long sinkId;
         Task<bool>? connectTask;
         MaaNativeCustomHandlerBinding? customHandlerBinding;
+        GCHandle eventSinkPin;
         lock (_lock)
         {
             if (_disposed)
                 return;
             _disposed = true;
+            _eventSinkState.Deactivate();
             res = _resource; _resource = nint.Zero;
             ctrl = _controller; _controller = nint.Zero;
             tasker = _tasker; _tasker = nint.Zero;
@@ -645,40 +782,62 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             _controllerBound = false;
             _controllerSinkRegistered = false;
             sinkId = _sinkId; _sinkId = 0;
+            eventSinkPin = _eventSinkPin;
         }
 
-        if (customHandlerBinding is not null)
+        // Strict teardown order:
+        // 1. Stop tasker, remove event sink, and destroy tasker so all native worker threads exit.
+        if (tasker != nint.Zero)
         {
-            try { customHandlerBinding.Dispose(); } catch { }
+            try { _teardownOps.TaskerPostStop(tasker); } catch { }
+            if (sinkId != 0)
+            {
+                try { _teardownOps.TaskerRemoveSink(tasker, sinkId); } catch { }
+            }
+            try { _teardownOps.TaskerDestroy(tasker); } catch { }
         }
 
+        // 2. Disconnect and destroy MaaAgentClient.
         if (client != nint.Zero)
         {
-            try { MaaNativeInterop.MaaAgentClientDisconnect(client); } catch { }
+            try { _teardownOps.AgentDisconnect(client); } catch { }
             if (connectTask is not null && !connectTask.IsCompleted)
             {
                 try { connectTask.GetAwaiter().GetResult(); } catch { }
             }
-            try { MaaNativeInterop.MaaAgentClientDestroy(client); } catch { }
+            try { _teardownOps.AgentDestroy(client); } catch { }
         }
-        if (tasker != nint.Zero)
-        {
-            if (sinkId != 0)
-            {
-                try { MaaNativeInterop.MaaTaskerRemoveSink(tasker, sinkId); } catch { }
-            }
-            try { MaaNativeInterop.MaaTaskerDestroy(tasker); } catch { }
-        }
+
+        // 3. Destroy MaaController.
         if (ctrl != nint.Zero)
         {
-            try { MaaNativeInterop.MaaControllerDestroy(ctrl); } catch { }
+            try { _teardownOps.ControllerDestroy(ctrl); } catch { }
         }
+
+        // 4. Unregister custom handlers from MaaResource (phase 1) before destroying MaaResource.
+        if (customHandlerBinding is not null)
+        {
+            try { customHandlerBinding.UnregisterHandlers(); } catch { }
+        }
+
+        // 5. Destroy MaaResource.
         if (res != nint.Zero)
         {
-            try { MaaNativeInterop.MaaResourceDestroy(res); } catch { }
+            try { _teardownOps.ResourceDestroy(res); } catch { }
         }
-        if (_callbackPin.IsAllocated)
-            _callbackPin.Free();
+
+        // 6. Release all GCHandle pins only after native tasker and resource are fully destroyed.
+        if (customHandlerBinding is not null)
+        {
+            try { customHandlerBinding.ReleasePins(); } catch { }
+        }
+
+        if (eventSinkPin.IsAllocated)
+            eventSinkPin.Free();
+        lock (_lock)
+        {
+            _eventSinkPin = default;
+        }
     }
 }
 
@@ -816,8 +975,11 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         public IMaaNativeSession? Session { get; set; }
         public IAgentChildProcess? AgentProcess { get; set; }
         public int ForceStopFlag;
+        public CancellationTokenSource ForceStopCts { get; } = new();
         public TaskCompletionSource<bool> ForceStopSignal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
+
+    public static readonly TimeSpan DefaultForceStopDrainTimeout = TimeSpan.FromMilliseconds(1500);
 
     private readonly MaaBackendOptions _options;
     private readonly IDeviceProvider _deviceProvider;
@@ -825,6 +987,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend
     private readonly IMaaNativeSessionFactory _sessionFactory;
     private readonly IAgentChildProcessLauncher _agentLauncher;
     private readonly MaaCustomHandlerRegistry? _customHandlers;
+    private readonly IMaaRunSessionLifecycle? _sessionLifecycle;
+    private readonly TimeSpan _forceStopDrainTimeout;
     private readonly ConcurrentDictionary<string, ActiveRunHandle> _activeRuns = new(StringComparer.Ordinal);
 
     public event Action<EngineEvent>? EventEmitted;
@@ -835,7 +999,9 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         IMaaNativeSessionFactory? sessionFactory = null,
         IAgentChildProcessLauncher? agentLauncher = null,
         Func<string?>? adbPathResolver = null,
-        MaaCustomHandlerRegistry? customHandlers = null)
+        MaaCustomHandlerRegistry? customHandlers = null,
+        IMaaRunSessionLifecycle? sessionLifecycle = null,
+        TimeSpan? forceStopDrainTimeout = null)
     {
         _options = options ?? new MaaBackendOptions();
         var defaultAdbProvider = deviceProvider as AdbDeviceProvider
@@ -849,6 +1015,10 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         _sessionFactory = sessionFactory ?? new NativeMaaSessionFactory();
         _agentLauncher = agentLauncher ?? new JobObjectAgentProcessLauncher();
         _customHandlers = customHandlers;
+        _sessionLifecycle = sessionLifecycle;
+        _forceStopDrainTimeout = forceStopDrainTimeout is { } d && d > TimeSpan.Zero
+            ? d
+            : DefaultForceStopDrainTimeout;
     }
 
     public async Task<BackendExecutionResult> ExecuteAsync(
@@ -940,9 +1110,27 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             return new BackendExecutionResult(false, false, "MAA_RESOURCE_NOT_FOUND", bundleResolution.ErrorMessage);
         }
 
+        var agentMode = MaaBackendOptions.NormalizeAgentMode(_options.AgentMode);
+        var coverage = MaaPipelineHandlerAnalyzer.Analyze(bundleResolution.BundlePaths, commitment.Tasks, _customHandlers);
+
         string? agentScript = null;
         string? pythonExe = null;
-        if (!_options.DisableAgent)
+        if (string.Equals(agentMode, "disabled", StringComparison.Ordinal))
+        {
+            if (coverage.MissingHandlers.Count > 0)
+            {
+                var missingCsv = string.Join(", ", coverage.MissingHandlers);
+                var msg = $"Missing required native custom handler(s) under --no-agent / --agent-mode disabled: {missingCsv}.";
+                Emit("maa.preflight", "preflight", "MISSING_NATIVE_HANDLERS", msg);
+                return new BackendExecutionResult(false, false, "MISSING_NATIVE_HANDLERS", msg);
+            }
+        }
+        else if (string.Equals(agentMode, "auto", StringComparison.Ordinal) && coverage.IsComplete)
+        {
+            Emit("maa.preflight", "preflight", "ZERO_PYTHON_CUTOVER",
+                $"All reachable pipeline custom handlers are covered natively (actions={coverage.RequiredActions.Count}, recognizers={coverage.RequiredRecognizers.Count}); skipping Python agent startup.");
+        }
+        else
         {
             if (!string.IsNullOrWhiteSpace(_options.AgentScriptPath) && !File.Exists(_options.AgentScriptPath))
             {
@@ -952,6 +1140,13 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             }
 
             agentScript = ResolveAgentScriptPath(context.WorkspaceRoot, assetsDir, _options.AgentScriptPath);
+            if (string.IsNullOrWhiteSpace(agentScript) && string.Equals(agentMode, "required", StringComparison.Ordinal))
+            {
+                const string msg = "Agent script not found while --agent-mode required is active.";
+                Emit("maa.preflight", "preflight", "AGENT_SCRIPT_NOT_FOUND", msg);
+                return new BackendExecutionResult(false, false, "AGENT_SCRIPT_NOT_FOUND", msg);
+            }
+
             if (!string.IsNullOrWhiteSpace(agentScript))
             {
                 if (!string.IsNullOrWhiteSpace(_options.PythonExecutable) && !File.Exists(_options.PythonExecutable))
@@ -975,6 +1170,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             runtimeProbe.RuntimeDirectory,
             _options.AgentBinaryDirectory);
 
+        var sessionStatePath = BuildSessionStateFilePath(context.WorkspaceRoot, intentId);
         var handle = new ActiveRunHandle();
         _activeRuns[intentId] = handle;
 
@@ -983,6 +1179,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend
 
         try
         {
+            _sessionLifecycle?.BeginRun(intentId, sessionStatePath);
+
             session = _sessionFactory.CreateSession(runtimeProbe.RuntimeDirectory);
             handle.Session = session;
 
@@ -1008,16 +1206,11 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                     $"Loaded {bundleResolution.BundlePaths.Count} MaaFramework resource bundle(s) ({bundleResolution.ResourceName ?? "default"}).");
             }
 
-            // 6b. Register in-process native custom handlers (Wave 0 Strangler-Fig coexistence).
             var skipHandlersCsv = _customHandlers?.BuildSkipHandlersEnvValue() ?? "";
-            if (_customHandlers is not null && _customHandlers.Count > 0)
-            {
-                var registeredCount = session.RegisterCustomHandlers(_customHandlers);
-                Emit("maa.native_handlers_registered", "startup", "NATIVE_HANDLERS_REGISTERED",
-                    $"Registered {registeredCount} in-process native handler(s): {skipHandlersCsv}.");
-            }
 
-            // 7. Start Python Agent child process inside Windows Job Object if configured/present.
+            // 7. Start Python Agent child process inside Windows Job Object if required/active.
+            // Connect agent BEFORE registering native handlers so in-process native handlers always retain
+            // precedence on MaaResource even if a legacy Python script ignores HAA_AGENT_SKIP_HANDLERS.
             if (!string.IsNullOrWhiteSpace(agentScript) && !string.IsNullOrWhiteSpace(pythonExe))
             {
                 var agentTimeout = _options.AgentConnectTimeout ?? TimeSpan.FromSeconds(20);
@@ -1029,6 +1222,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 {
                     ["HAA_INTENT_ID"] = intentId,
                     ["HAA_BUDGET_V1_PATH"] = budgetFilePath,
+                    ["HAA_SESSION_STATE_PATH"] = sessionStatePath,
                     ["MAAFW_BINARY_PATH"] = runtimeProbe.RuntimeDirectory
                 };
                 if (!string.IsNullOrWhiteSpace(skipHandlersCsv))
@@ -1056,6 +1250,14 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 }
 
                 Emit("maa.agent_connected", "startup", "AGENT_CONNECTED", $"Connected Maa Python Agent ({identifier}).");
+            }
+
+            // 7b. Register in-process native custom handlers AFTER agent connection so native handlers win.
+            if (_customHandlers is not null && _customHandlers.Count > 0)
+            {
+                var registeredCount = session.RegisterCustomHandlers(_customHandlers, intentId);
+                Emit("maa.native_handlers_registered", "startup", "NATIVE_HANDLERS_REGISTERED",
+                    $"Registered {registeredCount} in-process native handler(s): {skipHandlersCsv}.");
             }
 
             // 8. Connect ADB controller.
@@ -1107,10 +1309,20 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 var overrideWithBudget = MaaBudgetPayloadBuilder.EnsurePipelineBudgetOverride(task.PipelineOverrideJson, commitment.Budget);
                 Emit("maa.task_started", "running", "TASK_STARTED", $"Starting task '{task.Entry}' ({task.Name}).");
 
-                var runTask = session.RunTaskAsync(task.Entry, overrideWithBudget, gracefulCancellationToken);
+                using var runLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(gracefulCancellationToken, handle.ForceStopCts.Token);
+                var runTask = session.RunTaskAsync(task.Entry, overrideWithBudget, runLinkedCts.Token);
                 var winner = await Task.WhenAny(runTask, handle.ForceStopSignal.Task).ConfigureAwait(false);
                 if (winner == handle.ForceStopSignal.Task || Volatile.Read(ref handle.ForceStopFlag) != 0)
                 {
+                    // Bounded drain window so RunTaskAsync / WaitJobAsync can exit cleanly before session.Dispose() destroys _tasker.
+                    if (!runTask.IsCompleted)
+                    {
+                        try
+                        {
+                            await Task.WhenAny(runTask, Task.Delay(_forceStopDrainTimeout)).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
                     return new BackendExecutionResult(false, true, "FORCE_STOPPED", $"Force-stopped during task '{task.Entry}'.");
                 }
 
@@ -1171,6 +1383,20 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 try { session.Dispose(); } catch { }
             }
 
+            if (_sessionLifecycle is not null)
+            {
+                try { _sessionLifecycle.EndRun(intentId); } catch { }
+            }
+
+            try
+            {
+                if (File.Exists(sessionStatePath))
+                    File.Delete(sessionStatePath);
+            }
+            catch { }
+
+            try { handle.ForceStopCts.Dispose(); } catch { }
+
             Emit("maa.teardown", "teardown", "TEARDOWN_COMPLETE", "Released MaaFramework native handles and agent resources.");
         }
     }
@@ -1183,11 +1409,24 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         Interlocked.Exchange(ref handle.ForceStopFlag, 1);
 
         try { handle.Session?.PostStop(); } catch { }
+        try { handle.ForceStopCts.Cancel(); } catch { }
         try { handle.Session?.DisconnectAgent(); } catch { }
         try { handle.AgentProcess?.ForceKillTree(); } catch { }
 
         handle.ForceStopSignal.TrySetResult(true);
         return Task.CompletedTask;
+    }
+
+    public static string BuildSessionStateFilePath(string workspaceRoot, string intentId)
+    {
+        var sessionsDir = Path.Combine(workspaceRoot, "data", "execution", "sessions");
+        var sb = new StringBuilder(intentId.Length);
+        foreach (var ch in intentId)
+        {
+            sb.Append(char.IsLetterOrDigit(ch) || ch is '-' or '_' or '.' ? ch : '_');
+        }
+        var safeId = sb.Length > 0 ? sb.ToString() : "run";
+        return Path.Combine(sessionsDir, $"{safeId}.session.json");
     }
 
     public static MaaResourceBundleResolution ResolveResourceBundles(

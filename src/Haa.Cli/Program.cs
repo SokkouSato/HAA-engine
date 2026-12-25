@@ -572,6 +572,9 @@ public static class Program
     private static MaaBackendOptions ReadMaaOptions(string[] args, string? assets)
     {
         var resolvedAssets = assets ?? GetOption(args, "--assets-root");
+        var agentMode = HasFlag(args, "--no-agent")
+            ? "disabled"
+            : MaaBackendOptions.NormalizeAgentMode(GetOption(args, "--agent-mode"));
         return new MaaBackendOptions(
             MaaRuntimeDirectory: GetOption(args, "--maa-dir") ?? GetOption(args, "--maa-root"),
             AssetsDirectory: resolvedAssets,
@@ -579,7 +582,7 @@ public static class Program
             PythonExecutable: GetOption(args, "--python") ?? GetOption(args, "--python-exe"),
             AgentScriptPath: GetOption(args, "--agent-script"),
             ResourceName: GetOption(args, "--resource"),
-            DisableAgent: HasFlag(args, "--no-agent"),
+            AgentMode: agentMode,
             NativeHandlersMode: GetOption(args, "--native-handlers") ?? "auto");
     }
 
@@ -620,15 +623,15 @@ public static class Program
             haa - HAA-engine CLI and stdio MCP server
 
             Commands:
-              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--native-handlers auto|none|<csv>] [--adb <path>] [--maa-dir <dir>] [--python <path>] [--agent-script <path>] [--demo-devices]
-              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<csv>] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
-              haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|maa] [--native-handlers auto|none|<csv>] [--adb <path>] [--maa-dir <dir>] [--standalone]
+              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--python <path>] [--agent-script <path>] [--demo-devices]
+              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--standalone]
               haa maa-probe [--root <dir>] [--assets <dir>] [--maa-dir <dir>] [--adb <path>] [--device <serial>] [--lang <lang>] [--resource <name>] [--probe-agent]
               haa plan ap [--root <dir>] [--assets <dir>] [--request <plan.json>] [--current-ap <n>] [--max-ap <n>] [--stage <id:cost[:label[:entry]]>] [--allow-potions] [--mini-potions <n>] [--half-potions <n>] [--full-potions <n>] [--material-target <itemId:qty>]
               haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>]
               haa state [--root <dir>] [--assets <dir>]
               haa preview --root <dir> [--assets <dir>] --draft <file.json>
-              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--backend dry-run|maa] [--native-handlers auto|none|<csv>]
+              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent]
               haa cancel --root <dir> [--assets <dir>] --intent <intentId> [--force]
               haa events --root <dir> [--assets <dir>] [--after <seq>] [--limit <n>] [--intent <id>]
               haa inventory import --root <dir> --file <haa.inventory.v1.json>

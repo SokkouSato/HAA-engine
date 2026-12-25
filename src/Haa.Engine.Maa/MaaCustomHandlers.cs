@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 
@@ -71,6 +72,49 @@ public sealed record MaaRecognitionResult(
     MaaRect Box,
     string DetailJson = "{}");
 
+/// <summary>
+/// Lifecycle hook allowing external native-agent session stores to bind run-scoped session state
+/// files on run start and release/delete them on teardown without violating lower-triangular layering.
+/// </summary>
+public interface IMaaRunSessionLifecycle
+{
+    void BeginRun(string sessionKey, string sessionStateFilePath);
+    void EndRun(string sessionKey);
+}
+
+/// <summary>
+/// Segregated controller input surface exposed via IMaaActionContext.Controller.
+/// </summary>
+public interface IMaaControllerContext
+{
+    bool Click(int x, int y, int contact = 0, int pressure = 1);
+    bool TouchDown(int contact, int x, int y, int pressure = 1);
+    bool TouchMove(int contact, int x, int y, int pressure = 1);
+    bool TouchUp(int contact);
+    bool Swipe(int x1, int y1, int x2, int y2, int durationMs);
+    bool ClickKey(int keycode);
+    bool KeyDown(int keycode);
+    bool KeyUp(int keycode);
+    bool InputText(string text);
+    bool StartApp(string intent);
+    bool StopApp(string intent);
+    string? Shell(string command, long timeoutMs = 20000);
+    bool Scroll(int dx, int dy);
+}
+
+/// <summary>
+/// Segregated resource query and override surface exposed via IMaaActionContext.Resource.
+/// </summary>
+public interface IMaaResourceContext
+{
+    bool OverridePipeline(string pipelineOverrideJson);
+    bool OverrideNext(string nodeName, IReadOnlyList<string> nextList);
+    bool OverrideImage(string imageName, MaaBgrFrame image);
+    IReadOnlyList<string> GetNodeList();
+    string? GetNodeDataJson(string nodeName);
+    string? GetHash();
+}
+
 public interface IMaaActionContext
 {
     string SessionKey { get; }
@@ -87,6 +131,41 @@ public interface IMaaActionContext
     bool TouchUp(int contact);
     MaaRecognitionDetail? GetRecognitionDetail(long recoId);
     void SleepMs(int milliseconds);
+
+    IMaaControllerContext Controller => new ForwardingMaaControllerContext(this);
+    IMaaResourceContext Resource => NullMaaResourceContext.Instance;
+    bool OverridePipeline(string pipelineOverrideJson) => false;
+    bool OverrideNext(string nodeName, IReadOnlyList<string> nextList) => false;
+    bool OverrideImage(string imageName, MaaBgrFrame image) => false;
+    IMaaActionContext? Clone() => null;
+}
+
+internal sealed class ForwardingMaaControllerContext(IMaaActionContext context) : IMaaControllerContext
+{
+    public bool Click(int x, int y, int contact = 0, int pressure = 1) => context.Click(x, y, contact, pressure);
+    public bool TouchDown(int contact, int x, int y, int pressure = 1) => context.TouchDown(contact, x, y, pressure);
+    public bool TouchMove(int contact, int x, int y, int pressure = 1) => context.TouchMove(contact, x, y, pressure);
+    public bool TouchUp(int contact) => context.TouchUp(contact);
+    public bool Swipe(int x1, int y1, int x2, int y2, int durationMs) => false;
+    public bool ClickKey(int keycode) => false;
+    public bool KeyDown(int keycode) => false;
+    public bool KeyUp(int keycode) => false;
+    public bool InputText(string text) => false;
+    public bool StartApp(string intent) => false;
+    public bool StopApp(string intent) => false;
+    public string? Shell(string command, long timeoutMs = 20000) => null;
+    public bool Scroll(int dx, int dy) => false;
+}
+
+internal sealed class NullMaaResourceContext : IMaaResourceContext
+{
+    public static readonly NullMaaResourceContext Instance = new();
+    public bool OverridePipeline(string pipelineOverrideJson) => false;
+    public bool OverrideNext(string nodeName, IReadOnlyList<string> nextList) => false;
+    public bool OverrideImage(string imageName, MaaBgrFrame image) => false;
+    public IReadOnlyList<string> GetNodeList() => [];
+    public string? GetNodeDataJson(string nodeName) => null;
+    public string? GetHash() => null;
 }
 
 public interface IMaaCustomAction
@@ -106,24 +185,37 @@ public interface IMaaCustomRecognizer
 /// </summary>
 public sealed class NativeMaaActionContext : IMaaActionContext
 {
-    private const int Cv8UC3 = 16;
+    public const int Cv8UC1 = 0;
+    public const int Cv8UC3 = 16;
+    public const int Cv8UC4 = 24;
+    internal const int DefaultSleepPollIntervalMs = 25;
 
     private readonly nint _contextHandle;
     private readonly nint _taskerHandle;
+    private readonly string? _sessionKey;
+    private readonly NativeMaaControllerContext _controllerContext;
+    private readonly NativeMaaResourceContext _resourceContext;
 
-    public NativeMaaActionContext(nint contextHandle)
+    public NativeMaaActionContext(nint contextHandle, string? sessionKey = null)
     {
         if (contextHandle == nint.Zero)
             throw new ArgumentException("MaaContext handle must be non-zero.", nameof(contextHandle));
         _contextHandle = contextHandle;
         _taskerHandle = MaaNativeInterop.MaaContextGetTasker(contextHandle);
+        _sessionKey = string.IsNullOrWhiteSpace(sessionKey) ? null : sessionKey.Trim();
+        _controllerContext = new NativeMaaControllerContext(GetControllerHandle);
+        _resourceContext = new NativeMaaResourceContext(GetResourceHandle);
     }
 
-    public string SessionKey => _taskerHandle != nint.Zero
-        ? $"tasker:0x{_taskerHandle.ToInt64():x}"
-        : $"ctx:0x{_contextHandle.ToInt64():x}";
+    public string SessionKey => _sessionKey
+        ?? (_taskerHandle != nint.Zero
+            ? $"tasker:0x{_taskerHandle.ToInt64():x}"
+            : $"ctx:0x{_contextHandle.ToInt64():x}");
 
     public bool IsStopping => _taskerHandle != nint.Zero && MaaNativeInterop.MaaTaskerStopping(_taskerHandle) != 0;
+
+    public IMaaControllerContext Controller => _controllerContext;
+    public IMaaResourceContext Resource => _resourceContext;
 
     public bool RunTask(string entry, string pipelineOverrideJson = "{}")
     {
@@ -137,7 +229,7 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}")
     {
         ArgumentNullException.ThrowIfNull(frame);
-        if (string.IsNullOrWhiteSpace(entry) || frame.Channels != 3)
+        if (string.IsNullOrWhiteSpace(entry) || !TryGetOpenCvMatType(frame.Channels, out var matType))
             return null;
 
         var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
@@ -146,12 +238,12 @@ public sealed class NativeMaaActionContext : IMaaActionContext
 
         try
         {
-            var packed = PackContiguousBgr(frame);
+            var packed = PackContiguousPixels(frame);
             unsafe
             {
                 fixed (byte* ptr = packed)
                 {
-                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, frame.Width, frame.Height, Cv8UC3) == 0)
+                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, frame.Width, frame.Height, matType) == 0)
                         return null;
                 }
             }
@@ -164,6 +256,69 @@ public sealed class NativeMaaActionContext : IMaaActionContext
         {
             MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
         }
+    }
+
+    public bool OverridePipeline(string pipelineOverrideJson)
+    {
+        var overrideText = string.IsNullOrWhiteSpace(pipelineOverrideJson) ? "{}" : pipelineOverrideJson;
+        return MaaNativeInterop.MaaContextOverridePipeline(_contextHandle, overrideText) != 0;
+    }
+
+    public bool OverrideNext(string nodeName, IReadOnlyList<string> nextList)
+    {
+        if (string.IsNullOrWhiteSpace(nodeName))
+            return false;
+        ArgumentNullException.ThrowIfNull(nextList);
+
+        var listBuf = MaaNativeInterop.MaaStringListBufferCreate();
+        if (listBuf == nint.Zero)
+            return false;
+
+        try
+        {
+            if (!MaaNativeInterop.PopulateStringListBuffer(listBuf, nextList))
+                return false;
+            return MaaNativeInterop.MaaContextOverrideNext(_contextHandle, nodeName, listBuf) != 0;
+        }
+        finally
+        {
+            MaaNativeInterop.MaaStringListBufferDestroy(listBuf);
+        }
+    }
+
+    public bool OverrideImage(string imageName, MaaBgrFrame image)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (string.IsNullOrWhiteSpace(imageName) || !TryGetOpenCvMatType(image.Channels, out var matType))
+            return false;
+
+        var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
+        if (imgBuf == nint.Zero)
+            return false;
+
+        try
+        {
+            var packed = PackContiguousPixels(image);
+            unsafe
+            {
+                fixed (byte* ptr = packed)
+                {
+                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, matType) == 0)
+                        return false;
+                }
+            }
+            return MaaNativeInterop.MaaContextOverrideImage(_contextHandle, imageName, imgBuf) != 0;
+        }
+        finally
+        {
+            MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+        }
+    }
+
+    public IMaaActionContext? Clone()
+    {
+        var cloned = MaaNativeInterop.MaaContextClone(_contextHandle);
+        return cloned == nint.Zero ? null : new NativeMaaActionContext(cloned, _sessionKey);
     }
 
     public bool RunAction(string entry, MaaRect box, string recoDetail = "", string pipelineOverrideJson = "{}")
@@ -248,44 +403,16 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     }
 
     public bool Click(int x, int y, int contact = 0, int pressure = 1)
-    {
-        var ctrl = GetControllerHandle();
-        if (ctrl == nint.Zero)
-            return false;
-
-        var id = MaaNativeInterop.MaaControllerPostClickV2(ctrl, x, y, contact, pressure);
-        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
-    }
+        => _controllerContext.Click(x, y, contact, pressure);
 
     public bool TouchDown(int contact, int x, int y, int pressure = 1)
-    {
-        var ctrl = GetControllerHandle();
-        if (ctrl == nint.Zero)
-            return false;
-
-        var id = MaaNativeInterop.MaaControllerPostTouchDown(ctrl, contact, x, y, pressure);
-        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
-    }
+        => _controllerContext.TouchDown(contact, x, y, pressure);
 
     public bool TouchMove(int contact, int x, int y, int pressure = 1)
-    {
-        var ctrl = GetControllerHandle();
-        if (ctrl == nint.Zero)
-            return false;
-
-        var id = MaaNativeInterop.MaaControllerPostTouchMove(ctrl, contact, x, y, pressure);
-        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
-    }
+        => _controllerContext.TouchMove(contact, x, y, pressure);
 
     public bool TouchUp(int contact)
-    {
-        var ctrl = GetControllerHandle();
-        if (ctrl == nint.Zero)
-            return false;
-
-        var id = MaaNativeInterop.MaaControllerPostTouchUp(ctrl, contact);
-        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
-    }
+        => _controllerContext.TouchUp(contact);
 
     public MaaRecognitionDetail? GetRecognitionDetail(long recoId)
     {
@@ -340,9 +467,42 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     }
 
     public void SleepMs(int milliseconds)
+        => SleepWithStopCheck(milliseconds, () => IsStopping, DefaultSleepPollIntervalMs);
+
+    public static void SleepWithStopCheck(int milliseconds, Func<bool> isStopping, int pollIntervalMs = DefaultSleepPollIntervalMs)
     {
-        if (milliseconds > 0)
-            Thread.Sleep(milliseconds);
+        ArgumentNullException.ThrowIfNull(isStopping);
+        if (milliseconds <= 0)
+            return;
+
+        var sliceMs = Math.Max(1, pollIntervalMs);
+        var sw = Stopwatch.StartNew();
+        while (!isStopping())
+        {
+            var remaining = milliseconds - (int)sw.ElapsedMilliseconds;
+            if (remaining <= 0)
+                break;
+            Thread.Sleep(Math.Min(sliceMs, remaining));
+        }
+    }
+
+    public static bool TryGetOpenCvMatType(int channels, out int matType)
+    {
+        switch (channels)
+        {
+            case 1:
+                matType = Cv8UC1;
+                return true;
+            case 3:
+                matType = Cv8UC3;
+                return true;
+            case 4:
+                matType = Cv8UC4;
+                return true;
+            default:
+                matType = 0;
+                return false;
+        }
     }
 
     public static MaaRecognitionDetail ParseRecognitionDetail(
@@ -396,8 +556,12 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     private nint GetControllerHandle()
         => _taskerHandle != nint.Zero ? MaaNativeInterop.MaaTaskerGetController(_taskerHandle) : nint.Zero;
 
-    private static byte[] PackContiguousBgr(MaaBgrFrame frame)
+    private nint GetResourceHandle()
+        => _taskerHandle != nint.Zero ? MaaNativeInterop.MaaTaskerGetResource(_taskerHandle) : nint.Zero;
+
+    public static byte[] PackContiguousPixels(MaaBgrFrame frame)
     {
+        ArgumentNullException.ThrowIfNull(frame);
         var rowBytes = checked(frame.Width * frame.Channels);
         if (frame.Stride == rowBytes && frame.Data.Length == checked(rowBytes * frame.Height))
             return frame.Data;
@@ -449,5 +613,288 @@ public sealed class NativeMaaActionContext : IMaaActionContext
             if (jv.TryGetValue<double>(out var d)) return (int)Math.Round(d);
         }
         return 0;
+    }
+}
+
+internal sealed class NativeMaaControllerContext(Func<nint> getControllerHandle) : IMaaControllerContext
+{
+    public bool Click(int x, int y, int contact = 0, int pressure = 1)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostClickV2(ctrl, x, y, contact, pressure);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool TouchDown(int contact, int x, int y, int pressure = 1)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostTouchDown(ctrl, contact, x, y, pressure);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool TouchMove(int contact, int x, int y, int pressure = 1)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostTouchMove(ctrl, contact, x, y, pressure);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool TouchUp(int contact)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostTouchUp(ctrl, contact);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool Swipe(int x1, int y1, int x2, int y2, int durationMs)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostSwipe(ctrl, x1, y1, x2, y2, Math.Max(0, durationMs));
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool ClickKey(int keycode)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostClickKey(ctrl, keycode);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool KeyDown(int keycode)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostKeyDown(ctrl, keycode);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool KeyUp(int keycode)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostKeyUp(ctrl, keycode);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool InputText(string text)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostInputText(ctrl, text ?? "");
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool StartApp(string intent)
+    {
+        if (string.IsNullOrWhiteSpace(intent))
+            return false;
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostStartApp(ctrl, intent);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool StopApp(string intent)
+    {
+        if (string.IsNullOrWhiteSpace(intent))
+            return false;
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostStopApp(ctrl, intent);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public string? Shell(string command, long timeoutMs = 20000)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+            return null;
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return null;
+
+        var id = MaaNativeInterop.MaaControllerPostShell(ctrl, command, Math.Max(0, timeoutMs));
+        if (id == 0 || MaaNativeInterop.MaaControllerWait(ctrl, id) != MaaStatus.Succeeded)
+            return null;
+
+        var outBuf = MaaNativeInterop.MaaStringBufferCreate();
+        if (outBuf == nint.Zero)
+            return null;
+
+        try
+        {
+            if (MaaNativeInterop.MaaControllerGetShellOutput(ctrl, outBuf) == 0)
+                return null;
+            return MaaNativeInterop.ReadStringBuffer(outBuf);
+        }
+        finally
+        {
+            MaaNativeInterop.MaaStringBufferDestroy(outBuf);
+        }
+    }
+
+    public bool Scroll(int dx, int dy)
+    {
+        var ctrl = getControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
+        var id = MaaNativeInterop.MaaControllerPostScroll(ctrl, dx, dy);
+        return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+}
+
+internal sealed class NativeMaaResourceContext(Func<nint> getResourceHandle) : IMaaResourceContext
+{
+    public bool OverridePipeline(string pipelineOverrideJson)
+    {
+        var res = getResourceHandle();
+        if (res == nint.Zero)
+            return false;
+        var overrideText = string.IsNullOrWhiteSpace(pipelineOverrideJson) ? "{}" : pipelineOverrideJson;
+        return MaaNativeInterop.MaaResourceOverridePipeline(res, overrideText) != 0;
+    }
+
+    public bool OverrideNext(string nodeName, IReadOnlyList<string> nextList)
+    {
+        if (string.IsNullOrWhiteSpace(nodeName))
+            return false;
+        ArgumentNullException.ThrowIfNull(nextList);
+
+        var res = getResourceHandle();
+        if (res == nint.Zero)
+            return false;
+
+        var listBuf = MaaNativeInterop.MaaStringListBufferCreate();
+        if (listBuf == nint.Zero)
+            return false;
+
+        try
+        {
+            if (!MaaNativeInterop.PopulateStringListBuffer(listBuf, nextList))
+                return false;
+            return MaaNativeInterop.MaaResourceOverrideNext(res, nodeName, listBuf) != 0;
+        }
+        finally
+        {
+            MaaNativeInterop.MaaStringListBufferDestroy(listBuf);
+        }
+    }
+
+    public bool OverrideImage(string imageName, MaaBgrFrame image)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (string.IsNullOrWhiteSpace(imageName) || !NativeMaaActionContext.TryGetOpenCvMatType(image.Channels, out var matType))
+            return false;
+
+        var res = getResourceHandle();
+        if (res == nint.Zero)
+            return false;
+
+        var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
+        if (imgBuf == nint.Zero)
+            return false;
+
+        try
+        {
+            var packed = NativeMaaActionContext.PackContiguousPixels(image);
+            unsafe
+            {
+                fixed (byte* ptr = packed)
+                {
+                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, matType) == 0)
+                        return false;
+                }
+            }
+            return MaaNativeInterop.MaaResourceOverrideImage(res, imageName, imgBuf) != 0;
+        }
+        finally
+        {
+            MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+        }
+    }
+
+    public IReadOnlyList<string> GetNodeList()
+    {
+        var res = getResourceHandle();
+        if (res == nint.Zero)
+            return [];
+
+        var listBuf = MaaNativeInterop.MaaStringListBufferCreate();
+        if (listBuf == nint.Zero)
+            return [];
+
+        try
+        {
+            if (MaaNativeInterop.MaaResourceGetNodeList(res, listBuf) == 0)
+                return [];
+            return MaaNativeInterop.ReadStringListBuffer(listBuf);
+        }
+        finally
+        {
+            MaaNativeInterop.MaaStringListBufferDestroy(listBuf);
+        }
+    }
+
+    public string? GetNodeDataJson(string nodeName)
+    {
+        if (string.IsNullOrWhiteSpace(nodeName))
+            return null;
+        var res = getResourceHandle();
+        if (res == nint.Zero)
+            return null;
+
+        var strBuf = MaaNativeInterop.MaaStringBufferCreate();
+        if (strBuf == nint.Zero)
+            return null;
+
+        try
+        {
+            if (MaaNativeInterop.MaaResourceGetNodeData(res, nodeName, strBuf) == 0)
+                return null;
+            return MaaNativeInterop.ReadStringBuffer(strBuf);
+        }
+        finally
+        {
+            MaaNativeInterop.MaaStringBufferDestroy(strBuf);
+        }
+    }
+
+    public string? GetHash()
+    {
+        var res = getResourceHandle();
+        if (res == nint.Zero)
+            return null;
+
+        var strBuf = MaaNativeInterop.MaaStringBufferCreate();
+        if (strBuf == nint.Zero)
+            return null;
+
+        try
+        {
+            if (MaaNativeInterop.MaaResourceGetHash(res, strBuf) == 0)
+                return null;
+            var hash = MaaNativeInterop.ReadStringBuffer(strBuf);
+            return string.IsNullOrWhiteSpace(hash) ? null : hash.Trim();
+        }
+        finally
+        {
+            MaaNativeInterop.MaaStringBufferDestroy(strBuf);
+        }
     }
 }

@@ -34,6 +34,7 @@ public sealed class CounterAction : IMaaCustomAction
         if (shouldReset)
         {
             session.Counter = 1;
+            _sessions.Save(context.SessionKey);
             return true;
         }
 
@@ -48,6 +49,7 @@ public sealed class CounterAction : IMaaCustomAction
             if (ShouldStopConsumeAp(goalValue, effectiveConsumed, stageApCost))
             {
                 session.ResetBattleState();
+                _sessions.Save(context.SessionKey);
                 return false;
             }
         }
@@ -56,10 +58,12 @@ public sealed class CounterAction : IMaaCustomAction
         if (currentCount < target)
         {
             session.Counter = currentCount + 1;
+            _sessions.Save(context.SessionKey);
             return true;
         }
 
         session.ResetBattleState();
+        _sessions.Save(context.SessionKey);
         return false;
     }
 
