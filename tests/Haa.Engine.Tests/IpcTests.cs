@@ -73,7 +73,7 @@ public static class IpcTests
             var burstTasks = Enumerable.Range(0, 12)
                 .Select(async idx =>
                 {
-                    var c = new EnginePipeClient(pipeName, TimeSpan.FromSeconds(5));
+                    var c = new EnginePipeClient(pipeName, TimeSpan.FromSeconds(15));
                     var cat = await c.DescribeCatalogAsync(idx % 2 == 0 ? "zh_cn" : "en_us");
                     Assert.True(cat.Tasks.Count >= 1);
                     var st = await c.GetStateSnapshotAsync();

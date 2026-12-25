@@ -12,12 +12,13 @@ namespace Haa.Engine.Ipc;
 /// </summary>
 public sealed class EnginePipeServer : IAsyncDisposable
 {
+    private const int AcceptConcurrency = 4;
+
     private readonly EngineRuntime _runtime;
     private readonly string _pipeName;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentBag<Task> _connectionTasks = [];
-    private Task? _acceptLoopTask;
-    private NamedPipeServerStream? _initialListener;
+    private List<Task>? _acceptLoopTasks;
 
     public EnginePipeServer(EngineRuntime runtime, string? pipeName = null)
     {
@@ -31,13 +32,19 @@ public sealed class EnginePipeServer : IAsyncDisposable
 
     public void Start()
     {
-        if (_acceptLoopTask is not null)
+        if (_acceptLoopTasks is not null)
             return;
 
-        // Pre-allocate the very first listener synchronously before Start() returns,
-        // so clients can connect immediately without racing the background accept loop.
-        _initialListener = CreateListener();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_initialListener));
+        // Pre-allocate multiple concurrent listeners synchronously before Start() returns,
+        // so bursty concurrent clients immediately find listening pipe instances without
+        // accept gaps or ThreadPool starvation on low-core hosts.
+        var loops = new List<Task>(AcceptConcurrency);
+        for (var i = 0; i < AcceptConcurrency; i++)
+        {
+            var initial = CreateListener();
+            loops.Add(AcceptLoopAsync(initial));
+        }
+        _acceptLoopTasks = loops;
     }
 
     private NamedPipeServerStream CreateListener()
@@ -57,7 +64,7 @@ public sealed class EnginePipeServer : IAsyncDisposable
 
         try
         {
-            // Keep one pre-allocated standby instance ready while waiting on active.
+            // Keep one pre-allocated standby instance ready per accept slot.
             standby = CreateListener();
 
             while (!_cts.IsCancellationRequested)
@@ -295,11 +302,11 @@ public sealed class EnginePipeServer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _cts.Cancel();
-        if (_acceptLoopTask is not null)
+        if (_acceptLoopTasks is not null)
         {
             try
             {
-                await _acceptLoopTask.ConfigureAwait(false);
+                await Task.WhenAll(_acceptLoopTasks).ConfigureAwait(false);
             }
             catch
             {
