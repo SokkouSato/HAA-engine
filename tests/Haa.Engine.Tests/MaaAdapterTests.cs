@@ -1,9 +1,13 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haa.Cli;
 using Haa.Engine.Abstractions;
 using Haa.Engine.Maa;
+using Haa.Engine.NativeAgent;
+using Haa.Engine.NativeAgent.Actions;
 
 namespace Haa.Engine.Tests;
 
@@ -57,6 +61,8 @@ public static class MaaAdapterTests
         public event Action<MaaNativeEvent>? TaskerEvent;
         public List<(string Entry, string OverrideJson)> ExecutedTasks { get; } = [];
         public List<string> LoadedBundles { get; } = [];
+        public List<string> LifecycleTrace { get; } = [];
+        public string? LastRegisteredSessionKey { get; private set; }
         public string? LastAgentBinaryPath { get; private set; }
         public bool LastUseTcpAgent { get; private set; }
         public string? LastPreferredAgentId { get; private set; }
@@ -72,7 +78,15 @@ public static class MaaAdapterTests
 
         public void ConfigureGlobal(string logDir) { }
 
-        public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry) => registry.Count;
+        public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry)
+            => RegisterCustomHandlers(registry, null);
+
+        public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry, string? sessionKey)
+        {
+            LastRegisteredSessionKey = sessionKey;
+            LifecycleTrace.Add("RegisterCustomHandlers");
+            return registry.Count;
+        }
 
         public Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct)
         {
@@ -108,6 +122,7 @@ public static class MaaAdapterTests
 
         public string PrepareAgentClient(int timeoutMs, bool useTcp = true, string? preferredIdentifier = null)
         {
+            LifecycleTrace.Add("PrepareAgentClient");
             LastUseTcpAgent = useTcp;
             LastPreferredAgentId = preferredIdentifier;
             return useTcp ? "127.0.0.1:45678" : (preferredIdentifier ?? "haa-ipc-id");
@@ -115,6 +130,7 @@ public static class MaaAdapterTests
 
         public Task<bool> ConnectAgentAsync(TimeSpan timeout, CancellationToken ct)
         {
+            LifecycleTrace.Add("ConnectAgentAsync");
             IsAgentConnected = true;
             return Task.FromResult(true);
         }
@@ -596,7 +612,7 @@ public static class MaaAdapterTests
             // 2. Tasker not initialized -> MAA_TASKER_NOT_INITED + session disposed cleanly
             var uninitSession = new FakeMaaSession { IsTaskerInited = false };
             var uninitBackend = new MaaExecutionBackend(
-                options: new MaaBackendOptions(AssetsDirectory: assets, DisableAgent: true),
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
                 deviceProvider: onlineDevices,
                 sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), uninitSession),
                 adbPathResolver: () => @"C:\mock\adb.exe");
@@ -605,12 +621,12 @@ public static class MaaAdapterTests
             Assert.Equal("MAA_TASKER_NOT_INITED", rUninit.ReasonCode);
             Assert.Equal(1, uninitSession.DisposeCount);
 
-            // 3. Full happy path with DisableAgent=true completes cleanly and disposes handles
+            // 3. Full happy path with AgentMode=disabled completes cleanly and disposes handles
             var okSession = new FakeMaaSession();
             okSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
             var events = new List<EngineEvent>();
             var okBackend = new MaaExecutionBackend(
-                options: new MaaBackendOptions(AssetsDirectory: assets, DisableAgent: true),
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
                 deviceProvider: onlineDevices,
                 sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), okSession),
                 adbPathResolver: () => @"C:\mock\adb.exe");
@@ -698,5 +714,519 @@ public static class MaaAdapterTests
             Assert.Equal(0, blockedRes.InputsSent);
             Assert.False(blockedRes.ScreencapSucceeded);
         });
+
+        runner.Add("Haa.Engine.Maa: NativeMaaSessionAdapter ordered teardown, UnmanagedCallersOnly event sink, and two-phase binding", () =>
+        {
+            var registry = new MaaCustomHandlerRegistry();
+            registry.RegisterAction(new StubAction("Act1"));
+            registry.RegisterRecognition(new StubRecognizer("Reco1"));
+
+            var trace = new List<string>();
+            MaaNativeCustomHandlerBinding? binding = null;
+            binding = registry.AttachToResource(
+                resourceHandle: (nint)0x1001,
+                registerAction: (_, _, _, _) => true,
+                unregisterAction: (_, name) =>
+                {
+                    trace.Add($"UnregisterAction:{name}:pins={binding?.ActivePinCount}");
+                    return true;
+                },
+                registerRecognition: (_, _, _, _) => true,
+                unregisterRecognition: (_, name) =>
+                {
+                    trace.Add($"UnregisterRecognition:{name}:pins={binding?.ActivePinCount}");
+                    return true;
+                },
+                sessionKey: "intent-teardown-1");
+
+            Assert.Equal(2, binding.ActivePinCount);
+
+            NativeMaaSessionAdapter? adapter = null;
+            var ops = new NativeMaaSessionAdapter.NativeTeardownOps
+            {
+                TaskerPostStop = _ => trace.Add($"TaskerPostStop:pins={binding.ActivePinCount}:sinkPin={adapter!.HasAllocatedEventSinkPin}"),
+                TaskerRemoveSink = (_, _) => trace.Add($"TaskerRemoveSink:pins={binding.ActivePinCount}:sinkPin={adapter!.HasAllocatedEventSinkPin}"),
+                TaskerDestroy = _ => trace.Add($"TaskerDestroy:pins={binding.ActivePinCount}:sinkPin={adapter!.HasAllocatedEventSinkPin}"),
+                AgentDisconnect = _ => trace.Add("AgentDisconnect"),
+                AgentDestroy = _ => trace.Add("AgentDestroy"),
+                ControllerDestroy = _ => trace.Add("ControllerDestroy"),
+                ResourceDestroy = _ => trace.Add($"ResourceDestroy:pins={binding.ActivePinCount}")
+            };
+
+            adapter = new NativeMaaSessionAdapter(
+                resourceHandle: (nint)0x1001,
+                taskerHandle: (nint)0x2002,
+                controllerHandle: (nint)0x3003,
+                agentClientHandle: (nint)0x4004,
+                sinkId: 77,
+                customHandlerBinding: binding,
+                teardownOps: ops);
+
+            Assert.True(NativeMaaSessionAdapter.GetTaskerEventCallbackPointer() != nint.Zero);
+            Assert.True(adapter.HasAllocatedEventSinkPin);
+
+            // Dispatch event via static [UnmanagedCallersOnly] pointer and verify exception containment
+            var received = new List<MaaNativeEvent>();
+            adapter.TaskerEvent += e => received.Add(e);
+            adapter.TaskerEvent += _ => throw new InvalidOperationException("Subscriber boom");
+
+            var msgPtr = Marshal.StringToCoTaskMemUTF8("Task.Running");
+            var detailPtr = Marshal.StringToCoTaskMemUTF8("{\"node\":\"A\"}");
+            try
+            {
+                NativeMaaSessionAdapter.InvokeTaskerEventForTesting((nint)0x2002, msgPtr, detailPtr, adapter.EventSinkTransArg);
+                Assert.Equal(1, received.Count);
+                Assert.Equal("Task.Running", received[0].Message);
+                Assert.Equal("{\"node\":\"A\"}", received[0].DetailsJson);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(msgPtr);
+                Marshal.FreeCoTaskMem(detailPtr);
+            }
+
+            // Dispose and verify strict teardown order: Tasker -> Agent -> Controller -> Unregister -> Resource -> ReleasePins
+            adapter.Dispose();
+            // Idempotent second Dispose
+            adapter.Dispose();
+            binding.Dispose();
+
+            Assert.Equal(0, binding.ActivePinCount);
+            Assert.True(binding.IsDisposed);
+            Assert.False(adapter.HasAllocatedEventSinkPin);
+
+            var idxPostStop = trace.FindIndex(s => s.StartsWith("TaskerPostStop:", StringComparison.Ordinal));
+            var idxRemoveSink = trace.FindIndex(s => s.StartsWith("TaskerRemoveSink:", StringComparison.Ordinal));
+            var idxTaskerDestroy = trace.FindIndex(s => s.StartsWith("TaskerDestroy:", StringComparison.Ordinal));
+            var idxAgentDestroy = trace.FindIndex(s => s == "AgentDestroy");
+            var idxCtrlDestroy = trace.FindIndex(s => s == "ControllerDestroy");
+            var idxUnregAct = trace.FindIndex(s => s.StartsWith("UnregisterAction:Act1", StringComparison.Ordinal));
+            var idxResDestroy = trace.FindIndex(s => s.StartsWith("ResourceDestroy:", StringComparison.Ordinal));
+
+            Assert.True(idxPostStop >= 0 && idxRemoveSink > idxPostStop);
+            Assert.True(idxTaskerDestroy > idxRemoveSink);
+            Assert.True(idxAgentDestroy > idxTaskerDestroy);
+            Assert.True(idxCtrlDestroy > idxAgentDestroy);
+            Assert.True(idxUnregAct > idxCtrlDestroy);
+            Assert.True(idxResDestroy > idxUnregAct);
+            // Pins MUST still be alive through TaskerDestroy and ResourceDestroy (freed only after both complete)
+            Assert.Contains("pins=2", trace[idxTaskerDestroy]);
+            Assert.Contains("sinkPin=True", trace[idxTaskerDestroy]);
+            Assert.Contains("pins=2", trace[idxResDestroy]);
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: ForceStopAsync performs bounded drain before session.Dispose", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
+            var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
+
+            // 1. Stuck task that ignores cancellation still exits within bounded drain timeout
+            var stuckSession = new FakeMaaSession { IgnoreGracefulStop = true };
+            var backend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), stuckSession),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                forceStopDrainTimeout: TimeSpan.FromMilliseconds(200));
+
+            var execTask = backend.ExecuteAsync(new ExecutionContextInfo("intent-drain-1", commitment, ws.Root), CancellationToken.None);
+            await stuckSession.TaskStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var sw = Stopwatch.StartNew();
+            await backend.ForceStopAsync("intent-drain-1");
+            var res = await execTask.WaitAsync(TimeSpan.FromSeconds(5));
+            sw.Stop();
+
+            Assert.False(res.Succeeded);
+            Assert.True(res.Stopped);
+            Assert.Equal("FORCE_STOPPED", res.ReasonCode);
+            Assert.Equal(1, stuckSession.DisposeCount);
+            Assert.True(sw.ElapsedMilliseconds >= 150, $"Expected bounded drain wait >=150ms, got {sw.ElapsedMilliseconds}ms");
+            Assert.True(sw.ElapsedMilliseconds < 2500, $"Expected bounded drain wait <2500ms, got {sw.ElapsedMilliseconds}ms");
+        });
+
+        runner.Add("Haa.Engine.Maa: Wave 2-4 stop-aware SleepMs, 1/3/4-channel pixel packing, and context sub-interfaces", () =>
+        {
+            // 1. Stop-aware SleepWithStopCheck exits early when stopping flips to true
+            var stopping = false;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(50);
+                Volatile.Write(ref stopping, true);
+            });
+            var sw = Stopwatch.StartNew();
+            NativeMaaActionContext.SleepWithStopCheck(3000, () => Volatile.Read(ref stopping), pollIntervalMs: 15);
+            sw.Stop();
+            Assert.True(sw.ElapsedMilliseconds < 500, $"Expected early stop exit <500ms, got {sw.ElapsedMilliseconds}ms");
+
+            // 2. OpenCV mat type mapping for 1/3/4 channels and rejection of unsupported counts
+            Assert.True(NativeMaaActionContext.TryGetOpenCvMatType(1, out var t1) && t1 == NativeMaaActionContext.Cv8UC1);
+            Assert.True(NativeMaaActionContext.TryGetOpenCvMatType(3, out var t3) && t3 == NativeMaaActionContext.Cv8UC3);
+            Assert.True(NativeMaaActionContext.TryGetOpenCvMatType(4, out var t4) && t4 == NativeMaaActionContext.Cv8UC4);
+            Assert.False(NativeMaaActionContext.TryGetOpenCvMatType(0, out _));
+            Assert.False(NativeMaaActionContext.TryGetOpenCvMatType(2, out _));
+            Assert.False(NativeMaaActionContext.TryGetOpenCvMatType(5, out _));
+
+            // 3. Contiguous pixel packing for padded 1-ch, 3-ch, and 4-ch frames
+            foreach (var ch in new[] { 1, 3, 4 })
+            {
+                const int w = 2;
+                const int h = 2;
+                var rowBytes = w * ch;
+                var stride = rowBytes + 3; // padded
+                var raw = new byte[stride * h];
+                for (var y = 0; y < h; y++)
+                {
+                    for (var x = 0; x < rowBytes; x++)
+                        raw[y * stride + x] = (byte)(y * 10 + x + 1);
+                }
+                var frame = new MaaBgrFrame(raw, w, h, ch, stride);
+                var packed = NativeMaaActionContext.PackContiguousPixels(frame);
+                Assert.Equal(rowBytes * h, packed.Length);
+                Assert.Equal((byte)1, packed[0]);
+                Assert.Equal((byte)11, packed[rowBytes]);
+            }
+
+            // 4. IMaaActionContext default interface implementations forward Click/Touch to Controller
+            IMaaActionContext fakeCtx = new MinimalWave1ActionContext();
+            Assert.True(fakeCtx.Controller.Click(10, 20));
+            Assert.True(fakeCtx.Controller.TouchDown(0, 10, 20));
+            Assert.True(fakeCtx.Controller.TouchMove(0, 30, 40));
+            Assert.True(fakeCtx.Controller.TouchUp(0));
+            Assert.Equal(0, fakeCtx.Resource.GetNodeList().Count);
+            Assert.Null(fakeCtx.Clone());
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: zero-Python cutover, MISSING_NATIVE_HANDLERS, post-agent registration, and NativeAgentCatalog", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = Path.Combine(ws.Root, "assets");
+            var baseBundle = Path.Combine(assets, "resource", "base");
+            var pipelineDir = Path.Combine(baseBundle, "pipeline");
+            Directory.CreateDirectory(pipelineDir);
+            Directory.CreateDirectory(Path.Combine(assets, "data"));
+
+            File.WriteAllText(Path.Combine(assets, "interface.json"), """
+            {
+              "interface_version": 2,
+              "resource": [{ "name": "Official_CN", "path": ["resource/base"] }],
+              "task": [
+                { "name": "NativeOnly", "entry": "Flow.Start", "option": [] },
+                { "name": "MixedFlow", "entry": "Flow.Mixed", "option": [] }
+              ],
+              "option": {}
+            }
+            """);
+            File.WriteAllText(Path.Combine(assets, "data", "task_capabilities.json"), """{"schemaVersion":1,"tasks":{}}""");
+            File.WriteAllText(Path.Combine(pipelineDir, "flow.json"), """
+            {
+              "Flow.Start": {
+                "action": "Custom",
+                "custom_action": "Counter",
+                "next": ["[JumpBack]Flow.Step2"],
+                "interrupt": ["Flow.Interrupt"],
+                "on_error": ["Flow.Err"]
+              },
+              "Flow.Step2": {
+                "recognition": { "type": "Custom", "param": { "custom_recognition": "MyReco" } },
+                "next": ["Flow.Start"]
+              },
+              "Flow.Interrupt": {
+                "action": { "type": "Custom", "param": { "custom_action": "InfoShareAction" } }
+              },
+              "Flow.Err": {
+                "action": "DoNothing"
+              },
+              "Flow.Mixed": {
+                "action": "Custom",
+                "custom_action": "LegacyPythonAction",
+                "next": ["Flow.Start"]
+              }
+            }
+            """);
+
+            // Create agent/main.py WITHOUT any Python executable to prove zero-Python cutover skips Python discovery
+            var agentScript = Path.Combine(ws.Root, "agent", "main.py");
+            Directory.CreateDirectory(Path.GetDirectoryName(agentScript)!);
+            File.WriteAllText(agentScript, "# agent\n");
+
+            // Build multi-module NativeAgentCatalog (Wave 1 + custom Wave 2 recognizer module)
+            var catalog = new NativeAgentCatalog([new Wave1NativeHandlerModule(), new StubWave2Module()]);
+            var (waveMode, waveSelected) = catalog.ParseNativeHandlersMode("wave1,wave2");
+            Assert.True(waveSelected.Contains("Counter"));
+            Assert.True(waveSelected.Contains("MyReco"));
+
+            var fullRegistry = catalog.CreateRegistry(ws.Root, "auto");
+            Assert.True(fullRegistry.TryGetAction("Counter", out _));
+            Assert.True(fullRegistry.TryGetRecognition("MyReco", out _));
+
+            var diag = catalog.BuildDiagnosticCheck(fullRegistry, "auto", ws.Root);
+            Assert.Equal("ok", diag.Status);
+            Assert.Contains("recognizers=1", diag.Message);
+            Assert.Contains("modules=wave1,wave2", diag.Message);
+            Assert.Contains("recognizers=MyReco", diag.Detail ?? "");
+
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var nativeCommit = previewSvc.Preview(new RunDraft(
+                Tasks: [new TaskDraft("Flow.Start")],
+                Budget: new RunBudget(MaxSpentAp: 0, MaxRuns: 1, AllowPremium: false),
+                DeviceId: "127.0.0.1:16384")).Commitment!;
+            var mixedCommit = previewSvc.Preview(new RunDraft(
+                Tasks: [new TaskDraft("Flow.Mixed")],
+                Budget: new RunBudget(MaxSpentAp: 0, MaxRuns: 1, AllowPremium: false),
+                DeviceId: "127.0.0.1:16384")).Commitment!;
+
+            // 1. Auto mode with complete native coverage skips Python completely even though agent/main.py exists
+            var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
+            var nativeSession = new FakeMaaSession();
+            nativeSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+            var launcher = new FakeAgentLauncher(new FakeAgentProcess());
+            var events = new List<EngineEvent>();
+            var nativeBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    AssetsDirectory: assets,
+                    AgentScriptPath: agentScript,
+                    PythonExecutable: Path.Combine(ws.Root, "nonexistent_python.exe"),
+                    AgentMode: "auto"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), nativeSession),
+                agentLauncher: launcher,
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                customHandlers: fullRegistry);
+
+            var rNative = await nativeBackend.ExecuteAsync(new ExecutionContextInfo("intent-zero-py", nativeCommit, ws.Root, e => events.Add(e)), CancellationToken.None);
+            Assert.True(rNative.Succeeded, rNative.Message);
+            Assert.Null(launcher.CapturedEnv);
+            Assert.True(events.Any(e => e.ReasonCode == "ZERO_PYTHON_CUTOVER"));
+            Assert.Equal("intent-zero-py", nativeSession.LastRegisteredSessionKey);
+
+            // 2. Disabled (--no-agent) mode fails preflight with MISSING_NATIVE_HANDLERS when LegacyPythonAction is absent
+            var disabledBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), new FakeMaaSession()),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                customHandlers: fullRegistry);
+            var rMissing = await disabledBackend.ExecuteAsync(new ExecutionContextInfo("intent-missing", mixedCommit, ws.Root), CancellationToken.None);
+            Assert.False(rMissing.Succeeded);
+            Assert.Equal("MISSING_NATIVE_HANDLERS", rMissing.ReasonCode);
+            Assert.Contains("LegacyPythonAction", rMissing.Message);
+
+            // 3. Coexistence mode: RegisterCustomHandlers executes AFTER ConnectAgentAsync
+            var fakePy = Path.Combine(ws.Root, "python.exe");
+            File.WriteAllText(fakePy, "");
+            var coexSession = new FakeMaaSession();
+            coexSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+            var coexLauncher = new FakeAgentLauncher(new FakeAgentProcess());
+            var coexBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    AssetsDirectory: assets,
+                    AgentScriptPath: agentScript,
+                    PythonExecutable: fakePy,
+                    AgentMode: "auto"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), coexSession),
+                agentLauncher: coexLauncher,
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                customHandlers: fullRegistry);
+            var rCoex = await coexBackend.ExecuteAsync(new ExecutionContextInfo("intent-coex-1", mixedCommit, ws.Root), CancellationToken.None);
+            Assert.True(rCoex.Succeeded, rCoex.Message);
+            var idxPrep = coexSession.LifecycleTrace.IndexOf("PrepareAgentClient");
+            var idxConn = coexSession.LifecycleTrace.IndexOf("ConnectAgentAsync");
+            var idxReg = coexSession.LifecycleTrace.IndexOf("RegisterCustomHandlers");
+            Assert.True(idxPrep >= 0 && idxConn > idxPrep && idxReg > idxConn,
+                $"Expected PrepareAgentClient -> ConnectAgentAsync -> RegisterCustomHandlers, got: {string.Join(" -> ", coexSession.LifecycleTrace)}");
+            Assert.True(coexLauncher.CapturedEnv is not null && coexLauncher.CapturedEnv.ContainsKey("HAA_AGENT_SKIP_HANDLERS"));
+            Assert.True(coexLauncher.CapturedEnv!.ContainsKey("HAA_SESSION_STATE_PATH"));
+
+            // 4. Verify `haa --help` documents --no-agent and --agent-mode
+            var prevOut = Console.Out;
+            try
+            {
+                using var sw = new StringWriter();
+                Console.SetOut(sw);
+                var code = await Haa.Cli.Program.Main(["--help"]);
+                Assert.Equal(0, code);
+                var helpText = sw.ToString();
+                Assert.Contains("--no-agent", helpText);
+                Assert.Contains("--agent-mode", helpText);
+            }
+            finally
+            {
+                Console.SetOut(prevOut);
+            }
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: run-scoped HAA_SESSION_STATE_PATH cross-process Python sync, isolation, and teardown cleanup", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var sessionStore = new NativeSessionStore();
+            var run1Key = "intent-session-run-1";
+            var run1Path = MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, run1Key);
+            sessionStore.BeginRun(run1Key, run1Path);
+            Assert.True(File.Exists(run1Path));
+
+            var infoAction = new InfoShareAction(sessionStore);
+            var counterAction = new CounterAction(sessionStore);
+            var ctx1 = new MinimalWave1ActionContext { SessionKey = run1Key };
+
+            // Native InfoShareAction writes combat flags + consume_ap goal -> persisted atomically to run1Path
+            Assert.True(infoAction.Run(ctx1, new MaaActionParam(
+                1, "InfoNode", InfoShareAction.HandlerName,
+                """{"combat_set":true,"current_lang":"en_us","challenge_goal_mode":"consume_ap","challenge_goal_value":40}""",
+                0, default)));
+
+            // Cross-process Python reader/writer via HAA_SESSION_STATE_PATH
+            var pyExe = MaaExecutionBackend.ResolvePythonExecutable(ws.Root);
+            if (!string.IsNullOrWhiteSpace(pyExe))
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = pyExe,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                psi.Environment["HAA_SESSION_STATE_PATH"] = run1Path;
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add("""
+import json, os, tempfile
+p = os.environ["HAA_SESSION_STATE_PATH"]
+with open(p, "r", encoding="utf-8") as f:
+    data = json.load(f)
+assert data["combat_set"] is True, data
+assert data["current_lang"] == "en_us", data
+data["consumed_ap"] = 40
+data["completed_runs"] = 2
+data["stage_ap_cost"] = 20
+tmp = p + ".py.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f)
+os.replace(tmp, p)
+""");
+                using var proc = Process.Start(psi)!;
+                var stderr = await proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync();
+                Assert.Equal(0, proc.ExitCode, $"Python session sync failed: {stderr}");
+            }
+            else
+            {
+                // Fallback if python is unavailable: simulate external atomic file update
+                var obj = JsonNode.Parse(File.ReadAllText(run1Path, Encoding.UTF8))!.AsObject();
+                Assert.True(obj["combat_set"]!.GetValue<bool>());
+                obj["consumed_ap"] = 40;
+                obj["completed_runs"] = 2;
+                obj["stage_ap_cost"] = 20;
+                File.WriteAllText(run1Path, obj.ToJsonString());
+            }
+
+            // CounterAction reads updated AP spend from shared session file and stops at consume_ap limit (40 >= 40)
+            var shouldContinue = counterAction.Run(ctx1, new MaaActionParam(
+                2, "CountNode", CounterAction.HandlerName,
+                """{"challenge_goal_mode":"consume_ap","challenge_goal_value":40}""",
+                0, default));
+            Assert.False(shouldContinue);
+
+            // Teardown clears in-memory session and removes ephemeral file
+            sessionStore.EndRun(run1Key);
+            Assert.Equal(0, sessionStore.ActiveSessionCount);
+            Assert.False(File.Exists(run1Path));
+
+            // Sequential run receives clean isolated state
+            var run2Key = "intent-session-run-2";
+            var run2Path = MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, run2Key);
+            sessionStore.BeginRun(run2Key, run2Path);
+            var s2 = sessionStore.GetOrCreate(run2Key);
+            Assert.False(s2.CombatSet);
+            Assert.Equal(0, s2.ConsumedAp);
+            sessionStore.EndRun(run2Key);
+            Assert.False(File.Exists(run2Path));
+
+            // Verify MaaExecutionBackend cleans up sessionStore and session file on both success and failure
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
+            var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
+
+            var okSession = new FakeMaaSession();
+            okSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+            var backend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), okSession),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                sessionLifecycle: sessionStore);
+
+            var rOk = await backend.ExecuteAsync(new ExecutionContextInfo("intent-clean-ok", commitment, ws.Root), CancellationToken.None);
+            Assert.True(rOk.Succeeded, rOk.Message);
+            Assert.Equal(0, sessionStore.ActiveSessionCount);
+            Assert.False(File.Exists(MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, "intent-clean-ok")));
+
+            var failSession = new FakeMaaSession { FailResourceLoad = true };
+            var failBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), failSession),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                sessionLifecycle: sessionStore);
+            var rFail = await failBackend.ExecuteAsync(new ExecutionContextInfo("intent-clean-fail", commitment, ws.Root), CancellationToken.None);
+            Assert.False(rFail.Succeeded);
+            Assert.Equal(0, sessionStore.ActiveSessionCount);
+            Assert.False(File.Exists(MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, "intent-clean-fail")));
+        });
+    }
+
+    private sealed class StubAction(string name) : IMaaCustomAction
+    {
+        public string Name { get; } = name;
+        public bool Run(IMaaActionContext context, MaaActionParam param) => true;
+    }
+
+    private sealed class StubRecognizer(string name) : IMaaCustomRecognizer
+    {
+        public string Name { get; } = name;
+        public MaaRecognitionResult Analyze(IMaaActionContext context, MaaRecognitionParam param)
+            => new(true, new MaaRect(0, 0, 10, 10), "{}");
+    }
+
+    private sealed class StubWave2Module : INativeHandlerModule
+    {
+        public string ModuleId => "wave2";
+        public string Wave => "wave2";
+        public IReadOnlyList<NativeHandlerDescriptor> Handlers { get; } =
+        [
+            new("MyReco", NativeHandlerKind.Recognizer, "wave2")
+        ];
+
+        public bool TryRegister(string handlerName, MaaCustomHandlerRegistry registry, NativeHandlerRegistrationContext context)
+        {
+            if (string.Equals(handlerName, "MyReco", StringComparison.Ordinal))
+            {
+                registry.RegisterRecognition(new StubRecognizer("MyReco"));
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private sealed class MinimalWave1ActionContext : IMaaActionContext
+    {
+        public string SessionKey { get; set; } = "minimal-session";
+        public bool IsStopping { get; set; }
+        public bool RunTask(string entry, string pipelineOverrideJson = "{}") => true;
+        public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}") => null;
+        public bool RunAction(string entry, MaaRect box, string recoDetail = "", string pipelineOverrideJson = "{}") => true;
+        public string? GetNodeDataJson(string nodeName) => null;
+        public MaaBgrFrame? GetCachedImage() => null;
+        public MaaBgrFrame? CaptureScreen() => null;
+        public bool Click(int x, int y, int contact = 0, int pressure = 1) => true;
+        public bool TouchDown(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchMove(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchUp(int contact) => true;
+        public MaaRecognitionDetail? GetRecognitionDetail(long recoId) => null;
+        public void SleepMs(int milliseconds) { }
     }
 }

@@ -14,4 +14,7 @@
     <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
     <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Haa.Engine.Tests" />
+  </ItemGroup>
 </Project>

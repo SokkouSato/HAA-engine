@@ -66,9 +66,13 @@ public sealed class CliEngineClient : IAsyncDisposable
     {
         var fullRoot = Path.GetFullPath(rootDirectory);
         var normalizedBackend = NormalizeBackendMode(backendMode);
-        var (normalizedNativeMode, _) = Wave1NativeAgentRegistration.ParseNativeHandlersMode(maaOptions?.NativeHandlersMode);
-        var nativeRegistry = Wave1NativeAgentRegistration.CreateRegistry(fullRoot, normalizedNativeMode);
-        var nativeDiagCheck = Wave1NativeAgentRegistration.BuildDiagnosticCheck(nativeRegistry, normalizedNativeMode, fullRoot);
+        var (normalizedNativeMode, _) = NativeAgentCatalog.Default.ParseNativeHandlersMode(maaOptions?.NativeHandlersMode);
+        var sessionStore = new NativeSessionStore();
+        var nativeRegistry = NativeAgentCatalog.Default.CreateRegistry(
+            fullRoot,
+            normalizedNativeMode,
+            new NativeAgentOptions(SessionStore: sessionStore));
+        var nativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(nativeRegistry, normalizedNativeMode, fullRoot);
 
         if (string.Equals(normalizedBackend, "maa", StringComparison.Ordinal))
         {
@@ -79,6 +83,7 @@ public sealed class CliEngineClient : IAsyncDisposable
             var resolvedMaaOptions = (maaOptions ?? new MaaBackendOptions()) with
             {
                 AssetsDirectory = maaOptions?.AssetsDirectory ?? effectiveAssets,
+                AgentMode = MaaBackendOptions.NormalizeAgentMode(maaOptions?.AgentMode),
                 NativeHandlersMode = normalizedNativeMode
             };
 
@@ -87,7 +92,8 @@ public sealed class CliEngineClient : IAsyncDisposable
             var maaBackend = new MaaExecutionBackend(
                 options: resolvedMaaOptions,
                 deviceProvider: adbDevices,
-                customHandlers: nativeRegistry);
+                customHandlers: nativeRegistry,
+                sessionLifecycle: sessionStore);
 
             return new EngineRuntime(
                 fullRoot,

@@ -55,6 +55,7 @@ public sealed class InfoShareAction : IMaaCustomAction
             ApplyTypedField(session, key, node);
         }
 
+        _sessions.Save(context.SessionKey);
         return true;
     }
 

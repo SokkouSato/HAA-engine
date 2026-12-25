@@ -79,13 +79,6 @@ public static class MaaAdbInputMethods
     public const ulong Default = All & ~EmulatorExtras;
 }
 
-[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-public delegate void MaaEventCallback(
-    nint handle,
-    nint messageUtf8,
-    nint detailsJsonUtf8,
-    nint transArg);
-
 public sealed record MaaRuntimeProbeResult(
     bool Found,
     string? RuntimeDirectory,
@@ -425,6 +418,40 @@ public static partial class MaaNativeInterop
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaStringBufferSet(nint handle, string str);
 
+    // ---- StringListBuffer ----
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaStringListBufferCreate();
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial void MaaStringListBufferDestroy(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaStringListBufferIsEmpty(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaStringListBufferClear(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nuint MaaStringListBufferSize(nint handle);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaStringListBufferAt(nint handle, nuint index);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaStringListBufferAppend(nint handle, nint valueStringBuffer);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaStringListBufferRemove(nint handle, nuint index);
+
     // ---- ImageBuffer ----
 
     [LibraryImport(FrameworkDll)]
@@ -557,6 +584,46 @@ public static partial class MaaNativeInterop
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial long MaaControllerPostTouchUp(nint ctrl, int contact);
 
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostSwipe(nint ctrl, int x1, int y1, int x2, int y2, int duration);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostClickKey(nint ctrl, int keycode);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostInputText(nint ctrl, string text);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostStartApp(nint ctrl, string intent);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostStopApp(nint ctrl, string intent);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostKeyDown(nint ctrl, int keycode);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostKeyUp(nint ctrl, int keycode);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostScroll(nint ctrl, int dx, int dy);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial long MaaControllerPostShell(nint ctrl, string cmd, long timeout);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaControllerGetShellOutput(nint ctrl, nint outStringBuffer);
+
     // ---- Resource ----
 
     [LibraryImport(FrameworkDll)]
@@ -623,6 +690,30 @@ public static partial class MaaNativeInterop
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial byte MaaResourceClearCustomAction(nint res);
 
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceOverridePipeline(nint res, string pipelineOverrideJson);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceOverrideNext(nint res, string nodeName, nint nextListBuffer);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceOverrideImage(nint res, string imageName, nint imageBuffer);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceGetNodeData(nint res, string nodeName, nint outStringBuffer);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceGetHash(nint res, nint outStringBuffer);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaResourceGetNodeList(nint res, nint outStringListBuffer);
+
     // ---- Context ----
 
     [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
@@ -657,6 +748,22 @@ public static partial class MaaNativeInterop
     [LibraryImport(FrameworkDll)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     public static partial nint MaaContextGetTasker(nint context);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaContextOverridePipeline(nint context, string pipelineOverrideJson);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaContextOverrideNext(nint context, string nodeName, nint nextListBuffer);
+
+    [LibraryImport(FrameworkDll, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial byte MaaContextOverrideImage(nint context, string imageName, nint imageBuffer);
+
+    [LibraryImport(FrameworkDll)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    public static partial nint MaaContextClone(nint context);
 
     // ---- Tasker ----
 
@@ -864,4 +971,54 @@ public static partial class MaaNativeInterop
 
     public static bool WriteRect(nint rectHandle, MaaRect rect)
         => rectHandle != nint.Zero && MaaRectSet(rectHandle, rect.X, rect.Y, rect.Width, rect.Height) != 0;
+
+    public static IReadOnlyList<string> ReadStringListBuffer(nint listHandle)
+    {
+        if (listHandle == nint.Zero || MaaStringListBufferIsEmpty(listHandle) != 0)
+            return [];
+
+        var size = MaaStringListBufferSize(listHandle);
+        if (size == 0)
+            return [];
+
+        var count = checked((int)size);
+        var items = new List<string>(count);
+        for (nuint i = 0; i < size; i++)
+        {
+            var strBuf = MaaStringListBufferAt(listHandle, i);
+            if (strBuf != nint.Zero)
+                items.Add(ReadStringBuffer(strBuf));
+        }
+        return items;
+    }
+
+    public static bool PopulateStringListBuffer(nint listHandle, IReadOnlyList<string> values)
+    {
+        if (listHandle == nint.Zero)
+            return false;
+
+        MaaStringListBufferClear(listHandle);
+        if (values.Count == 0)
+            return true;
+
+        var itemBuf = MaaStringBufferCreate();
+        if (itemBuf == nint.Zero)
+            return false;
+
+        try
+        {
+            foreach (var value in values)
+            {
+                if (MaaStringBufferSet(itemBuf, value ?? "") == 0)
+                    return false;
+                if (MaaStringListBufferAppend(listHandle, itemBuf) == 0)
+                    return false;
+            }
+            return true;
+        }
+        finally
+        {
+            MaaStringBufferDestroy(itemBuf);
+        }
+    }
 }
