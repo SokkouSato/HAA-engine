@@ -20,6 +20,28 @@ public sealed record PermissionPolicy(
         AllowConfigWrite: false,
         AllowScreen: false);
 
+    /// <summary>
+    /// Resolves effective permission gates from CLI arguments.
+    /// Explicit --read-only ALWAYS overrides --allow-run, --allow-config-write, and --allow-screen.
+    /// </summary>
+    public static PermissionPolicy FromCliArgs(IReadOnlyList<string> args)
+    {
+        var readOnly = HasFlag(args, "--read-only");
+        if (readOnly)
+            return ReadOnly;
+
+        return new PermissionPolicy(
+            AllowRun: HasFlag(args, "--allow-run"),
+            AllowConfigWrite: HasFlag(args, "--allow-config-write"),
+            AllowScreen: HasFlag(args, "--allow-screen"));
+    }
+
+    public static bool HasExplicitReadOnly(IReadOnlyList<string> args)
+        => HasFlag(args, "--read-only");
+
+    private static bool HasFlag(IReadOnlyList<string> args, string flag)
+        => args.Any(a => string.Equals(a, flag, StringComparison.OrdinalIgnoreCase));
+
     private static readonly HashSet<string> PermanentlyForbiddenKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "authkey",
@@ -63,7 +85,8 @@ public sealed record PermissionPolicy(
             "haa_state_snapshot" or
             "haa_device_discover" or
             "haa_run_preview" or
-            "haa_events_read" => (true, null, null),
+            "haa_events_read" or
+            "haa_inventory_query" => (true, null, null),
 
             "haa_device_capture_screen" => AllowScreen
                 ? (true, null, null)

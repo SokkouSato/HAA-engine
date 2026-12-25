@@ -178,6 +178,8 @@ public sealed class EnginePipeServer : IAsyncDisposable
 
                 "inventory.import" => HandleInventoryImport(req.Params),
 
+                "inventory.query" => HandleInventoryQuery(req.Params),
+
                 _ => null
             };
 
@@ -264,6 +266,15 @@ public sealed class EnginePipeServer : IAsyncDisposable
         var snap = RequireParams(p, EngineIpcJsonContext.Default.InventorySnapshotV1);
         var res = _runtime.Inventory.Import(snap);
         return ToNode(res, EngineIpcJsonContext.Default.InventoryImportResult);
+    }
+
+    private JsonNode HandleInventoryQuery(JsonElement? p)
+    {
+        var req = p.HasValue && p.Value.ValueKind == JsonValueKind.Object
+            ? p.Value.Deserialize(EngineIpcJsonContext.Default.InventoryQueryRequest) ?? new InventoryQueryRequest()
+            : new InventoryQueryRequest();
+        var res = _runtime.Inventory.Query(req);
+        return ToNode(res, EngineIpcJsonContext.Default.InventoryQueryResult);
     }
 
     private static T RequireParams<T>(JsonElement? p, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)

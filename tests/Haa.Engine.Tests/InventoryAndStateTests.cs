@@ -232,5 +232,105 @@ public static class InventoryAndStateTests
             Assert.True(space.Characters.ContainsKey("100101"));
             Assert.True(space.ArCards.ContainsKey("200201"));
         });
+
+        runner.Add("InventoryStore.Query: filters by playerSpaceId, itemId, nameContains, category, minQuantity, cardId, arId, includes, and limit", () =>
+        {
+            using var ws = new TempWorkspace();
+            var store = new InventoryStore(ws.Root);
+            var now = new DateTimeOffset(2026, 12, 25, 12, 0, 0, TimeSpan.Zero);
+
+            store.Import(new InventorySnapshotV1(
+                SchemaVersion: 1,
+                EventId: "evt-q-1",
+                CapturedAtUtc: now.AddMinutes(-2),
+                Source: "haa-mitm-reader",
+                PlayerSpaceId: "space-a",
+                Scope: "full",
+                Resources: new Dictionary<string, InventoryResourceValue?>
+                {
+                    ["ap"] = new(90, 120, now.AddMinutes(-2)),
+                    ["coin"] = new(500000, null, now.AddMinutes(-2))
+                },
+                Items: new Dictionary<string, InventoryItemEntry>
+                {
+                    ["1001"] = new(15, "Fire Seed", "material", now.AddMinutes(-2)),
+                    ["1002"] = new(3, "Water Seed", "material", now.AddMinutes(-2)),
+                    ["2001"] = new(2, "Lil Salomon Ticket", "ticket", now.AddMinutes(-2))
+                },
+                Characters:
+                [
+                    new InventoryCharacterEntry("100101", 70, 3, 100, now.AddMinutes(-2)),
+                    new InventoryCharacterEntry("100102", 50, 1, 80, now.AddMinutes(-2))
+                ],
+                ArCards:
+                [
+                    new InventoryArCardEntry("200201", 50, 2, now.AddMinutes(-2))
+                ]), now);
+
+            store.Import(new InventorySnapshotV1(
+                SchemaVersion: 1,
+                EventId: "evt-q-2",
+                CapturedAtUtc: now.AddMinutes(-1),
+                Source: "haa-mitm-reader",
+                PlayerSpaceId: "space-b",
+                Scope: "full",
+                Items: new Dictionary<string, InventoryItemEntry>
+                {
+                    ["1001"] = new(99, "Fire Seed", "material", now.AddMinutes(-1))
+                }), now);
+
+            // 1. Filter by playerSpaceId + nameContains (case-insensitive) + minQuantity + include toggles
+            var q1 = store.Query(new InventoryQueryRequest(
+                PlayerSpaceId: "space-a",
+                NameContains: "seed",
+                Category: "MATERIAL",
+                MinQuantity: 10,
+                IncludeResources: false,
+                IncludeItems: true,
+                IncludeCharacters: false,
+                IncludeArCards: false));
+            Assert.True(q1.Ok);
+            Assert.Equal(1, q1.TotalSpacesMatched);
+            Assert.Equal(0, q1.ReturnedResourceCount);
+            Assert.Equal(1, q1.ReturnedItemCount);
+            Assert.Equal("1001", q1.Spaces[0].Items[0].ItemId);
+            Assert.Equal(15, q1.Spaces[0].Items[0].Quantity);
+
+            // 2. Filter by cardId and arId
+            var q2 = store.Query(new InventoryQueryRequest(
+                PlayerSpaceId: "space-a",
+                CardId: "100101",
+                ArId: "200201",
+                IncludeResources: false,
+                IncludeItems: false,
+                IncludeCharacters: true,
+                IncludeArCards: true));
+            Assert.True(q2.Ok);
+            Assert.Equal(1, q2.ReturnedCharacterCount);
+            Assert.Equal("100101", q2.Spaces[0].Characters[0].CardId);
+            Assert.Equal(1, q2.ReturnedArCardCount);
+            Assert.Equal("200201", q2.Spaces[0].ArCards[0].ArId);
+
+            // 3. Filter by itemId across all spaces
+            var q3 = store.Query(new InventoryQueryRequest(
+                ItemId: "1001",
+                IncludeResources: false,
+                IncludeCharacters: false,
+                IncludeArCards: false));
+            Assert.True(q3.Ok);
+            Assert.Equal(2, q3.TotalSpacesMatched);
+            Assert.Equal(2, q3.ReturnedItemCount);
+
+            // 4. Limit and truncation
+            var qTrunc = store.Query(new InventoryQueryRequest(PlayerSpaceId: "space-a", Limit: 2));
+            Assert.True(qTrunc.Ok);
+            Assert.True(qTrunc.Truncated);
+            Assert.Equal(2, qTrunc.ReturnedResourceCount + qTrunc.ReturnedItemCount + qTrunc.ReturnedCharacterCount + qTrunc.ReturnedArCardCount);
+
+            // 5. Negative minQuantity rejected
+            var qBad = store.Query(new InventoryQueryRequest(MinQuantity: -1));
+            Assert.False(qBad.Ok);
+            Assert.Equal("INVALID_QUERY_FILTER", qBad.ErrorCode);
+        });
     }
 }

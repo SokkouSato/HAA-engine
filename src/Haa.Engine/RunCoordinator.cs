@@ -329,7 +329,16 @@ public sealed class RunCoordinator : IAsyncDisposable
         {
             _ledger.TryMarkRunning(intentId, DateTimeOffset.UtcNow);
 
-            var ctx = new ExecutionContextInfo(intentId, dispatched.Commitment, _rootDirectory);
+            var ctx = new ExecutionContextInfo(
+                intentId,
+                dispatched.Commitment,
+                _rootDirectory,
+                EmitEvent: evt => _ledger.AppendStageEvent(
+                    evt.IntentId,
+                    evt.EventType,
+                    evt.ReasonCode,
+                    evt.Message,
+                    evt.OccurredAtUtc));
             BackendExecutionResult result;
             try
             {

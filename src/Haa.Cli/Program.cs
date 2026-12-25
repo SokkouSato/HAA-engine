@@ -3,6 +3,7 @@ using System.Text.Json;
 using Haa.Engine;
 using Haa.Engine.Abstractions;
 using Haa.Engine.Ipc;
+using Haa.Engine.Maa;
 
 namespace Haa.Cli;
 
@@ -58,22 +59,22 @@ public static class Program
         var assets = GetOption(args, "--assets");
         var pipeName = GetOption(args, "--pipe");
         var demoDevices = HasFlag(args, "--demo-devices");
+        var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var maaOptions = ReadMaaOptions(args, assets);
 
-        DeviceService? devices = demoDevices
-            ? new DeviceService(
-            [
-                new DeviceInfo("emu-1", "MuMu-1", "adb", true, "1280x720", "home_screen"),
-                new DeviceInfo("emu-auth", "MuMu-Auth", "adb", true, "1280x720", "account_transfer_authkey")
-            ])
-            : null;
-
-        await using var runtime = new EngineRuntime(root, assets, deviceProvider: devices);
+        await using var runtime = CliEngineClient.CreateRuntime(
+            rootDirectory: root,
+            assetsDirectory: assets,
+            includeDemoDevices: demoDevices,
+            backendMode: backendMode,
+            maaOptions: maaOptions);
         await using var server = new EnginePipeServer(runtime, pipeName);
         server.Start();
 
         Console.WriteLine($"READY {server.PipeName}");
         Console.Out.Flush();
-        Console.Error.WriteLine($"[haa-serve] Listening on pipe '{server.PipeName}' (root='{runtime.RootDirectory}').");
+        Console.Error.WriteLine(
+            $"[haa-serve] Listening on pipe '{server.PipeName}' (root='{runtime.RootDirectory}', backend='{backendMode}').");
 
         using var stopCts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
@@ -102,21 +103,23 @@ public static class Program
         var pipeName = GetOption(args, "--pipe");
         var standaloneOnly = HasFlag(args, "--standalone");
         var demoDevices = HasFlag(args, "--demo-devices");
+        var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var maaOptions = ReadMaaOptions(args, assets);
 
-        var policy = new PermissionPolicy(
-            AllowRun: HasFlag(args, "--allow-run"),
-            AllowConfigWrite: HasFlag(args, "--allow-config-write"),
-            AllowScreen: HasFlag(args, "--allow-screen"));
+        // Explicit --read-only ALWAYS overrides --allow-run / --allow-config-write / --allow-screen.
+        var policy = PermissionPolicy.FromCliArgs(args);
 
         await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
             rootDirectory: root,
             assetsDirectory: assets,
             pipeName: pipeName,
             preferPipe: !standaloneOnly,
-            includeDemoDevices: demoDevices);
+            includeDemoDevices: demoDevices,
+            backendMode: backendMode,
+            maaOptions: maaOptions);
 
         Console.Error.WriteLine(
-            $"[haa-mcp] Ready (mode={client.TransportMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
+            $"[haa-mcp] Ready (mode={client.TransportMode}, backend={backendMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
 
         var server = new McpServer(client, policy, Console.Error);
         await server.RunAsync(Console.In, Console.Out);
@@ -169,15 +172,37 @@ public static class Program
 
     private static async Task<int> RunSubmitAsync(string[] args)
     {
+        if (PermissionPolicy.HasExplicitReadOnly(args))
+        {
+            var denied = new RunSubmitResult(
+                Ok: false,
+                ErrorCode: "PERMISSION_DENIED",
+                Message: "Command 'haa submit' is blocked by explicit --read-only flag (overrides --allow-run).",
+                IntentId: null,
+                State: null,
+                IdempotentReplay: false,
+                ContentDigest: null,
+                CreatedAtUtc: null);
+            Console.WriteLine(JsonSerializer.Serialize(denied, EngineJsonContext.Default.RunSubmitResult));
+            return 2;
+        }
+
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
         var assets = GetOption(args, "--assets");
         var pipe = GetOption(args, "--pipe");
         var digest = GetOption(args, "--digest");
         var key = GetOption(args, "--key");
+        var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var maaOptions = ReadMaaOptions(args, assets);
         if (string.IsNullOrWhiteSpace(digest) || string.IsNullOrWhiteSpace(key))
             return Fail("--digest <sha256> and --key <idempotencyKey> are required.");
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
+            rootDirectory: root,
+            assetsDirectory: assets,
+            pipeName: pipe,
+            backendMode: backendMode,
+            maaOptions: maaOptions);
         var res = await client.SubmitAsync(new RunSubmitRequest(digest, key, "cli"));
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.RunSubmitResult));
         return res.Ok ? 0 : 2;
@@ -185,6 +210,19 @@ public static class Program
 
     private static async Task<int> RunCancelAsync(string[] args)
     {
+        if (PermissionPolicy.HasExplicitReadOnly(args))
+        {
+            var denied = new RunCancelResult(
+                Ok: false,
+                ErrorCode: "PERMISSION_DENIED",
+                Message: "Command 'haa cancel' is blocked by explicit --read-only flag (overrides --allow-run).",
+                IntentId: GetOption(args, "--intent"),
+                State: null,
+                ForceRequested: HasFlag(args, "--force"));
+            Console.WriteLine(JsonSerializer.Serialize(denied, EngineJsonContext.Default.RunCancelResult));
+            return 2;
+        }
+
         var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
         var assets = GetOption(args, "--assets");
         var pipe = GetOption(args, "--pipe");
@@ -216,14 +254,46 @@ public static class Program
 
     private static async Task<int> RunInventoryAsync(string[] args)
     {
-        if (args.Length == 0 || !string.Equals(args[0], "import", StringComparison.OrdinalIgnoreCase))
-            return Fail("Usage: haa inventory import --root <dir> --file <snapshot.json>");
+        if (args.Length == 0)
+            return Fail("Usage: haa inventory <import|query> [options]");
 
+        var sub = args[0].Trim().ToLowerInvariant();
         var rest = args.Skip(1).ToArray();
-        var root = GetOption(rest, "--root") ?? Environment.CurrentDirectory;
-        var assets = GetOption(rest, "--assets");
-        var pipe = GetOption(rest, "--pipe");
-        var file = GetOption(rest, "--file");
+
+        return sub switch
+        {
+            "import" => await RunInventoryImportAsync(rest),
+            "query" => await RunInventoryQueryAsync(rest),
+            _ => Fail("Usage: haa inventory <import|query> [options]")
+        };
+    }
+
+    private static async Task<int> RunInventoryImportAsync(string[] args)
+    {
+        if (PermissionPolicy.HasExplicitReadOnly(args))
+        {
+            var denied = new InventoryImportResult(
+                Ok: false,
+                ErrorCode: "PERMISSION_DENIED",
+                Message: "Command 'haa inventory import' is blocked by explicit --read-only flag (overrides --allow-config-write).",
+                EventId: null,
+                PlayerSpaceId: null,
+                Scope: null,
+                Duplicate: false,
+                AppliedCount: 0,
+                SkippedStaleCount: 0,
+                PrunedCount: 0,
+                TotalItems: 0,
+                TotalCharacters: 0,
+                TotalArCards: 0);
+            Console.WriteLine(JsonSerializer.Serialize(denied, EngineJsonContext.Default.InventoryImportResult));
+            return 2;
+        }
+
+        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var assets = GetOption(args, "--assets");
+        var pipe = GetOption(args, "--pipe");
+        var file = GetOption(args, "--file");
         if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
             return Fail("--file <snapshot.json> is required.");
 
@@ -235,6 +305,82 @@ public static class Program
         var res = await client.ImportInventoryAsync(snap);
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.InventoryImportResult));
         return res.Ok ? 0 : 2;
+    }
+
+    private static async Task<int> RunInventoryQueryAsync(string[] args)
+    {
+        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var assets = GetOption(args, "--assets");
+        var pipe = GetOption(args, "--pipe");
+
+        var playerSpaceId = GetOption(args, "--player-space") ?? GetOption(args, "--space");
+        var itemId = GetOption(args, "--item-id");
+        var nameContains = GetOption(args, "--name-contains");
+        var category = GetOption(args, "--category");
+        var cardId = GetOption(args, "--card-id");
+        var arId = GetOption(args, "--ar-id");
+
+        int? minQuantity = null;
+        var minQtyRaw = GetOption(args, "--min-quantity");
+        if (!string.IsNullOrWhiteSpace(minQtyRaw))
+        {
+            if (!int.TryParse(minQtyRaw, out var parsedMin))
+                return Fail($"Invalid --min-quantity value '{minQtyRaw}'.");
+            minQuantity = parsedMin;
+        }
+
+        var limit = 200;
+        var limitRaw = GetOption(args, "--limit");
+        if (!string.IsNullOrWhiteSpace(limitRaw))
+        {
+            if (!int.TryParse(limitRaw, out var parsedLimit))
+                return Fail($"Invalid --limit value '{limitRaw}'.");
+            limit = parsedLimit;
+        }
+
+        var includeResources = ResolveBoolOption(args, "--include-resources", "--no-resources", defaultValue: true);
+        var includeItems = ResolveBoolOption(args, "--include-items", "--no-items", defaultValue: true);
+        var includeCharacters = ResolveBoolOption(args, "--include-characters", "--no-characters", defaultValue: true);
+        var includeArCards = ResolveBoolOption(args, "--include-ar-cards", "--no-ar-cards", defaultValue: true);
+
+        var req = new InventoryQueryRequest(
+            PlayerSpaceId: playerSpaceId,
+            ItemId: itemId,
+            NameContains: nameContains,
+            Category: category,
+            MinQuantity: minQuantity,
+            CardId: cardId,
+            ArId: arId,
+            IncludeResources: includeResources,
+            IncludeItems: includeItems,
+            IncludeCharacters: includeCharacters,
+            IncludeArCards: includeArCards,
+            Limit: limit);
+
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        var res = await client.QueryInventoryAsync(req);
+        Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.InventoryQueryResult));
+        return res.Ok ? 0 : 2;
+    }
+
+    private static MaaBackendOptions ReadMaaOptions(string[] args, string? assets)
+    {
+        return new MaaBackendOptions(
+            MaaRuntimeDirectory: GetOption(args, "--maa-dir"),
+            AssetsDirectory: assets,
+            AdbPath: GetOption(args, "--adb-path"),
+            PythonExecutable: GetOption(args, "--python-exe"),
+            AgentScriptPath: GetOption(args, "--agent-script"));
+    }
+
+    private static bool ResolveBoolOption(string[] args, string includeFlag, string noFlag, bool defaultValue)
+    {
+        if (HasFlag(args, noFlag))
+            return false;
+        var raw = GetOption(args, includeFlag);
+        if (!string.IsNullOrWhiteSpace(raw) && bool.TryParse(raw, out var parsed))
+            return parsed;
+        return defaultValue;
     }
 
     private static string? GetOption(string[] args, string name)
@@ -264,15 +410,16 @@ public static class Program
             haa - HAA-engine CLI and stdio MCP server
 
             Commands:
-              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--demo-devices]
-              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--adb-path <path>] [--maa-dir <dir>] [--demo-devices]
+              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
               haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>]
               haa state [--root <dir>] [--assets <dir>]
               haa preview --root <dir> [--assets <dir>] --draft <file.json>
-              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey>
+              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--backend dry-run|maa]
               haa cancel --root <dir> [--assets <dir>] --intent <intentId> [--force]
               haa events --root <dir> [--assets <dir>] [--after <seq>] [--limit <n>] [--intent <id>]
               haa inventory import --root <dir> --file <haa.inventory.v1.json>
+              haa inventory query --root <dir> [--player-space <id>] [--item-id <id>] [--name-contains <text>] [--category <cat>] [--min-quantity <n>] [--card-id <id>] [--ar-id <id>] [--no-resources] [--no-items] [--no-characters] [--no-ar-cards] [--limit <n>]
               haa version
             """);
     }

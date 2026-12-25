@@ -56,6 +56,19 @@ public static class IpcTests
             Assert.True(importRes.Ok, importRes.Message);
             Assert.Equal(1200, importRes.TotalItems);
 
+            // 1b. Query imported inventory via IPC `inventory.query`
+            var queryRes = await client.QueryInventoryAsync(new InventoryQueryRequest(
+                PlayerSpaceId: "ipc-space",
+                NameContains: "0042",
+                MinQuantity: 40,
+                IncludeResources: false,
+                IncludeCharacters: false,
+                IncludeArCards: false,
+                Limit: 50));
+            Assert.True(queryRes.Ok, queryRes.Message);
+            Assert.Equal(1, queryRes.ReturnedItemCount);
+            Assert.Equal("item_large_0042", queryRes.Spaces[0].Items[0].ItemId);
+
             // 2. 12 concurrent clients hitting the pipe simultaneously (zero accept gap verification)
             var burstTasks = Enumerable.Range(0, 12)
                 .Select(async idx =>

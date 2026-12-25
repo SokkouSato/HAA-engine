@@ -21,6 +21,29 @@ public sealed class FlexibleStringIdConverter : JsonConverter<string>
         => writer.WriteStringValue(value);
 }
 
+public sealed class FlexibleNullableStringIdConverter : JsonConverter<string?>
+{
+    public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        return reader.TokenType switch
+        {
+            JsonTokenType.Null => null,
+            JsonTokenType.String => reader.GetString(),
+            JsonTokenType.Number when reader.TryGetInt64(out var l) => l.ToString(CultureInfo.InvariantCulture),
+            JsonTokenType.Number => reader.GetDouble().ToString(CultureInfo.InvariantCulture),
+            _ => throw new JsonException($"Expected null, string, or integer ID, got {reader.TokenType}.")
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, string? value, JsonSerializerOptions options)
+    {
+        if (value is null)
+            writer.WriteNullValue();
+        else
+            writer.WriteStringValue(value);
+    }
+}
+
 public sealed class InventoryResourceValueConverter : JsonConverter<InventoryResourceValue?>
 {
     public override InventoryResourceValue? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
@@ -201,3 +224,71 @@ public sealed record InventorySpaceSummary(
 public sealed record InventorySummary(
     IReadOnlyList<InventorySpaceSummary> PlayerSpaces,
     int TotalEventsApplied);
+
+public sealed record InventoryQueryRequest(
+    string? PlayerSpaceId = null,
+    [property: JsonConverter(typeof(FlexibleNullableStringIdConverter))] string? ItemId = null,
+    string? NameContains = null,
+    string? Category = null,
+    int? MinQuantity = null,
+    [property: JsonConverter(typeof(FlexibleNullableStringIdConverter))] string? CardId = null,
+    [property: JsonConverter(typeof(FlexibleNullableStringIdConverter))] string? ArId = null,
+    bool IncludeResources = true,
+    bool IncludeItems = true,
+    bool IncludeCharacters = true,
+    bool IncludeArCards = true,
+    int Limit = 200);
+
+public sealed record InventoryQueriedResource(
+    string Key,
+    long Value,
+    long? UpperLimit,
+    DateTimeOffset ObservedAtUtc,
+    string Source,
+    string EventId);
+
+public sealed record InventoryQueriedItem(
+    string ItemId,
+    int Quantity,
+    string? Name,
+    string? Category,
+    DateTimeOffset ObservedAtUtc,
+    string Source,
+    string EventId);
+
+public sealed record InventoryQueriedCharacter(
+    string CardId,
+    int? Level,
+    int? LimitBreak,
+    int? SkillLevel,
+    DateTimeOffset ObservedAtUtc,
+    string Source,
+    string EventId);
+
+public sealed record InventoryQueriedArCard(
+    string ArId,
+    int? Level,
+    int? LimitBreak,
+    DateTimeOffset ObservedAtUtc,
+    string Source,
+    string EventId);
+
+public sealed record InventoryQuerySpaceResult(
+    string PlayerSpaceId,
+    DateTimeOffset? LastCapturedAtUtc,
+    IReadOnlyList<InventoryQueriedResource> Resources,
+    IReadOnlyList<InventoryQueriedItem> Items,
+    IReadOnlyList<InventoryQueriedCharacter> Characters,
+    IReadOnlyList<InventoryQueriedArCard> ArCards);
+
+public sealed record InventoryQueryResult(
+    bool Ok,
+    string? ErrorCode,
+    string? Message,
+    int TotalSpacesMatched,
+    int ReturnedResourceCount,
+    int ReturnedItemCount,
+    int ReturnedCharacterCount,
+    int ReturnedArCardCount,
+    bool Truncated,
+    IReadOnlyList<InventoryQuerySpaceResult> Spaces);

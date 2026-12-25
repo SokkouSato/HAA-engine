@@ -123,6 +123,14 @@ public sealed class EnginePipeClient
             EngineIpcJsonContext.Default.InventoryImportResult,
             ct);
 
+    public Task<InventoryQueryResult> QueryInventoryAsync(InventoryQueryRequest request, CancellationToken ct = default)
+        => CallAsync(
+            "inventory.query",
+            request,
+            EngineIpcJsonContext.Default.InventoryQueryRequest,
+            EngineIpcJsonContext.Default.InventoryQueryResult,
+            ct);
+
     public async Task<TResult> CallAsync<TParams, TResult>(
         string method,
         TParams? parameters,

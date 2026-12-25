@@ -296,6 +296,7 @@ public sealed class McpServer
                 "haa_run_cancel" => await CallRunCancelAsync(idNode, arguments, ct).ConfigureAwait(false),
                 "haa_events_read" => await CallEventsReadAsync(idNode, arguments, ct).ConfigureAwait(false),
                 "haa_inventory_import" => await CallInventoryImportAsync(idNode, arguments, ct).ConfigureAwait(false),
+                "haa_inventory_query" => await CallInventoryQueryAsync(idNode, arguments, ct).ConfigureAwait(false),
                 _ => BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
                 {
                     ["ok"] = false,
@@ -441,6 +442,16 @@ public sealed class McpServer
 
         var res = await _engine.ImportInventoryAsync(snap, ct).ConfigureAwait(false);
         var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.InventoryImportResult)!.AsObject();
+        return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
+    }
+
+    private async Task<JsonObject> CallInventoryQueryAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
+    {
+        var req = JsonSerializer.Deserialize(args.ToJsonString(WireJsonOptions), EngineJsonContext.Default.InventoryQueryRequest)
+            ?? new InventoryQueryRequest();
+
+        var res = await _engine.QueryInventoryAsync(req, ct).ConfigureAwait(false);
+        var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.InventoryQueryResult)!.AsObject();
         return BuildResultResponse(idNode, BuildToolResult(!res.Ok, node));
     }
 
@@ -612,6 +623,34 @@ public sealed class McpServer
                 },
                 outputSchema: BuildGenericObjectOutputSchema("ok"),
                 readOnly: false,
+                destructive: false,
+                idempotent: true),
+
+            BuildToolDef(
+                name: "haa_inventory_query",
+                description: "Query stored haa.inventory.v1 resources, items, characters, and AR cards with fine-grained filters (read-only).",
+                inputSchema: new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["playerSpaceId"] = new JsonObject { ["type"] = "string" },
+                        ["itemId"] = new JsonObject { ["type"] = "string" },
+                        ["nameContains"] = new JsonObject { ["type"] = "string" },
+                        ["category"] = new JsonObject { ["type"] = "string" },
+                        ["minQuantity"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
+                        ["cardId"] = new JsonObject { ["type"] = "string" },
+                        ["arId"] = new JsonObject { ["type"] = "string" },
+                        ["includeResources"] = new JsonObject { ["type"] = "boolean" },
+                        ["includeItems"] = new JsonObject { ["type"] = "boolean" },
+                        ["includeCharacters"] = new JsonObject { ["type"] = "boolean" },
+                        ["includeArCards"] = new JsonObject { ["type"] = "boolean" },
+                        ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 2000 }
+                    },
+                    ["additionalProperties"] = false
+                },
+                outputSchema: BuildGenericObjectOutputSchema("ok", "totalSpacesMatched", "spaces", "truncated"),
+                readOnly: true,
                 destructive: false,
                 idempotent: true)
         );

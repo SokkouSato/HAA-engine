@@ -248,6 +248,17 @@ def validate_matrix(matrix_path: Path, repo_root: Path) -> list[str]:
                 f"Project {proj} forbids external PackageReference(s), found: {', '.join(actual_pkgs)}"
             )
 
+    # Also verify test projects (if present) contain zero external PackageReference items.
+    tests_dir = repo_root / "tests"
+    if tests_dir.is_dir():
+        for test_proj in sorted(tests_dir.rglob("*.csproj")):
+            _, test_pkgs = parse_csproj(test_proj, repo_root)
+            if test_pkgs:
+                rel = _norm_rel(test_proj, repo_root)
+                errors.append(
+                    f"Test project {rel} forbids external PackageReference(s), found: {', '.join(test_pkgs)}"
+                )
+
     return errors
 
 

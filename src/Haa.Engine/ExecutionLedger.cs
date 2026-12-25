@@ -216,6 +216,27 @@ public sealed class ExecutionLedger
         }
     }
 
+    public RunEventRecord? AppendStageEvent(
+        string intentId,
+        string eventType,
+        string reasonCode,
+        string message,
+        DateTimeOffset occurredAtUtc)
+    {
+        lock (_lock)
+        {
+            var idx = FindIntentIndexLocked(intentId);
+            if (idx < 0)
+                return null;
+
+            var current = _doc.Intents[idx];
+            var evtType = string.IsNullOrWhiteSpace(eventType) ? "run.stage" : eventType.Trim();
+            var reason = string.IsNullOrWhiteSpace(reasonCode) ? "STAGE_EVENT" : reasonCode.Trim();
+            AppendEventLocked(intentId, evtType, current.State, reason, message ?? "", occurredAtUtc);
+            return _events[^1];
+        }
+    }
+
     public RunIntentRecord? CompleteTerminal(
         string intentId,
         RunState terminalState,

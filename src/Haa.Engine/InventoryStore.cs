@@ -273,6 +273,190 @@ public sealed class InventoryStore
         }
     }
 
+    public InventoryQueryResult Query(InventoryQueryRequest? request = null)
+    {
+        var req = request ?? new InventoryQueryRequest();
+        if (req.MinQuantity is < 0)
+        {
+            return new InventoryQueryResult(
+                Ok: false,
+                ErrorCode: "INVALID_QUERY_FILTER",
+                Message: "minQuantity must be >= 0.",
+                TotalSpacesMatched: 0,
+                ReturnedResourceCount: 0,
+                ReturnedItemCount: 0,
+                ReturnedCharacterCount: 0,
+                ReturnedArCardCount: 0,
+                Truncated: false,
+                Spaces: []);
+        }
+
+        var limit = req.Limit <= 0 ? 200 : Math.Clamp(req.Limit, 1, 2000);
+        var playerSpaceFilter = string.IsNullOrWhiteSpace(req.PlayerSpaceId) ? null : req.PlayerSpaceId.Trim();
+        var itemIdFilter = string.IsNullOrWhiteSpace(req.ItemId) ? null : req.ItemId.Trim();
+        var nameContainsFilter = string.IsNullOrWhiteSpace(req.NameContains) ? null : req.NameContains.Trim();
+        var categoryFilter = string.IsNullOrWhiteSpace(req.Category) ? null : req.Category.Trim();
+        var cardIdFilter = string.IsNullOrWhiteSpace(req.CardId) ? null : req.CardId.Trim();
+        var arIdFilter = string.IsNullOrWhiteSpace(req.ArId) ? null : req.ArId.Trim();
+
+        lock (_lock)
+        {
+            IEnumerable<InventoryPlayerSpaceDocument> candidateSpaces = _doc.Spaces.Values
+                .OrderBy(s => s.PlayerSpaceId, StringComparer.Ordinal);
+
+            if (playerSpaceFilter is not null)
+            {
+                candidateSpaces = candidateSpaces.Where(s =>
+                    string.Equals(s.PlayerSpaceId, playerSpaceFilter, StringComparison.Ordinal));
+            }
+
+            var matchedSpaces = candidateSpaces.ToList();
+            var spaceResults = new List<InventoryQuerySpaceResult>(matchedSpaces.Count);
+
+            var remaining = limit;
+            var truncated = false;
+            var totalResources = 0;
+            var totalItems = 0;
+            var totalChars = 0;
+            var totalAr = 0;
+
+            foreach (var space in matchedSpaces)
+            {
+                var resources = new List<InventoryQueriedResource>();
+                if (req.IncludeResources)
+                {
+                    foreach (var (key, fact) in space.Resources.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    {
+                        if (remaining <= 0)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        resources.Add(new InventoryQueriedResource(
+                            Key: key,
+                            Value: fact.Value.Value,
+                            UpperLimit: fact.Value.UpperLimit,
+                            ObservedAtUtc: fact.ObservedAtUtc,
+                            Source: fact.Source,
+                            EventId: fact.EventId));
+                        remaining--;
+                        totalResources++;
+                    }
+                }
+
+                var items = new List<InventoryQueriedItem>();
+                if (req.IncludeItems)
+                {
+                    foreach (var (itemId, fact) in space.Items.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    {
+                        if (itemIdFilter is not null && !string.Equals(itemId, itemIdFilter, StringComparison.Ordinal))
+                            continue;
+                        if (nameContainsFilter is not null &&
+                            (string.IsNullOrEmpty(fact.Value.Name) ||
+                             !fact.Value.Name.Contains(nameContainsFilter, StringComparison.OrdinalIgnoreCase)))
+                            continue;
+                        if (categoryFilter is not null &&
+                            !string.Equals(fact.Value.Category, categoryFilter, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (req.MinQuantity.HasValue && fact.Value.Quantity < req.MinQuantity.Value)
+                            continue;
+
+                        if (remaining <= 0)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        items.Add(new InventoryQueriedItem(
+                            ItemId: itemId,
+                            Quantity: fact.Value.Quantity,
+                            Name: fact.Value.Name,
+                            Category: fact.Value.Category,
+                            ObservedAtUtc: fact.ObservedAtUtc,
+                            Source: fact.Source,
+                            EventId: fact.EventId));
+                        remaining--;
+                        totalItems++;
+                    }
+                }
+
+                var characters = new List<InventoryQueriedCharacter>();
+                if (req.IncludeCharacters)
+                {
+                    foreach (var (cardId, fact) in space.Characters.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    {
+                        if (cardIdFilter is not null && !string.Equals(cardId, cardIdFilter, StringComparison.Ordinal))
+                            continue;
+
+                        if (remaining <= 0)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        characters.Add(new InventoryQueriedCharacter(
+                            CardId: cardId,
+                            Level: fact.Value.Level,
+                            LimitBreak: fact.Value.LimitBreak,
+                            SkillLevel: fact.Value.SkillLevel,
+                            ObservedAtUtc: fact.ObservedAtUtc,
+                            Source: fact.Source,
+                            EventId: fact.EventId));
+                        remaining--;
+                        totalChars++;
+                    }
+                }
+
+                var arCards = new List<InventoryQueriedArCard>();
+                if (req.IncludeArCards)
+                {
+                    foreach (var (arId, fact) in space.ArCards.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    {
+                        if (arIdFilter is not null && !string.Equals(arId, arIdFilter, StringComparison.Ordinal))
+                            continue;
+
+                        if (remaining <= 0)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        arCards.Add(new InventoryQueriedArCard(
+                            ArId: arId,
+                            Level: fact.Value.Level,
+                            LimitBreak: fact.Value.LimitBreak,
+                            ObservedAtUtc: fact.ObservedAtUtc,
+                            Source: fact.Source,
+                            EventId: fact.EventId));
+                        remaining--;
+                        totalAr++;
+                    }
+                }
+
+                spaceResults.Add(new InventoryQuerySpaceResult(
+                    PlayerSpaceId: space.PlayerSpaceId,
+                    LastCapturedAtUtc: space.LastCapturedAtUtc,
+                    Resources: resources,
+                    Items: items,
+                    Characters: characters,
+                    ArCards: arCards));
+            }
+
+            return new InventoryQueryResult(
+                Ok: true,
+                ErrorCode: null,
+                Message: $"Queried {matchedSpaces.Count} player space(s).",
+                TotalSpacesMatched: matchedSpaces.Count,
+                ReturnedResourceCount: totalResources,
+                ReturnedItemCount: totalItems,
+                ReturnedCharacterCount: totalChars,
+                ReturnedArCardCount: totalAr,
+                Truncated: truncated,
+                Spaces: spaceResults);
+        }
+    }
+
     private static bool ShouldApply<T>(
         Dictionary<string, StoredInventoryFact<T>> table,
         string key,

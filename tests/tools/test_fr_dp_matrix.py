@@ -118,3 +118,39 @@ def test_rejects_undeclared_csproj_reference_and_external_package() -> None:
         errors = gate.validate_matrix(matrix_path, tmp_path)
         assert any("undeclared/forbidden ProjectReference" in e for e in errors)
         assert any("forbids external PackageReference" in e for e in errors)
+
+
+def test_rejects_external_package_in_test_project() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_frdp_tests_") as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "src" / "Abs").mkdir(parents=True)
+        (tmp_path / "tests" / "MyTests").mkdir(parents=True)
+        (tmp_path / "src" / "Abs" / "Abs.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+        (tmp_path / "tests" / "MyTests" / "MyTests.csproj").write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+            '<PackageReference Include="xunit" Version="2.9.0" />'
+            "</ItemGroup></Project>",
+            encoding="utf-8",
+        )
+        matrix = {
+            "schema_version": 1,
+            "diagonal": "implicit",
+            "layer_order": ["abstractions"],
+            "items": [
+                {
+                    "id": "abs_mod",
+                    "kind": "core",
+                    "layer": "abstractions",
+                    "project": "src/Abs/Abs.csproj",
+                    "allow_external_packages": False,
+                    "fr": "FR-1",
+                    "dp": "DP-1",
+                    "depends_on": [],
+                }
+            ],
+        }
+        matrix_path = tmp_path / "matrix.json"
+        matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+
+        errors = gate.validate_matrix(matrix_path, tmp_path)
+        assert any("Test project tests/MyTests/MyTests.csproj forbids external PackageReference" in e for e in errors)

@@ -14,5 +14,6 @@
     <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
     <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
     <ProjectReference Include="..\Haa.Engine.Ipc\Haa.Engine.Ipc.csproj" />
+    <ProjectReference Include="..\Haa.Engine.Maa\Haa.Engine.Maa.csproj" />
   </ItemGroup>
 </Project>

@@ -1,6 +1,7 @@
 using Haa.Engine;
 using Haa.Engine.Abstractions;
 using Haa.Engine.Ipc;
+using Haa.Engine.Maa;
 
 namespace Haa.Cli;
 
@@ -33,6 +34,8 @@ public sealed class CliEngineClient : IAsyncDisposable
         string? pipeName = null,
         bool preferPipe = true,
         bool includeDemoDevices = false,
+        string backendMode = "dry-run",
+        MaaBackendOptions? maaOptions = null,
         CancellationToken cancellationToken = default)
     {
         var fullRoot = Path.GetFullPath(rootDirectory);
@@ -49,6 +52,40 @@ public sealed class CliEngineClient : IAsyncDisposable
             }
         }
 
+        var runtime = CreateRuntime(fullRoot, assetsDirectory, includeDemoDevices, backendMode, maaOptions);
+        return new CliEngineClient(runtime, ownsRuntime: true, pipeClient: null);
+    }
+
+    public static EngineRuntime CreateRuntime(
+        string rootDirectory,
+        string? assetsDirectory = null,
+        bool includeDemoDevices = false,
+        string backendMode = "dry-run",
+        MaaBackendOptions? maaOptions = null)
+    {
+        var fullRoot = Path.GetFullPath(rootDirectory);
+        var normalizedBackend = NormalizeBackendMode(backendMode);
+
+        if (string.Equals(normalizedBackend, "maa", StringComparison.Ordinal))
+        {
+            var effectiveAssets = string.IsNullOrWhiteSpace(assetsDirectory)
+                ? Path.Combine(fullRoot, "assets")
+                : Path.GetFullPath(assetsDirectory);
+
+            var resolvedMaaOptions = (maaOptions ?? new MaaBackendOptions()) with
+            {
+                AssetsDirectory = maaOptions?.AssetsDirectory ?? effectiveAssets
+            };
+
+            var adbDevices = new AdbDeviceProvider(new AdbDeviceProviderOptions(
+                ConfiguredAdbPath: resolvedMaaOptions.AdbPath));
+            var maaBackend = new MaaExecutionBackend(
+                options: resolvedMaaOptions,
+                deviceProvider: adbDevices);
+
+            return new EngineRuntime(fullRoot, effectiveAssets, backend: maaBackend, deviceProvider: adbDevices);
+        }
+
         DeviceService? deviceService = null;
         if (includeDemoDevices)
         {
@@ -59,8 +96,15 @@ public sealed class CliEngineClient : IAsyncDisposable
             ]);
         }
 
-        var runtime = new EngineRuntime(fullRoot, assetsDirectory, deviceProvider: deviceService);
-        return new CliEngineClient(runtime, ownsRuntime: true, pipeClient: null);
+        return new EngineRuntime(fullRoot, assetsDirectory, deviceProvider: deviceService);
+    }
+
+    public static string NormalizeBackendMode(string? raw)
+    {
+        var mode = string.IsNullOrWhiteSpace(raw) ? "dry-run" : raw.Trim().ToLowerInvariant();
+        if (mode is "dry-run" or "maa")
+            return mode;
+        throw new ArgumentException($"Unsupported --backend '{raw}'. Expected 'dry-run' or 'maa'.", nameof(raw));
     }
 
     public Task<CatalogDescribeResult> DescribeCatalogAsync(string languageCode = "zh_cn", CancellationToken ct = default)
@@ -107,6 +151,11 @@ public sealed class CliEngineClient : IAsyncDisposable
         => _pipeClient is not null
             ? _pipeClient.ImportInventoryAsync(snapshot, ct)
             : Task.FromResult(_localRuntime!.Inventory.Import(snapshot));
+
+    public Task<InventoryQueryResult> QueryInventoryAsync(InventoryQueryRequest request, CancellationToken ct = default)
+        => _pipeClient is not null
+            ? _pipeClient.QueryInventoryAsync(request, ct)
+            : Task.FromResult(_localRuntime!.Inventory.Query(request));
 
     public async ValueTask DisposeAsync()
     {

@@ -95,7 +95,8 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     init_res = await session.initialize()
                     tools_res = await session.list_tools()
                     tool_names = [t.name for t in tools_res.tools]
-                    assert len(tool_names) == 9, f"Expected 9 tools, got {tool_names}"
+                    assert len(tool_names) == 10, f"Expected 10 tools, got {tool_names}"
+                    assert "haa_inventory_query" in tool_names
 
                     async def call(name: str, **kwargs):
                         res = await session.call_tool(name, arguments=kwargs)
@@ -226,12 +227,37 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     assert not inv2.isError
                     assert inv2.structuredContent["duplicate"]
 
+                    # 5b. Fine-grained read-only inventory query via haa_inventory_query
+                    inv_q = await call(
+                        "haa_inventory_query",
+                        playerSpaceId="p1",
+                        nameContains="seed",
+                        category="mat",
+                        minQuantity=5,
+                        cardId="c_100",
+                        arId="ar_10",
+                        includeResources=True,
+                        includeItems=True,
+                        includeCharacters=True,
+                        includeArCards=True,
+                        limit=50,
+                    )
+                    assert not inv_q.isError
+                    inv_q_data = inv_q.structuredContent
+                    assert inv_q_data["ok"] is True
+                    assert inv_q_data["totalSpacesMatched"] == 1
+                    assert inv_q_data["returnedResourceCount"] == 1
+                    assert inv_q_data["returnedItemCount"] == 1
+                    assert inv_q_data["returnedCharacterCount"] == 1
+                    assert inv_q_data["returnedArCardCount"] == 1
+                    assert inv_q_data["spaces"][0]["items"][0]["itemId"] == "item_1"
+
                     # 6. State snapshot reflects inventory + recent run
                     state_res = await call("haa_state_snapshot")
                     assert not state_res.isError
                     assert state_res.structuredContent["inventory"]["totalEventsApplied"] == 1
 
-            # Session 2: Standalone read-only default mode verifies permission negative gates
+            # Session 2: Standalone --read-only precedence over --allow-* flags + negative gates
             params_ro = StdioServerParameters(
                 command=dotnet_exe,
                 args=[
@@ -242,6 +268,9 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     "--assets",
                     str(assets_dir),
                     "--standalone",
+                    "--allow-run",
+                    "--allow-config-write",
+                    "--allow-screen",
                     "--read-only",
                 ],
                 cwd=str(repo_root),
@@ -256,12 +285,28 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                     assert ro_sub.isError
                     assert ro_sub.structuredContent["errorCode"] == "PERMISSION_DENIED"
 
+                    ro_imp = await ro_session.call_tool(
+                        "haa_inventory_import",
+                        arguments={"snapshot": inv_snap},
+                    )
+                    assert ro_imp.isError
+                    assert ro_imp.structuredContent["errorCode"] == "PERMISSION_DENIED"
+
                     ro_scr = await ro_session.call_tool(
                         "haa_device_capture_screen",
                         arguments={"deviceId": "emu-1"},
                     )
                     assert ro_scr.isError
                     assert ro_scr.structuredContent["errorCode"] == "PERMISSION_DENIED"
+
+                    # haa_inventory_query MUST succeed in --read-only mode
+                    ro_qry = await ro_session.call_tool(
+                        "haa_inventory_query",
+                        arguments={"playerSpaceId": "p1", "itemId": "item_1"},
+                    )
+                    assert not ro_qry.isError
+                    assert ro_qry.structuredContent["ok"] is True
+                    assert ro_qry.structuredContent["returnedItemCount"] == 1
 
                     ro_forbidden = await ro_session.call_tool(
                         "haa_run_preview",
@@ -284,7 +329,8 @@ async def run_e2e(repo_root: Path, dotnet_exe: str, assets_dir: Path) -> dict:
                 "intentId": intent_id,
                 "terminalState": receipt["terminalState"],
                 "eventCount": len(events_seen),
-                "readOnlyNegativeGatesPassed": True,
+                "inventoryQueryMatchedItems": inv_q_data["returnedItemCount"],
+                "readOnlyPrecedenceAndNegativeGatesPassed": True,
             }
         finally:
             host_proc.terminate()

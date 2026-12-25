@@ -23,13 +23,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify FR-DP strict lower-triangular matrix and csproj references
+      - name: Install pytest for architecture gate tests
+        run: python -m pip install --upgrade pytest
+
+      - name: Verify FR-DP strict lower-triangular matrix, csproj references, and zero external NuGet packages
         run: |
           python tools/check_fr_dp_matrix.py
           python -m pytest tests/tools/test_fr_dp_matrix.py
 
-      - name: Build solution
-        run: dotnet build Haa.Engine.sln -c Release
+      - name: Build solution (Release, warnings as errors)
+        run: dotnet build Haa.Engine.sln -c Release -warnaserror
 
       - name: Run Haa.Engine.Tests
         run: dotnet run --project tests/Haa.Engine.Tests/Haa.Engine.Tests.csproj -c Release --no-build

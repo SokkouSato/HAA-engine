@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Haa.Engine.Maa</RootNamespace>
+    <AssemblyName>Haa.Engine.Maa</AssemblyName>
+    <Version>0.1.0</Version>
+    <Description>HAA-engine MaaFramework and ADB execution/device adapter (zero external NuGet dependencies)</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
+    <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
+  </ItemGroup>
+</Project>

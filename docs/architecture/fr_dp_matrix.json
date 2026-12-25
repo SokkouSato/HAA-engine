@@ -71,17 +71,31 @@
       ]
     },
     {
+      "id": "maa_adapter",
+      "kind": "adapter",
+      "layer": "adapter",
+      "project": "src/Haa.Engine.Maa/Haa.Engine.Maa.csproj",
+      "allow_external_packages": false,
+      "fr": "FR-6 Real MaaFramework native P/Invoke execution backend, Job-Object agent lifecycle, and ADB device provider",
+      "dp": "DP-6 MaaExecutionBackend, MaaNativeInterop, WindowsJobObject, AdbDeviceProvider (Haa.Engine.Maa)",
+      "depends_on": [
+        "engine_abstractions",
+        "execution_kernel"
+      ]
+    },
+    {
       "id": "cli_mcp_host",
       "kind": "tool",
       "layer": "cli",
       "project": "src/Haa.Cli/Haa.Cli.csproj",
       "allow_external_packages": false,
-      "fr": "FR-6 Orthogonal CLI commands, permission-gated stdio MCP server, and host runner",
-      "dp": "DP-6 Program, PermissionPolicy, McpProtocol, CliEngineClient (Haa.Cli)",
+      "fr": "FR-7 Orthogonal CLI commands, permission-gated stdio MCP server, and backend-selectable host runner",
+      "dp": "DP-7 Program, PermissionPolicy, McpProtocol, CliEngineClient (Haa.Cli)",
       "depends_on": [
         "engine_abstractions",
         "execution_kernel",
-        "ipc_transport"
+        "ipc_transport",
+        "maa_adapter"
       ]
     }
   ]

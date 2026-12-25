@@ -1,9 +1,18 @@
 namespace Haa.Engine.Abstractions;
 
+public sealed record EngineEvent(
+    string IntentId,
+    string EventType,
+    string Stage,
+    string ReasonCode,
+    string Message,
+    DateTimeOffset OccurredAtUtc);
+
 public sealed record ExecutionContextInfo(
     string IntentId,
     CompiledCommitment Commitment,
-    string WorkspaceRoot);
+    string WorkspaceRoot,
+    Action<EngineEvent>? EmitEvent = null);
 
 public sealed record BackendExecutionResult(
     bool Succeeded,

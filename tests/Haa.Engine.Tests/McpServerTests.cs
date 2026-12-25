@@ -80,7 +80,7 @@ public static class McpServerTests
             var roServer = new McpServer(client, PermissionPolicy.ReadOnly, log);
             var listRes = await RunSessionAsync(roServer, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""");
             var tools = listRes[0]["result"]!["tools"]!.AsArray();
-            Assert.Equal(9, tools.Count);
+            Assert.Equal(10, tools.Count);
             foreach (var t in tools.OfType<JsonObject>())
             {
                 Assert.NotNull(t["annotations"]);
@@ -88,6 +88,12 @@ public static class McpServerTests
                 var desc = t["description"]!.GetValue<string>();
                 Assert.False(desc.Contains('\u00B7'), "Tool description must not contain middle dot.");
             }
+
+            var invQueryDef = tools.OfType<JsonObject>().Single(t => t["name"]!.GetValue<string>() == "haa_inventory_query");
+            Assert.True(invQueryDef["annotations"]!["readOnlyHint"]!.GetValue<bool>());
+            Assert.False(invQueryDef["annotations"]!["destructiveHint"]!.GetValue<bool>());
+            Assert.True(invQueryDef["annotations"]!["idempotentHint"]!.GetValue<bool>());
+            Assert.False(invQueryDef["annotations"]!["openWorldHint"]!.GetValue<bool>());
 
             // Read-only denies submit, inventory import, and screen capture
             var denied = await RunSessionAsync(roServer,
@@ -175,6 +181,85 @@ public static class McpServerTests
             var resp = JsonNode.Parse(outLines[0])!.AsObject();
             Assert.Equal(77, resp["id"]!.GetValue<int>());
             Assert.Equal(-32800, resp["error"]!["code"]!.GetValue<int>());
+        });
+
+        runner.AddAsync("MCP & CLI: explicit --read-only ALWAYS overrides --allow-run/--allow-config-write/--allow-screen and allows haa_inventory_query", async () =>
+        {
+            // 1. Unit tests on PermissionPolicy.FromCliArgs precedence (both orders)
+            var p1 = PermissionPolicy.FromCliArgs(["--allow-run", "--allow-config-write", "--allow-screen", "--read-only"]);
+            Assert.Equal(PermissionPolicy.ReadOnly, p1);
+            var p2 = PermissionPolicy.FromCliArgs(["--read-only", "--allow-run", "--allow-config-write", "--allow-screen"]);
+            Assert.Equal(PermissionPolicy.ReadOnly, p2);
+            var p3 = PermissionPolicy.FromCliArgs(["--allow-run", "--allow-config-write", "--allow-screen"]);
+            Assert.True(p3.AllowRun && p3.AllowConfigWrite && p3.AllowScreen);
+
+            // 2. MCP negative test with conflicting flags: --read-only wins over all --allow-* flags, while haa_inventory_query works
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            await using var runtime = new EngineRuntime(ws.Root, assets);
+            var now = DateTimeOffset.UtcNow;
+            runtime.Inventory.Import(new InventorySnapshotV1(
+                SchemaVersion: 1,
+                EventId: "evt-ro-query-1",
+                CapturedAtUtc: now.AddMinutes(-1),
+                Source: "test",
+                PlayerSpaceId: "ps-ro",
+                Scope: "full",
+                Items: new Dictionary<string, InventoryItemEntry>
+                {
+                    ["501"] = new(8, "Salomon Ticket", "ticket", now.AddMinutes(-1))
+                }), now);
+
+            await using var client = CliEngineClient.FromLocalRuntime(runtime);
+            using var log = new StringWriter();
+            var server = new McpServer(client, p1, log);
+
+            var responses = await RunSessionAsync(server,
+                """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"haa_run_submit","arguments":{"previewDigest":"sha256:0","idempotencyKey":"k"}}}""",
+                """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"haa_run_cancel","arguments":{"intentId":"run_1"}}}""",
+                """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"haa_inventory_import","arguments":{"snapshot":{"schemaVersion":1}}}}""",
+                """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"haa_device_capture_screen","arguments":{"deviceId":"emu-1"}}}""",
+                """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"haa_inventory_query","arguments":{"playerSpaceId":"ps-ro","nameContains":"salomon"}}}""");
+
+            var byId = responses.ToDictionary(r => r["id"]!.GetValue<int>());
+            foreach (var blockedId in new[] { 1, 2, 3, 4 })
+            {
+                Assert.True(byId[blockedId]["result"]!["isError"]!.GetValue<bool>());
+                Assert.Equal("PERMISSION_DENIED", byId[blockedId]["result"]!["structuredContent"]!["errorCode"]!.GetValue<string>());
+            }
+
+            // haa_inventory_query succeeds under --read-only!
+            Assert.False(byId[5]["result"]!["isError"]!.GetValue<bool>());
+            var qStructured = byId[5]["result"]!["structuredContent"]!.AsObject();
+            Assert.True(qStructured["ok"]!.GetValue<bool>());
+            Assert.Equal(1, qStructured["returnedItemCount"]!.GetValue<int>());
+
+            // 3. CLI mutating commands respect --read-only precedence over --allow-* flags
+            var prevOut = Console.Out;
+            try
+            {
+                using var sw1 = new StringWriter();
+                Console.SetOut(sw1);
+                var submitCode = await Haa.Cli.Program.Main(["submit", "--root", ws.Root, "--digest", "sha256:0", "--key", "k1", "--allow-run", "--read-only"]);
+                Assert.Equal(2, submitCode);
+                Assert.Contains("PERMISSION_DENIED", sw1.ToString());
+
+                using var sw2 = new StringWriter();
+                Console.SetOut(sw2);
+                var importCode = await Haa.Cli.Program.Main(["inventory", "import", "--root", ws.Root, "--file", "missing.json", "--allow-config-write", "--read-only"]);
+                Assert.Equal(2, importCode);
+                Assert.Contains("PERMISSION_DENIED", sw2.ToString());
+
+                using var sw3 = new StringWriter();
+                Console.SetOut(sw3);
+                var queryCode = await Haa.Cli.Program.Main(["inventory", "query", "--root", ws.Root, "--player-space", "ps-ro", "--name-contains", "salomon", "--read-only"]);
+                Assert.Equal(0, queryCode);
+                Assert.Contains("Salomon Ticket", sw3.ToString());
+            }
+            finally
+            {
+                Console.SetOut(prevOut);
+            }
         });
     }
 }
