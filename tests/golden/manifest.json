@@ -1,0 +1,78 @@
+{
+  "schema": "golden_manifest.v1",
+  "legacy_repo": {
+    "name": "HAA-wt-exp-lite",
+    "commit_sha": "0000000000000000000000000000000000000000",
+    "captured_at_utc": "2026-12-25T10:20:00Z",
+    "source": "offline_baseline"
+  },
+  "shared_fixtures": {
+    "support_rules": {
+      "path": "tests/golden/support_rules_golden.json",
+      "schema": "rule_bc.v1.golden",
+      "sha256": "7a6dbd35b57dd8b74d2606ba2e977637c4612b93f6ddf256426f0f7adc794887"
+    },
+    "support_replay": {
+      "path": "tests/golden/support_replay_v1.json",
+      "schema": "support_replay.v1",
+      "sha256": "bfa751f95fb19cedcd9b443dd717984265395763ea8aa489f4dc7ed2936df6b4"
+    }
+  },
+  "waves": [
+    {
+      "id": "wave1",
+      "status": "active",
+      "description": "Wave 1 lightweight in-process native custom actions.",
+      "handlers": [
+        {
+          "name": "Counter",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave1/counter.v1.json",
+          "schema": "wave1_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/counter.py",
+          "sha256": "ab1d33e0a6761a3c7a19032f65df6b2ed29997581c48a685f5d98cd4b40e5a56"
+        },
+        {
+          "name": "Debug",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave1/debug.v1.json",
+          "schema": "wave1_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/debug.py",
+          "sha256": "71fbf32baaf1d5fc39c6998787d6870cacac93d8d8dad618e7a3c82881bebd72"
+        },
+        {
+          "name": "DungeonFail",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave1/dungeon_fail.v1.json",
+          "schema": "wave1_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/dungeon_fail.py",
+          "sha256": "ba7d45ab9af02c8c7e1a0155a1e03277bda3288b82ba18cc158671baedad0ec3"
+        },
+        {
+          "name": "InfoShareAction",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave1/info_share_action.v1.json",
+          "schema": "wave1_action_golden.v1",
+          "legacy_source": "src/agent/utils/info_share.py",
+          "sha256": "3055d0655be9e3c7395bf59533cb9a1a2a4477ccfd96bd0cc84e04b64d5f7187"
+        },
+        {
+          "name": "MissionLogic",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave1/mission_logic.v1.json",
+          "schema": "wave1_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/missions_logic.py",
+          "sha256": "bd47d73688dc7579d0d284a19d4adaaf5121679c89806012af41c39a3f9449e9"
+        },
+        {
+          "name": "ResourceRecord",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave1/resource_record.v1.json",
+          "schema": "wave1_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/resource_record.py",
+          "sha256": "403ff0a1a26b4b6fecb6ba891e2dd125bfecfe2b4670774dd1af61f5bde7a0ae"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "schema": "wave1_action_golden.v1",
+  "wave": "wave1",
+  "handler_name": "MissionLogic",
+  "legacy_source": "src/agent/custom/action/missions_logic.py",
+  "cases": [
+    {
+      "id": "node_fallback_reset_battle",
+      "description": "Dungeon.Entry resolves to reset_battle and resets counter, combat_set, and consumed_ap.",
+      "session_key": "ml-1",
+      "initial_session": {
+        "counter": 7,
+        "combat_set": true,
+        "consumed_ap": 120
+      },
+      "steps": [
+        {
+          "node_name": "Dungeon.Entry",
+          "custom_action_param": "",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 1,
+          "combat_set": false,
+          "consumed_ap": 0
+        }
+      }
+    },
+    {
+      "id": "weekly_stop_first_run_clears_show_support",
+      "description": "Explicit op check_weekly_stop with is_first_run=true clears show_support and returns false.",
+      "session_key": "ml-2",
+      "initial_session": {
+        "is_first_run": true,
+        "show_support": true
+      },
+      "steps": [
+        {
+          "node_name": "CustomNode",
+          "custom_action_param": "{\"op\":\"check_weekly_stop\"}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "session": {
+          "is_first_run": true,
+          "show_support": false
+        }
+      }
+    },
+    {
+      "id": "mark_run_complete_then_weekly_stop_returns_true",
+      "description": "ShowSupporterScreen.SetRun marks is_first_run=false, after which CheckWeeklyMissions.Stop returns show_support=true.",
+      "session_key": "ml-3",
+      "initial_session": {
+        "is_first_run": true,
+        "show_support": false
+      },
+      "steps": [
+        {
+          "node_name": "ShowSupporterScreen.SetRun",
+          "custom_action_param": "",
+          "expected_return": true
+        },
+        {
+          "node_name": "CheckWeeklyMissions.Stop",
+          "custom_action_param": "",
+          "session_overrides": {
+            "show_support": true
+          },
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "is_first_run": false,
+          "show_support": true
+        }
+      }
+    },
+    {
+      "id": "unknown_op_defaults_to_true",
+      "description": "Unrecognized node/op leaves session unchanged and returns true.",
+      "session_key": "ml-4",
+      "initial_session": {
+        "counter": 3
+      },
+      "steps": [
+        {
+          "node_name": "Unknown.Node",
+          "custom_action_param": "{\"op\":\"noop\"}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 3
+        }
+      }
+    }
+  ]
+}

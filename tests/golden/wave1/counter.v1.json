@@ -1,0 +1,121 @@
+{
+  "schema": "wave1_action_golden.v1",
+  "wave": "wave1",
+  "handler_name": "Counter",
+  "legacy_source": "src/agent/custom/action/counter.py",
+  "cases": [
+    {
+      "id": "challenge_count_progression_and_reset",
+      "description": "Counts up to target=3, then resets battle state and returns false on the 3rd check.",
+      "session_key": "cnt-1",
+      "steps": [
+        {
+          "node_name": "Combat.Count",
+          "custom_action_param": "3",
+          "expected_return": true
+        },
+        {
+          "node_name": "Combat.Count",
+          "custom_action_param": "{\"target\":3}",
+          "expected_return": true
+        },
+        {
+          "node_name": "Combat.Count",
+          "custom_action_param": "{\"challenge_goal_mode\":\"challenge_count\",\"challenge_goal_value\":3}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 1,
+          "consumed_ap": 0,
+          "completed_runs": 0
+        }
+      }
+    },
+    {
+      "id": "count_clear_node_resets_counter",
+      "description": "Global.AutoCombat.CountClear resets counter to 1 and returns true.",
+      "session_key": "cnt-2",
+      "initial_session": {
+        "counter": 5
+      },
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.CountClear",
+          "custom_action_param": "3",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 1
+        }
+      }
+    },
+    {
+      "id": "consume_ap_via_node_data_continue_then_stop",
+      "description": "Resolves consume_ap target=50 from Global.AutoCombat.Drink1 node data; continues at 25+25<=50 and stops at 30+25>50.",
+      "session_key": "cnt-3",
+      "initial_session": {
+        "counter": 1,
+        "stage_ap_cost": 25,
+        "consumed_ap": 25,
+        "completed_runs": 1
+      },
+      "node_data": {
+        "Global.AutoCombat.Drink1": {
+          "action": {
+            "param": {
+              "custom_action_param": {
+                "challenge_goal_mode": "consume_ap",
+                "challenge_goal_value": 50
+              }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "node_name": "Combat.Count",
+          "custom_action_param": "{\"challenge_goal_mode\":\"consume_ap\"}",
+          "expected_return": true
+        },
+        {
+          "node_name": "Combat.Count",
+          "custom_action_param": "{\"challenge_goal_mode\":\"consume_ap\"}",
+          "session_overrides": {
+            "consumed_ap": 30
+          },
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 1,
+          "consumed_ap": 0,
+          "completed_runs": 0,
+          "stage_ap_cost": 0
+        }
+      }
+    },
+    {
+      "id": "consume_ap_zero_budget_stops_immediately",
+      "description": "Explicit challenge_goal_value=0 stops immediately under consume_ap mode.",
+      "session_key": "cnt-4",
+      "steps": [
+        {
+          "node_name": "Combat.Count",
+          "custom_action_param": "{\"challenge_goal_mode\":\"consume_ap\",\"challenge_goal_value\":0}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 1,
+          "consumed_ap": 0
+        }
+      }
+    }
+  ]
+}

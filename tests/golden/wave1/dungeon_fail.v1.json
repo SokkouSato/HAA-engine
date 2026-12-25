@@ -1,0 +1,54 @@
+{
+  "schema": "wave1_action_golden.v1",
+  "wave": "wave1",
+  "handler_name": "DungeonFail",
+  "legacy_source": "src/agent/custom/action/dungeon_fail.py",
+  "cases": [
+    {
+      "id": "navigate_home_and_return_false",
+      "description": "Calls Global.GoBackToHomePage when not stopping and returns false.",
+      "steps": [
+        {
+          "node_name": "Dungeon.Fail",
+          "custom_action_param": "",
+          "is_stopping": false,
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "run_tasks": ["Global.GoBackToHomePage"]
+      }
+    },
+    {
+      "id": "skip_navigation_when_stopping",
+      "description": "Does not invoke RunTask when context.IsStopping is true and returns false.",
+      "steps": [
+        {
+          "node_name": "Dungeon.Fail",
+          "custom_action_param": "",
+          "is_stopping": true,
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "run_tasks": []
+      }
+    },
+    {
+      "id": "swallow_run_task_exception",
+      "description": "Swallows exceptions thrown by RunTask and returns false.",
+      "steps": [
+        {
+          "node_name": "Dungeon.Fail",
+          "custom_action_param": "",
+          "is_stopping": false,
+          "throw_on_run_task": true,
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "run_tasks": []
+      }
+    }
+  ]
+}

@@ -203,7 +203,7 @@ public static class Program
     {
         var tests = new List<(string Name, Func<Task> Body)>
         {
-            ("Wave1: exact handler names match offline fixture and real HAA-wt-exp-lite decorators when present", TestHandlerNameParityAsync),
+            ("Wave1: exact handler names match golden manifest and optional HAA_LEGACY_REPO_DIR decorators", GoldenReplayTests.TestManifestAndHandlerParityAsync),
             ("Wave1: DungeonFail navigates home unless stopping and always returns false", TestDungeonFailAsync),
             ("Wave1: Debug handles OCR log, Match log, Do touch gesture, and fallback node", TestDebugActionAsync),
             ("Wave1: MissionLogic handles reset_battle, check_weekly_stop, mark_run_complete, and timeout guard", TestMissionLogicAsync),
@@ -212,6 +212,8 @@ public static class Program
             ("Wave1: ResourceRecord TinyOCR batch write, AppStateReader compatibility, and pipeline OCR fallback", TestResourceRecordAndAtomicStateAsync),
             ("Wave1: TinyOcrBridge missing-DLL graceful fallback and CTC greedy decoding", TestTinyOcrBridgeFallbackAndCtcAsync),
             ("SupportRuleVm (rule_bc.v1): passes all golden score & filter cases with zero-alloc hot loop", TestSupportRuleVmGoldenAsync),
+            ("GoldenReplay (support_replay.v1): passes scoring, filtering, OCR fallback, and action trace episodes", GoldenReplayTests.TestSupportReplayV1GoldenAsync),
+            ("GoldenParity (wave1_action_golden.v1): passes all six Wave 1 native action golden fixtures", GoldenReplayTests.TestWave1ActionGoldenFixturesAsync),
             ("Wave0: MaaCustomHandlerRegistry GCHandle lifecycle, rollback on failure, and C-ABI callback pointers", TestCustomHandlerRegistryLifecycleAsync),
             ("Wave0: MaaExecutionBackend registers native handlers and injects HAA_AGENT_SKIP_HANDLERS", TestSkipHandlersEnvPropagationAsync),
             ("CLI/Diagnostics: --native-handlers auto|none|<csv> wiring in haa doctor and haa_diagnose_inspect", TestCliAndDoctorNativeHandlersAsync)
@@ -237,46 +239,6 @@ public static class Program
 
         Console.WriteLine($"NativeAgent test summary: {passed} passed, {failed} failed (total {tests.Count}).");
         return failed == 0 ? 0 : 1;
-    }
-
-    private static Task TestHandlerNameParityAsync()
-    {
-        var expectedOffline = new[]
-        {
-            "Counter",
-            "Debug",
-            "DungeonFail",
-            "InfoShareAction",
-            "MissionLogic",
-            "ResourceRecord"
-        };
-
-        using var tmp = new TempDir();
-        var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(expectedOffline.Length, reg.RegisteredActionNames.Count);
-        for (var i = 0; i < expectedOffline.Length; i++)
-            Assert.Equal(expectedOffline[i], reg.RegisteredActionNames[i]);
-
-        // Cross-verify against real HAA-wt-exp-lite Python decorators when running locally.
-        const string legacyAgentDir = @"D:\agywork\HAA-wt-exp-lite\src\agent";
-        if (Directory.Exists(legacyAgentDir))
-        {
-            var rx = new Regex(@"@AgentServer\.custom_action\(""([^""]+)""\)");
-            var pythonRegistered = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var py in Directory.EnumerateFiles(legacyAgentDir, "*.py", SearchOption.AllDirectories))
-            {
-                foreach (Match m in rx.Matches(File.ReadAllText(py)))
-                    pythonRegistered.Add(m.Groups[1].Value);
-            }
-
-            foreach (var nativeName in reg.RegisteredActionNames)
-            {
-                Assert.True(pythonRegistered.Contains(nativeName),
-                    $"Native Wave 1 handler '{nativeName}' not found in HAA-wt-exp-lite @AgentServer.custom_action decorators.");
-            }
-        }
-
-        return Task.CompletedTask;
     }
 
     private static Task TestDungeonFailAsync()
@@ -806,7 +768,7 @@ public static class Program
         throw new FileNotFoundException("Could not locate tests/golden/support_rules_golden.json.");
     }
 
-    private static SupportCardStats BuildStats(JsonObject obj)
+    internal static SupportCardStats BuildStats(JsonObject obj)
     {
         double Num(string key)
         {
@@ -835,7 +797,7 @@ public static class Program
         };
     }
 
-    private static SupportCardCandidate BuildCandidate(JsonObject obj, JsonObject arData)
+    internal static SupportCardCandidate BuildCandidate(JsonObject obj, JsonObject arData)
     {
         var arNames = new List<string>();
         if (obj["AR"] is JsonObject arObj)

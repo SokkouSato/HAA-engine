@@ -1,0 +1,84 @@
+{
+  "schema": "wave1_action_golden.v1",
+  "wave": "wave1",
+  "handler_name": "InfoShareAction",
+  "legacy_source": "src/agent/utils/info_share.py",
+  "cases": [
+    {
+      "id": "valid_typed_session_updates",
+      "description": "Applies bool, string, int, int-list, and string->int map updates to NativeSessionState.",
+      "session_key": "info-1",
+      "steps": [
+        {
+          "node_name": "Session.Set",
+          "custom_action_param": "{\"is_first_run\":true,\"current_lang\":\"ja_jp\",\"counter\":4,\"leader_pos\":[100,200],\"drink_times\":{\"Mini\":2,\"Half\":1}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "is_first_run": true,
+          "current_lang": "ja_jp",
+          "counter": 4,
+          "leader_pos": [100, 200],
+          "drink_times": {
+            "Mini": 2,
+            "Half": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "ignore_mismatched_types_and_unknown_keys",
+      "description": "Preserves prior valid typed fields when subsequent payload has type mismatches or unknown keys.",
+      "session_key": "info-2",
+      "initial_session": {
+        "counter": 4,
+        "is_first_run": true
+      },
+      "steps": [
+        {
+          "node_name": "Session.BadTypes",
+          "custom_action_param": "{\"counter\":\"not-an-int\",\"is_first_run\":\"yes\",\"unknown_key\":123}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 4,
+          "is_first_run": true
+        }
+      }
+    },
+    {
+      "id": "empty_null_and_malformed_params_return_true",
+      "description": "Empty string, null, none, and malformed JSON return true without mutating session state.",
+      "session_key": "info-3",
+      "initial_session": {
+        "counter": 2
+      },
+      "steps": [
+        {
+          "node_name": "Session.Empty",
+          "custom_action_param": "",
+          "expected_return": true
+        },
+        {
+          "node_name": "Session.Null",
+          "custom_action_param": "null",
+          "expected_return": true
+        },
+        {
+          "node_name": "Session.Malformed",
+          "custom_action_param": "{bad json",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "session": {
+          "counter": 2
+        }
+      }
+    }
+  ]
+}
