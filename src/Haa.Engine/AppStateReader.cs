@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haa.Engine.Abstractions;
@@ -6,12 +7,38 @@ namespace Haa.Engine;
 
 /// <summary>
 /// Read-only HAA data/state.json reader with future-timestamp rejection and freshness reporting.
-/// Supports HAA section with legacy MAH fallback.
+/// Supports HAA section with legacy MAH fallback and tolerant file sharing for concurrent writers.
 /// </summary>
 public sealed class AppStateReader : IStateStore
 {
     public static readonly TimeSpan DefaultMaxAge = TimeSpan.FromMinutes(30);
     public static readonly TimeSpan FutureSkewTolerance = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DefaultInitialRetryDelay = TimeSpan.FromMilliseconds(10);
+    public static readonly TimeSpan DefaultMaxRetryDelay = TimeSpan.FromMilliseconds(100);
+    public const int DefaultMaxReadRetries = 6;
+
+    private readonly int _maxReadRetries;
+    private readonly TimeSpan _initialRetryDelay;
+    private readonly TimeSpan _maxRetryDelay;
+
+    public AppStateReader()
+        : this(DefaultMaxReadRetries, DefaultInitialRetryDelay)
+    {
+    }
+
+    public AppStateReader(int maxReadRetries, TimeSpan? initialRetryDelay = null)
+    {
+        if (maxReadRetries < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxReadRetries), "Max read retries must be non-negative.");
+
+        var delay = initialRetryDelay ?? DefaultInitialRetryDelay;
+        if (delay <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(initialRetryDelay), "Initial retry delay must be positive.");
+
+        _maxReadRetries = maxReadRetries;
+        _initialRetryDelay = delay;
+        _maxRetryDelay = delay > DefaultMaxRetryDelay ? delay : DefaultMaxRetryDelay;
+    }
 
     public AppStateSnapshot ReadAppState(
         string rootDirectory,
@@ -23,25 +50,26 @@ public sealed class AppStateReader : IStateStore
         var statePath = Path.Combine(Path.GetFullPath(rootDirectory), "data", "state.json");
         var warnings = new List<string>();
 
-        if (!File.Exists(statePath))
-        {
-            return new AppStateSnapshot(
-                Exists: false,
-                SourceSection: null,
-                ReadAtUtc: now,
-                Ap: null,
-                Dp: null,
-                Stone: null,
-                Rf: null,
-                Coin: null,
-                WeeklyMissionsJson: null,
-                Warnings: warnings);
-        }
-
         JsonObject? root;
         try
         {
-            root = JsonNode.Parse(File.ReadAllText(statePath)) as JsonObject;
+            var rawJson = ReadStateTextWithRetry(statePath);
+            if (rawJson is null)
+            {
+                return new AppStateSnapshot(
+                    Exists: false,
+                    SourceSection: null,
+                    ReadAtUtc: now,
+                    Ap: null,
+                    Dp: null,
+                    Stone: null,
+                    Rf: null,
+                    Coin: null,
+                    WeeklyMissionsJson: null,
+                    Warnings: warnings);
+            }
+
+            root = JsonNode.Parse(rawJson) as JsonObject;
         }
         catch (Exception ex)
         {
@@ -108,6 +136,61 @@ public sealed class AppStateReader : IStateStore
             Coin: coin,
             WeeklyMissionsJson: weeklyJson,
             Warnings: warnings);
+    }
+
+    private string? ReadStateTextWithRetry(string statePath)
+    {
+        var stateDir = Path.GetDirectoryName(statePath);
+        var lockPath = stateDir is null ? null : Path.Combine(stateDir, ".state.json.lock");
+        var delayMs = _initialRetryDelay.TotalMilliseconds;
+        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
+
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                string text;
+                using (var fs = new FileStream(
+                    statePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                {
+                    text = reader.ReadToEnd();
+                }
+
+                if (string.IsNullOrWhiteSpace(text) && attempt < _maxReadRetries)
+                {
+                    Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                    delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+                    continue;
+                }
+
+                return text;
+            }
+            catch (FileNotFoundException)
+            {
+                if (attempt < _maxReadRetries
+                    && (File.Exists(statePath) || (lockPath is not null && File.Exists(lockPath))))
+                {
+                    Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                    delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+                    continue;
+                }
+
+                return null;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < _maxReadRetries)
+            {
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+            }
+        }
     }
 
     private static ResourceMetricSnapshot? ParseMetric(

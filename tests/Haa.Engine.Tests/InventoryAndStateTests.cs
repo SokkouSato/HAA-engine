@@ -1,4 +1,6 @@
+using System.Text.Json.Nodes;
 using Haa.Engine.Abstractions;
+using Haa.Engine.NativeAgent;
 
 namespace Haa.Engine.Tests;
 
@@ -331,6 +333,358 @@ public static class InventoryAndStateTests
             var qBad = store.Query(new InventoryQueryRequest(MinQuantity: -1));
             Assert.False(qBad.Ok);
             Assert.Equal("INVALID_QUERY_FILTER", qBad.ErrorCode);
+        });
+
+        runner.Add("AtomicStateStore: sparse partial updates omit unread keys and preserve unrelated sections", () =>
+        {
+            using var ws = new TempWorkspace();
+            var now = new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero);
+            var store = new AtomicStateStore(ws.Root);
+            var reader = new AppStateReader();
+
+            // Empty update should be a no-op and not create state.json
+            Assert.False(store.UpdateResources(new HomepageResourceUpdate(), now));
+            Assert.False(File.Exists(store.StateFilePath));
+
+            // 1. Single-metric DP update on missing state.json creates only DP (no AP/Stone/RF/Coin zero defaults)
+            Assert.True(store.UpdateResources(new HomepageResourceUpdate(DpValue: 4), now));
+
+            var raw1 = JsonNode.Parse(File.ReadAllText(store.StateFilePath))!.AsObject();
+            var res1 = raw1["HAA"]!["resources"]!.AsObject();
+            Assert.True(res1.ContainsKey("DP"));
+            Assert.False(res1.ContainsKey("AP"), "AP must not be zero-initialized on DP-only update.");
+            Assert.False(res1.ContainsKey("Stone"), "Stone must not be zero-initialized on DP-only update.");
+            Assert.False(res1.ContainsKey("RF"), "RF must not be zero-initialized on DP-only update.");
+            Assert.False(res1.ContainsKey("Coin"), "Coin must not be zero-initialized on DP-only update.");
+
+            var snap1 = reader.ReadAppState(ws.Root, TimeSpan.FromMinutes(30), now.AddSeconds(5));
+            Assert.True(snap1.Exists);
+            Assert.Equal("HAA", snap1.SourceSection);
+            Assert.NotNull(snap1.Dp);
+            Assert.Equal(4, snap1.Dp!.Value);
+            Assert.True(snap1.Dp.IsFresh);
+            Assert.Null(snap1.Ap);
+            Assert.Null(snap1.Stone);
+            Assert.Null(snap1.Rf);
+            Assert.Null(snap1.Coin);
+            Assert.Equal(0, snap1.Warnings.Count, $"Expected zero warnings, got: {string.Join("; ", snap1.Warnings)}");
+
+            // 2. Subsequent Stone-only update preserves DP and still leaves AP/RF/Coin absent
+            Assert.True(store.UpdateResources(new HomepageResourceUpdate(Stone: 320), now.AddSeconds(10)));
+            var raw2 = JsonNode.Parse(File.ReadAllText(store.StateFilePath))!.AsObject();
+            var res2 = raw2["HAA"]!["resources"]!.AsObject();
+            Assert.True(res2.ContainsKey("DP"));
+            Assert.True(res2.ContainsKey("Stone"));
+            Assert.False(res2.ContainsKey("AP"));
+            Assert.False(res2.ContainsKey("RF"));
+            Assert.False(res2.ContainsKey("Coin"));
+
+            var snap2 = reader.ReadAppState(ws.Root, TimeSpan.FromMinutes(30), now.AddSeconds(15));
+            Assert.Equal(4, snap2.Dp!.Value);
+            Assert.Equal(320L, snap2.Stone);
+            Assert.Null(snap2.Ap);
+            Assert.Null(snap2.Rf);
+            Assert.Null(snap2.Coin);
+            Assert.Equal(0, snap2.Warnings.Count);
+
+            // 3. Partial update preserves weekly_missions, custom HAA keys, and legacy MAH section
+            File.WriteAllText(store.StateFilePath, """
+            {
+              "MAH": { "legacy_flag": true },
+              "HAA": {
+                "weekly_missions": { "login": { "current": 3, "target": 5 } },
+                "custom_section": "keep-me"
+              },
+              "top_level_other": 42
+            }
+            """);
+
+            Assert.True(store.UpdateResources(new HomepageResourceUpdate(Rf: 1500), now.AddSeconds(20)));
+            var raw3 = JsonNode.Parse(File.ReadAllText(store.StateFilePath))!.AsObject();
+            Assert.Equal(42, raw3["top_level_other"]!.GetValue<int>());
+            Assert.True(raw3["MAH"]!["legacy_flag"]!.GetValue<bool>());
+            Assert.Equal("keep-me", raw3["HAA"]!["custom_section"]!.GetValue<string>());
+            Assert.Equal(3, raw3["HAA"]!["weekly_missions"]!["login"]!["current"]!.GetValue<int>());
+            var res3 = raw3["HAA"]!["resources"]!.AsObject();
+            Assert.Equal(1500, res3["RF"]!.GetValue<int>());
+            Assert.False(res3.ContainsKey("DP"));
+            Assert.False(res3.ContainsKey("AP"));
+            Assert.False(res3.ContainsKey("Stone"));
+        });
+
+        runner.Add("AtomicStateStore: fails closed on malformed, empty, non-object, or locked existing state.json without truncating", () =>
+        {
+            using var ws = new TempWorkspace();
+            var now = new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero);
+            var store = new AtomicStateStore(
+                ws.Root,
+                lockTimeout: TimeSpan.FromMilliseconds(150),
+                maxIoRetries: 2,
+                initialRetryDelay: TimeSpan.FromMilliseconds(10));
+
+            Directory.CreateDirectory(Path.GetDirectoryName(store.StateFilePath)!);
+
+            // 1. Malformed JSON
+            const string malformed = """{"HAA": {"weekly_missions": {"login": 1}, broken""";
+            File.WriteAllText(store.StateFilePath, malformed);
+            var malformedThrew = false;
+            try
+            {
+                store.UpdateResources(new HomepageResourceUpdate(Stone: 100), now);
+            }
+            catch (InvalidDataException)
+            {
+                malformedThrew = true;
+            }
+            Assert.True(malformedThrew, "Expected InvalidDataException for malformed state.json.");
+            Assert.Equal(malformed, File.ReadAllText(store.StateFilePath), "Malformed state.json must not be overwritten.");
+
+            // 2. Empty/whitespace existing file
+            const string emptyContent = "   \n  ";
+            File.WriteAllText(store.StateFilePath, emptyContent);
+            var emptyThrew = false;
+            try
+            {
+                store.UpdateResources(new HomepageResourceUpdate(Stone: 100), now);
+            }
+            catch (InvalidDataException)
+            {
+                emptyThrew = true;
+            }
+            Assert.True(emptyThrew, "Expected InvalidDataException for empty existing state.json.");
+            Assert.Equal(emptyContent, File.ReadAllText(store.StateFilePath), "Empty state.json must not be overwritten.");
+
+            // 3. Non-object JSON root
+            const string arrayRoot = "[1, 2, 3]";
+            File.WriteAllText(store.StateFilePath, arrayRoot);
+            var nonObjectThrew = false;
+            try
+            {
+                store.UpdateResources(new HomepageResourceUpdate(Stone: 100), now);
+            }
+            catch (InvalidDataException)
+            {
+                nonObjectThrew = true;
+            }
+            Assert.True(nonObjectThrew, "Expected InvalidDataException for non-object JSON root.");
+            Assert.Equal(arrayRoot, File.ReadAllText(store.StateFilePath), "Non-object state.json must not be overwritten.");
+
+            // 4. Existing state.json held exclusively locked beyond retry budget
+            const string validState = """{"HAA":{"weekly_missions":{"login":5},"resources":{"Stone":77}}}""";
+            File.WriteAllText(store.StateFilePath, validState);
+            using (new FileStream(store.StateFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var ioThrew = false;
+                try
+                {
+                    store.UpdateResources(new HomepageResourceUpdate(Stone: 999), now);
+                }
+                catch (IOException)
+                {
+                    ioThrew = true;
+                }
+                Assert.True(ioThrew, "Expected IOException when existing state.json remains exclusively locked.");
+            }
+            Assert.Equal(validState, File.ReadAllText(store.StateFilePath), "Locked state.json must not be truncated or modified.");
+        });
+
+        runner.AddAsync("AtomicStateStore: cross-process lock serializes multi-instance concurrent writes and handles external lock contention", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var now = new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero);
+            var seedStore = new AtomicStateStore(ws.Root);
+            Directory.CreateDirectory(Path.GetDirectoryName(seedStore.StateFilePath)!);
+            File.WriteAllText(seedStore.StateFilePath, """
+            {
+              "external_root": "preserved",
+              "MAH": { "legacy_id": 7 },
+              "HAA": {
+                "weekly_missions": { "quest_1": { "current": 2, "target": 5 } },
+                "custom_keep": "intact"
+              }
+            }
+            """);
+
+            // 1. Multi-instance concurrent read-modify-write stress (separate AtomicStateStore instances -> separate _fileLock)
+            const int iterations = 20;
+            var writers = new Task[]
+            {
+                Task.Run(() =>
+                {
+                    var s = new AtomicStateStore(ws.Root);
+                    for (var i = 1; i <= iterations; i++)
+                        Assert.True(s.UpdateResources(new HomepageResourceUpdate(Stone: i), now.AddSeconds(i)));
+                }),
+                Task.Run(() =>
+                {
+                    var s = new AtomicStateStore(ws.Root);
+                    for (var i = 1; i <= iterations; i++)
+                        Assert.True(s.UpdateResources(new HomepageResourceUpdate(Rf: 100 + i), now.AddSeconds(i)));
+                }),
+                Task.Run(() =>
+                {
+                    var s = new AtomicStateStore(ws.Root);
+                    for (var i = 1; i <= iterations; i++)
+                        Assert.True(s.UpdateResources(new HomepageResourceUpdate(Coin: 1000 + i), now.AddSeconds(i)));
+                }),
+                Task.Run(() =>
+                {
+                    var s = new AtomicStateStore(ws.Root);
+                    for (var i = 1; i <= iterations; i++)
+                        Assert.True(s.UpdateResources(new HomepageResourceUpdate(ApValue: 50 + i, ApUpperLimit: 120), now.AddSeconds(i)));
+                }),
+                Task.Run(() =>
+                {
+                    var s = new AtomicStateStore(ws.Root);
+                    for (var i = 1; i <= iterations; i++)
+                        Assert.True(s.UpdateResources(new HomepageResourceUpdate(DpValue: (i % 5) + 1), now.AddSeconds(i)));
+                })
+            };
+
+            await Task.WhenAll(writers);
+
+            var finalRoot = JsonNode.Parse(File.ReadAllText(seedStore.StateFilePath))!.AsObject();
+            Assert.Equal("preserved", finalRoot["external_root"]!.GetValue<string>());
+            Assert.Equal(7, finalRoot["MAH"]!["legacy_id"]!.GetValue<int>());
+            Assert.Equal("intact", finalRoot["HAA"]!["custom_keep"]!.GetValue<string>());
+            Assert.Equal(2, finalRoot["HAA"]!["weekly_missions"]!["quest_1"]!["current"]!.GetValue<int>());
+            Assert.Equal(iterations, finalRoot["HAA"]!["resources"]!["Stone"]!.GetValue<int>());
+            Assert.Equal(100 + iterations, finalRoot["HAA"]!["resources"]!["RF"]!.GetValue<int>());
+            Assert.Equal(1000 + iterations, finalRoot["HAA"]!["resources"]!["Coin"]!.GetValue<int>());
+            Assert.Equal(50 + iterations, finalRoot["HAA"]!["resources"]!["AP"]!["value"]!.GetValue<int>());
+            Assert.Equal(0, Directory.GetFiles(Path.GetDirectoryName(seedStore.StateFilePath)!, "*.tmp").Length);
+
+            // 2. Transient external lock on data/.state.json.lock delays write then succeeds cleanly
+            using (var externalLock = new FileStream(seedStore.LockFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                var delayedWrite = Task.Run(() =>
+                {
+                    var s = new AtomicStateStore(ws.Root);
+                    return s.UpdateResources(new HomepageResourceUpdate(Stone: 999), now.AddMinutes(1));
+                });
+
+                await Task.Delay(80);
+                Assert.False(delayedWrite.IsCompleted, "Write must block while external lock file is held.");
+                externalLock.Dispose();
+
+                Assert.True(await delayedWrite);
+            }
+
+            var afterUnlock = JsonNode.Parse(File.ReadAllText(seedStore.StateFilePath))!.AsObject();
+            Assert.Equal(999, afterUnlock["HAA"]!["resources"]!["Stone"]!.GetValue<int>());
+            Assert.Equal(2, afterUnlock["HAA"]!["weekly_missions"]!["quest_1"]!["current"]!.GetValue<int>());
+
+            // 3. Persistent external lock exceeding lockTimeout fails closed with IOException without touching state.json
+            var beforeTimeoutRaw = File.ReadAllText(seedStore.StateFilePath);
+            using (new FileStream(seedStore.LockFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                var shortTimeoutStore = new AtomicStateStore(
+                    ws.Root,
+                    lockTimeout: TimeSpan.FromMilliseconds(120),
+                    maxIoRetries: 2,
+                    initialRetryDelay: TimeSpan.FromMilliseconds(10));
+
+                var timedOut = false;
+                try
+                {
+                    shortTimeoutStore.UpdateResources(new HomepageResourceUpdate(Stone: 12345), now.AddMinutes(2));
+                }
+                catch (IOException)
+                {
+                    timedOut = true;
+                }
+                Assert.True(timedOut, "Expected IOException when cross-process lock cannot be acquired before timeout.");
+            }
+            Assert.Equal(beforeTimeoutRaw, File.ReadAllText(seedStore.StateFilePath));
+        });
+
+        runner.AddAsync("AppStateReader: reads cleanly under concurrent AtomicStateStore writes and transient sharing locks", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var now = new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero);
+            var store = new AtomicStateStore(ws.Root);
+            var reader = new AppStateReader();
+
+            Directory.CreateDirectory(Path.GetDirectoryName(store.StateFilePath)!);
+            File.WriteAllText(store.StateFilePath, """
+            {
+              "HAA": {
+                "weekly_missions": { "login": { "current": 5, "target": 5 } },
+                "resources": {
+                  "Stone": 10
+                }
+              }
+            }
+            """);
+
+            using var cts = new CancellationTokenSource();
+            var readerErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
+            var readCount = 0;
+
+            var readerTasks = Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var snap = reader.ReadAppState(ws.Root, TimeSpan.FromMinutes(30), now.AddSeconds(30));
+                    Interlocked.Increment(ref readCount);
+                    if (!snap.Exists || snap.SourceSection != "HAA" || snap.Warnings.Count > 0 || snap.WeeklyMissionsJson is null)
+                    {
+                        readerErrors.Add($"Exists={snap.Exists}, Section={snap.SourceSection}, Warnings=[{string.Join("; ", snap.Warnings)}]");
+                    }
+                }
+            })).ToArray();
+
+            for (var i = 1; i <= 50; i++)
+            {
+                Assert.True(store.UpdateResources(new HomepageResourceUpdate(Stone: 10 + i, DpValue: (i % 5) + 1), now.AddSeconds(i % 20)));
+            }
+
+            cts.Cancel();
+            await Task.WhenAll(readerTasks);
+
+            Assert.True(readCount > 0, "Expected concurrent reads to execute.");
+            Assert.Equal(0, readerErrors.Count, $"Concurrent AppStateReader errors: {string.Join(" | ", readerErrors.Take(5))}");
+
+            // Transient exclusive FileShare.None lock on state.json is retried and succeeds with zero warnings
+            using (var exclusive = new FileStream(store.StateFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var readTask = Task.Run(() => reader.ReadAppState(ws.Root, TimeSpan.FromMinutes(30), now.AddSeconds(30)));
+                await Task.Delay(50);
+                exclusive.Dispose();
+
+                var snap = await readTask;
+                Assert.True(snap.Exists);
+                Assert.Equal("HAA", snap.SourceSection);
+                Assert.Equal(60L, snap.Stone);
+                Assert.Equal(0, snap.Warnings.Count, $"Expected zero warnings after transient lock retry, got: {string.Join("; ", snap.Warnings)}");
+            }
+
+            // Transient FileNotFoundException window while .state.json.lock exists (Windows File.Replace gap) is retried cleanly
+            var movedAside = store.StateFilePath + ".aside";
+            File.Move(store.StateFilePath, movedAside);
+            try
+            {
+                var readTask = Task.Run(() => reader.ReadAppState(ws.Root, TimeSpan.FromMinutes(30), now.AddSeconds(30)));
+                await Task.Delay(35);
+                File.Move(movedAside, store.StateFilePath);
+
+                var snap = await readTask;
+                Assert.True(snap.Exists);
+                Assert.Equal("HAA", snap.SourceSection);
+                Assert.Equal(60L, snap.Stone);
+                Assert.Equal(0, snap.Warnings.Count, $"Expected zero warnings after transient replace gap retry, got: {string.Join("; ", snap.Warnings)}");
+            }
+            finally
+            {
+                if (File.Exists(movedAside) && !File.Exists(store.StateFilePath))
+                    File.Move(movedAside, store.StateFilePath);
+            }
+
+            // Missing workspace state.json (no .state.json.lock) returns Exists=false immediately
+            using var emptyWs = new TempWorkspace();
+            var missingSnap = reader.ReadAppState(emptyWs.Root, TimeSpan.FromMinutes(30), now.AddSeconds(30));
+            Assert.False(missingSnap.Exists);
+            Assert.Equal(0, missingSnap.Warnings.Count);
         });
     }
 }
