@@ -328,6 +328,41 @@ public static class Program
         st.ShowSupport = true;
         Assert.True(action.Run(ctx, new MaaActionParam(1, "CheckWeeklyMissions.Stop", "MissionLogic", "", 0, default)));
 
+        // P1 regression: verify all 3 mutation branches persist across GetOrCreate file reloads
+        using var tmp = new TempDir();
+        var filePath = Path.Combine(tmp.Root, "ml.session.json");
+        var persistedSessions = new NativeSessionStore();
+        persistedSessions.BeginRun("sess-ml-file", filePath);
+        var persistedAction = new MissionLogicAction(persistedSessions, guard);
+        var pCtx = new FakeActionContext { SessionKey = "sess-ml-file" };
+
+        var pSt = persistedSessions.GetOrCreate("sess-ml-file");
+        pSt.Counter = 9;
+        pSt.CombatSet = true;
+        pSt.ConsumedAp = 75;
+        pSt.IsFirstRun = true;
+        pSt.ShowSupport = true;
+        persistedSessions.Save("sess-ml-file");
+
+        // Branch 1: reset_battle must persist across reload
+        Assert.True(persistedAction.Run(pCtx, new MaaActionParam(1, "Dungeon.Entry", "MissionLogic", "", 0, default)));
+        var afterReset = persistedSessions.GetOrCreate("sess-ml-file");
+        Assert.Equal(1, afterReset.Counter, "reset_battle counter must persist across reload.");
+        Assert.False(afterReset.CombatSet, "reset_battle combat_set must persist across reload.");
+        Assert.Equal(0, afterReset.ConsumedAp, "reset_battle consumed_ap must persist across reload.");
+
+        // Branch 2: check_weekly_stop clears show_support when is_first_run=true and persists across reload
+        Assert.False(persistedAction.Run(pCtx, new MaaActionParam(1, "CheckWeeklyMissions.Stop", "MissionLogic", "", 0, default)));
+        var afterWeeklyStop = persistedSessions.GetOrCreate("sess-ml-file");
+        Assert.False(afterWeeklyStop.ShowSupport, "check_weekly_stop show_support=false must persist across reload.");
+
+        // Branch 3: mark_run_complete sets is_first_run=false and persists across reload
+        Assert.True(persistedAction.Run(pCtx, new MaaActionParam(1, "ShowSupporterScreen.SetRun", "MissionLogic", "", 0, default)));
+        var afterMarkComplete = persistedSessions.GetOrCreate("sess-ml-file");
+        Assert.False(afterMarkComplete.IsFirstRun, "mark_run_complete is_first_run=false must persist across reload.");
+
+        persistedSessions.EndRun("sess-ml-file");
+
         return Task.CompletedTask;
     }
 

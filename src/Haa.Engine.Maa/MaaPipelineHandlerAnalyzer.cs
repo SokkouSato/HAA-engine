@@ -28,13 +28,16 @@ public static class MaaPipelineHandlerAnalyzer
         CommentHandling = JsonCommentHandling.Skip
     };
 
+    private readonly record struct PipelineEdge(string Target, bool IsAnchor);
+
     private sealed class PipelineNodeInfo
     {
         public string? CustomAction { get; set; }
         public string? CustomRecognition { get; set; }
-        public List<string> Next { get; set; } = [];
-        public List<string> Interrupt { get; set; } = [];
-        public List<string> OnError { get; set; } = [];
+        public List<PipelineEdge> Next { get; set; } = [];
+        public List<PipelineEdge> Interrupt { get; set; } = [];
+        public List<PipelineEdge> OnError { get; set; } = [];
+        public Dictionary<string, string> Anchors { get; set; } = new(StringComparer.Ordinal);
 
         public PipelineNodeInfo Clone() => new()
         {
@@ -42,7 +45,8 @@ public static class MaaPipelineHandlerAnalyzer
             CustomRecognition = CustomRecognition,
             Next = [.. Next],
             Interrupt = [.. Interrupt],
-            OnError = [.. OnError]
+            OnError = [.. OnError],
+            Anchors = new Dictionary<string, string>(Anchors, StringComparer.Ordinal)
         };
     }
 
@@ -140,6 +144,8 @@ public static class MaaPipelineHandlerAnalyzer
 
             var visited = new HashSet<string>(StringComparer.Ordinal);
             var queue = new Queue<string>();
+            var anchorTargets = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            var referencedAnchors = new HashSet<string>(StringComparer.Ordinal);
             visited.Add(entry);
             queue.Enqueue(entry);
 
@@ -159,9 +165,35 @@ public static class MaaPipelineHandlerAnalyzer
                 if (!string.IsNullOrWhiteSpace(info.CustomRecognition))
                     requiredRecognizers.Add(info.CustomRecognition);
 
-                EnqueueEdges(info.Next, visited, queue);
-                EnqueueEdges(info.Interrupt, visited, queue);
-                EnqueueEdges(info.OnError, visited, queue);
+                foreach (var (anchorName, targetNode) in info.Anchors)
+                {
+                    if (string.IsNullOrWhiteSpace(anchorName) || string.IsNullOrWhiteSpace(targetNode))
+                        continue;
+
+                    if (!anchorTargets.TryGetValue(anchorName, out var targets))
+                    {
+                        targets = new HashSet<string>(StringComparer.Ordinal);
+                        anchorTargets[anchorName] = targets;
+                    }
+
+                    if (targets.Add(targetNode) && referencedAnchors.Contains(anchorName) && visited.Add(targetNode))
+                    {
+                        queue.Enqueue(targetNode);
+                    }
+                }
+
+                EnqueueEdges(info.Next, visited, queue, anchorTargets, referencedAnchors);
+                EnqueueEdges(info.Interrupt, visited, queue, anchorTargets, referencedAnchors);
+                EnqueueEdges(info.OnError, visited, queue, anchorTargets, referencedAnchors);
+            }
+
+            foreach (var anchorName in referencedAnchors)
+            {
+                if (!anchorTargets.TryGetValue(anchorName, out var targets) || targets.Count == 0)
+                {
+                    hasUncertain = true;
+                    diagnostics.Add($"Referenced anchor '{anchorName}' has no resolved target node in reachable pipeline JSON.");
+                }
             }
         }
 
@@ -196,25 +228,50 @@ public static class MaaPipelineHandlerAnalyzer
             Diagnostics: diagnostics);
     }
 
-    private static void EnqueueEdges(List<string> edges, HashSet<string> visited, Queue<string> queue)
+    private static void EnqueueEdges(
+        List<PipelineEdge> edges,
+        HashSet<string> visited,
+        Queue<string> queue,
+        Dictionary<string, HashSet<string>> anchorTargets,
+        HashSet<string> referencedAnchors)
     {
-        foreach (var raw in edges)
+        foreach (var edge in edges)
         {
-            var name = NormalizeEdgeTarget(raw);
-            if (!string.IsNullOrWhiteSpace(name) && visited.Add(name))
-                queue.Enqueue(name);
+            if (string.IsNullOrWhiteSpace(edge.Target))
+                continue;
+
+            if (edge.IsAnchor)
+            {
+                referencedAnchors.Add(edge.Target);
+                if (anchorTargets.TryGetValue(edge.Target, out var targets))
+                {
+                    foreach (var target in targets)
+                    {
+                        if (visited.Add(target))
+                            queue.Enqueue(target);
+                    }
+                }
+            }
+            else if (visited.Add(edge.Target))
+            {
+                queue.Enqueue(edge.Target);
+            }
         }
     }
 
-    private static string NormalizeEdgeTarget(string raw)
+    private static PipelineEdge ParseEdgeTarget(string raw, bool explicitAnchor = false)
     {
         var s = (raw ?? "").Trim();
+        var isAnchor = explicitAnchor;
         // Strip MaaFramework v5+ node attribute prefixes like [JumpBack] or [Anchor]
         while (s.StartsWith('[') && s.IndexOf(']') is var closeIdx && closeIdx > 0)
         {
+            var tag = s[1..closeIdx].Trim();
+            if (string.Equals(tag, "Anchor", StringComparison.OrdinalIgnoreCase))
+                isAnchor = true;
             s = s[(closeIdx + 1)..].Trim();
         }
-        return s;
+        return new PipelineEdge(s, isAnchor);
     }
 
     private static void MergePipelineJson(
@@ -244,11 +301,11 @@ public static class MaaPipelineHandlerAnalyzer
                 nodes[nodeName] = info;
             }
 
-            ApplyNodeElement(prop.Value, info);
+            ApplyNodeElement(prop.Value, info, nodeName);
         }
     }
 
-    private static void ApplyNodeElement(JsonElement nodeEl, PipelineNodeInfo info)
+    private static void ApplyNodeElement(JsonElement nodeEl, PipelineNodeInfo info, string nodeName)
     {
         // Support both flat MaaFramework syntax ("action": "Custom", "custom_action": "Foo")
         // and nested v5/v6 syntax ("action": { "type": "Custom", "param": { "custom_action": "Foo" } }).
@@ -328,6 +385,9 @@ public static class MaaPipelineHandlerAnalyzer
             info.CustomRecognition = string.IsNullOrEmpty(val) ? null : val;
         }
 
+        if (nodeEl.TryGetProperty("anchor", out var anchorEl))
+            ApplyAnchorElement(anchorEl, info.Anchors, nodeName);
+
         if (nodeEl.TryGetProperty("next", out var nextEl))
             info.Next = ReadEdgeList(nextEl);
 
@@ -338,14 +398,53 @@ public static class MaaPipelineHandlerAnalyzer
             info.OnError = ReadEdgeList(onErrorEl);
     }
 
-    private static List<string> ReadEdgeList(JsonElement el)
+    private static void ApplyAnchorElement(JsonElement anchorEl, Dictionary<string, string> anchors, string currentNodeName)
     {
-        var list = new List<string>();
+        if (anchorEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in anchorEl.EnumerateObject())
+            {
+                var anchorName = prop.Name.Trim();
+                if (string.IsNullOrEmpty(anchorName))
+                    continue;
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    var target = prop.Value.GetString()?.Trim() ?? "";
+                    if (string.IsNullOrEmpty(target))
+                        anchors.Remove(anchorName);
+                    else
+                        anchors[anchorName] = target;
+                }
+            }
+        }
+        else if (anchorEl.ValueKind == JsonValueKind.String)
+        {
+            var anchorName = anchorEl.GetString()?.Trim();
+            if (!string.IsNullOrEmpty(anchorName))
+                anchors[anchorName] = currentNodeName;
+        }
+        else if (anchorEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in anchorEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var anchorName = item.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(anchorName))
+                        anchors[anchorName] = currentNodeName;
+                }
+            }
+        }
+    }
+
+    private static List<PipelineEdge> ReadEdgeList(JsonElement el)
+    {
+        var list = new List<PipelineEdge>();
         if (el.ValueKind == JsonValueKind.String)
         {
-            var s = el.GetString()?.Trim();
-            if (!string.IsNullOrEmpty(s))
-                list.Add(s);
+            var edge = ParseEdgeTarget(el.GetString() ?? "");
+            if (!string.IsNullOrEmpty(edge.Target))
+                list.Add(edge);
         }
         else if (el.ValueKind == JsonValueKind.Array)
         {
@@ -353,17 +452,19 @@ public static class MaaPipelineHandlerAnalyzer
             {
                 if (item.ValueKind == JsonValueKind.String)
                 {
-                    var s = item.GetString()?.Trim();
-                    if (!string.IsNullOrEmpty(s))
-                        list.Add(s);
+                    var edge = ParseEdgeTarget(item.GetString() ?? "");
+                    if (!string.IsNullOrEmpty(edge.Target))
+                        list.Add(edge);
                 }
                 else if (item.ValueKind == JsonValueKind.Object &&
                          item.TryGetProperty("name", out var nameEl) &&
                          nameEl.ValueKind == JsonValueKind.String)
                 {
-                    var s = nameEl.GetString()?.Trim();
-                    if (!string.IsNullOrEmpty(s))
-                        list.Add(s);
+                    var explicitAnchor = item.TryGetProperty("anchor", out var anchorProp) &&
+                                         anchorProp.ValueKind == JsonValueKind.True;
+                    var edge = ParseEdgeTarget(nameEl.GetString() ?? "", explicitAnchor);
+                    if (!string.IsNullOrEmpty(edge.Target))
+                        list.Add(edge);
                 }
             }
         }

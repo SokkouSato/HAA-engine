@@ -240,12 +240,19 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         }
         catch
         {
-            if (_eventSinkPin.IsAllocated)
-                _eventSinkPin.Free();
-            MaaNativeInterop.MaaTaskerDestroy(_tasker);
-            MaaNativeInterop.MaaResourceDestroy(_resource);
+            _eventSinkState.Deactivate();
+            if (_sinkId != 0)
+            {
+                try { MaaNativeInterop.MaaTaskerRemoveSink(_tasker, _sinkId); } catch { }
+                _sinkId = 0;
+            }
+            try { MaaNativeInterop.MaaTaskerDestroy(_tasker); } catch { }
+            try { MaaNativeInterop.MaaResourceDestroy(_resource); } catch { }
             _tasker = nint.Zero;
             _resource = nint.Zero;
+            if (_eventSinkPin.IsAllocated)
+                _eventSinkPin.Free();
+            _eventSinkPin = default;
             throw;
         }
     }
@@ -346,7 +353,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         {
             if (_disposed)
             {
-                binding.Dispose();
+                binding.ReleasePins();
                 ThrowIfDisposed();
             }
             _customHandlerBinding = binding;
@@ -786,7 +793,13 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         }
 
         // Strict teardown order:
-        // 1. Stop tasker, remove event sink, and destroy tasker so all native worker threads exit.
+        // 1. Disconnect agent client first so any active remote RPC unblocks before TaskerDestroy joins workers.
+        if (client != nint.Zero)
+        {
+            try { _teardownOps.AgentDisconnect(client); } catch { }
+        }
+
+        // 2. Stop tasker, remove event sink, and destroy tasker so all native worker threads exit.
         if (tasker != nint.Zero)
         {
             try { _teardownOps.TaskerPostStop(tasker); } catch { }
@@ -797,10 +810,9 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             try { _teardownOps.TaskerDestroy(tasker); } catch { }
         }
 
-        // 2. Disconnect and destroy MaaAgentClient.
+        // 3. Await pending connect task and destroy MaaAgentClient.
         if (client != nint.Zero)
         {
-            try { _teardownOps.AgentDisconnect(client); } catch { }
             if (connectTask is not null && !connectTask.IsCompleted)
             {
                 try { connectTask.GetAwaiter().GetResult(); } catch { }
@@ -1140,11 +1152,22 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             }
 
             agentScript = ResolveAgentScriptPath(context.WorkspaceRoot, assetsDir, _options.AgentScriptPath);
-            if (string.IsNullOrWhiteSpace(agentScript) && string.Equals(agentMode, "required", StringComparison.Ordinal))
+            if (string.IsNullOrWhiteSpace(agentScript))
             {
-                const string msg = "Agent script not found while --agent-mode required is active.";
-                Emit("maa.preflight", "preflight", "AGENT_SCRIPT_NOT_FOUND", msg);
-                return new BackendExecutionResult(false, false, "AGENT_SCRIPT_NOT_FOUND", msg);
+                if (string.Equals(agentMode, "required", StringComparison.Ordinal))
+                {
+                    const string msg = "Agent script not found while --agent-mode required is active.";
+                    Emit("maa.preflight", "preflight", "AGENT_SCRIPT_NOT_FOUND", msg);
+                    return new BackendExecutionResult(false, false, "AGENT_SCRIPT_NOT_FOUND", msg);
+                }
+
+                if (coverage.MissingHandlers.Count > 0)
+                {
+                    var missingCsv = string.Join(", ", coverage.MissingHandlers);
+                    var msg = $"Missing required native custom handler(s) under --agent-mode auto and no Python agent script was found: {missingCsv}.";
+                    Emit("maa.preflight", "preflight", "MISSING_NATIVE_HANDLERS", msg);
+                    return new BackendExecutionResult(false, false, "MISSING_NATIVE_HANDLERS", msg);
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(agentScript))

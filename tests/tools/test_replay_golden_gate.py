@@ -25,6 +25,7 @@ def _copy_golden_and_native_agent(dst: Path) -> None:
     shutil.copytree(
         REPO_ROOT / "src" / "Haa.Engine.NativeAgent",
         dst / "src" / "Haa.Engine.NativeAgent",
+        ignore=shutil.ignore_patterns("bin", "obj"),
     )
 
 
@@ -174,3 +175,44 @@ def test_capture_golden_manifest_against_synthetic_legacy_repo(tmp_path: Path) -
     )
     assert gate_ok, gate_errors
     assert summary["legacy_repo_checked"] is True
+
+
+def test_support_replay_jsonl_detects_selection_drift(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    jsonl_path = tmp_path / "tests" / "golden" / "support_replay_dump_v1.jsonl"
+    lines = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lines[0]["selected"] = lines[0]["candidates"][1]
+    jsonl_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    ok_refresh, _, refresh_errors = capture.capture_golden_manifest(
+        repo_root=tmp_path,
+        manifest_path=tmp_path / "tests" / "golden" / "manifest.json",
+        refresh_hashes_only=True,
+    )
+    assert ok_refresh, refresh_errors
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert not ok
+    assert any("support_replay_jsonl[0]: selected mismatch" in err for err in errors)
+
+
+def test_discover_handlers_scans_recognizers_and_catalog(tmp_path: Path) -> None:
+    native_root = tmp_path / "src" / "Haa.Engine.NativeAgent"
+    (native_root / "Actions").mkdir(parents=True)
+    (native_root / "Recognizers").mkdir(parents=True)
+    (native_root / "Actions" / "MultiAction.cs").write_text(
+        'public sealed class FirstAct { public const string HandlerName = "FirstAct"; }\n'
+        'public sealed class SecondAct { public const string HandlerName = "SecondAct"; }\n',
+        encoding="utf-8",
+    )
+    (native_root / "Recognizers" / "CustomReco.cs").write_text(
+        'public sealed class CustomReco { public const string HandlerName = "TraverseMatch"; }\n',
+        encoding="utf-8",
+    )
+    (native_root / "NativeAgentCatalog.cs").write_text(
+        'new NativeHandlerDescriptor("DirectCatalogReco", NativeHandlerKind.Recognizer, "wave2")\n',
+        encoding="utf-8",
+    )
+
+    discovered = gate.discover_registered_native_handlers(tmp_path)
+    assert discovered == {"FirstAct", "SecondAct", "TraverseMatch", "DirectCatalogReco"}

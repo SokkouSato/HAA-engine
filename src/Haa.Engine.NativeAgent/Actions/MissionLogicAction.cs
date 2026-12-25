@@ -39,13 +39,18 @@ public sealed class MissionLogicAction : IMaaCustomAction
             {
                 case "reset_battle":
                     session.ResetBattleState();
+                    _sessions.Save(context.SessionKey);
                     return true;
                 case "check_weekly_stop":
                     if (session.IsFirstRun)
+                    {
                         session.ShowSupport = false;
+                        _sessions.Save(context.SessionKey);
+                    }
                     return session.ShowSupport;
                 case "mark_run_complete":
                     session.IsFirstRun = false;
+                    _sessions.Save(context.SessionKey);
                     return true;
                 default:
                     return true;

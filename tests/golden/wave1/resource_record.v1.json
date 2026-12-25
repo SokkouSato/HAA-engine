@@ -82,7 +82,8 @@
         "resources": {
           "DP": { "value": 2 },
           "AP": { "value": 102, "upper_limit": 120 }
-        }
+        },
+        "absent_resources": ["Stone", "RF", "Coin"]
       }
     },
     {
@@ -131,7 +132,8 @@
           "Stone": 3450,
           "RF": 12,
           "Coin": 65432
-        }
+        },
+        "absent_resources": ["AP", "DP"]
       }
     }
   ]

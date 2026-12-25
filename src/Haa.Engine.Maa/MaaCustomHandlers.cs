@@ -229,7 +229,7 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}")
     {
         ArgumentNullException.ThrowIfNull(frame);
-        if (string.IsNullOrWhiteSpace(entry) || !TryGetOpenCvMatType(frame.Channels, out var matType))
+        if (string.IsNullOrWhiteSpace(entry) || !TryNormalizeToBgr24(frame, out var bgrPixels))
             return null;
 
         var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
@@ -238,12 +238,11 @@ public sealed class NativeMaaActionContext : IMaaActionContext
 
         try
         {
-            var packed = PackContiguousPixels(frame);
             unsafe
             {
-                fixed (byte* ptr = packed)
+                fixed (byte* ptr = bgrPixels)
                 {
-                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, frame.Width, frame.Height, matType) == 0)
+                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, frame.Width, frame.Height, Cv8UC3) == 0)
                         return null;
                 }
             }
@@ -289,7 +288,7 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     public bool OverrideImage(string imageName, MaaBgrFrame image)
     {
         ArgumentNullException.ThrowIfNull(image);
-        if (string.IsNullOrWhiteSpace(imageName) || !TryGetOpenCvMatType(image.Channels, out var matType))
+        if (string.IsNullOrWhiteSpace(imageName) || !TryNormalizeToBgr24(image, out var bgrPixels))
             return false;
 
         var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
@@ -298,12 +297,11 @@ public sealed class NativeMaaActionContext : IMaaActionContext
 
         try
         {
-            var packed = PackContiguousPixels(image);
             unsafe
             {
-                fixed (byte* ptr = packed)
+                fixed (byte* ptr = bgrPixels)
                 {
-                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, matType) == 0)
+                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, Cv8UC3) == 0)
                         return false;
                 }
             }
@@ -559,6 +557,62 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     private nint GetResourceHandle()
         => _taskerHandle != nint.Zero ? MaaNativeInterop.MaaTaskerGetResource(_taskerHandle) : nint.Zero;
 
+    public static bool TryNormalizeToBgr24(MaaBgrFrame frame, out byte[] bgrPixels)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        var width = frame.Width;
+        var height = frame.Height;
+        var src = frame.Data;
+        var stride = frame.Stride;
+
+        if (frame.Channels == 3)
+        {
+            bgrPixels = PackContiguousPixels(frame);
+            return true;
+        }
+
+        if (frame.Channels == 1)
+        {
+            var dst = new byte[checked(width * height * 3)];
+            var dstIdx = 0;
+            for (var y = 0; y < height; y++)
+            {
+                var rowStart = y * stride;
+                for (var x = 0; x < width; x++)
+                {
+                    var g = src[rowStart + x];
+                    dst[dstIdx++] = g;
+                    dst[dstIdx++] = g;
+                    dst[dstIdx++] = g;
+                }
+            }
+            bgrPixels = dst;
+            return true;
+        }
+
+        if (frame.Channels == 4)
+        {
+            var dst = new byte[checked(width * height * 3)];
+            var dstIdx = 0;
+            for (var y = 0; y < height; y++)
+            {
+                var rowStart = y * stride;
+                for (var x = 0; x < width; x++)
+                {
+                    var srcIdx = rowStart + x * 4;
+                    dst[dstIdx++] = src[srcIdx];
+                    dst[dstIdx++] = src[srcIdx + 1];
+                    dst[dstIdx++] = src[srcIdx + 2];
+                }
+            }
+            bgrPixels = dst;
+            return true;
+        }
+
+        bgrPixels = [];
+        return false;
+    }
+
     public static byte[] PackContiguousPixels(MaaBgrFrame frame)
     {
         ArgumentNullException.ThrowIfNull(frame);
@@ -721,6 +775,9 @@ internal sealed class NativeMaaControllerContext(Func<nint> getControllerHandle)
         return id != 0 && MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
     }
 
+    internal static long NormalizeShellTimeoutMs(long timeoutMs)
+        => timeoutMs == -1 ? -1 : Math.Max(0, timeoutMs);
+
     public string? Shell(string command, long timeoutMs = 20000)
     {
         if (string.IsNullOrWhiteSpace(command))
@@ -729,7 +786,7 @@ internal sealed class NativeMaaControllerContext(Func<nint> getControllerHandle)
         if (ctrl == nint.Zero)
             return null;
 
-        var id = MaaNativeInterop.MaaControllerPostShell(ctrl, command, Math.Max(0, timeoutMs));
+        var id = MaaNativeInterop.MaaControllerPostShell(ctrl, command, NormalizeShellTimeoutMs(timeoutMs));
         if (id == 0 || MaaNativeInterop.MaaControllerWait(ctrl, id) != MaaStatus.Succeeded)
             return null;
 
@@ -799,7 +856,7 @@ internal sealed class NativeMaaResourceContext(Func<nint> getResourceHandle) : I
     public bool OverrideImage(string imageName, MaaBgrFrame image)
     {
         ArgumentNullException.ThrowIfNull(image);
-        if (string.IsNullOrWhiteSpace(imageName) || !NativeMaaActionContext.TryGetOpenCvMatType(image.Channels, out var matType))
+        if (string.IsNullOrWhiteSpace(imageName) || !NativeMaaActionContext.TryNormalizeToBgr24(image, out var bgrPixels))
             return false;
 
         var res = getResourceHandle();
@@ -812,12 +869,11 @@ internal sealed class NativeMaaResourceContext(Func<nint> getResourceHandle) : I
 
         try
         {
-            var packed = NativeMaaActionContext.PackContiguousPixels(image);
             unsafe
             {
-                fixed (byte* ptr = packed)
+                fixed (byte* ptr = bgrPixels)
                 {
-                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, matType) == 0)
+                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, NativeMaaActionContext.Cv8UC3) == 0)
                         return false;
                 }
             }

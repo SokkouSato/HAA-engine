@@ -2,9 +2,28 @@
   "schema": "golden_manifest.v1",
   "legacy_repo": {
     "name": "HAA-wt-exp-lite",
-    "commit_sha": "0000000000000000000000000000000000000000",
-    "captured_at_utc": "2026-12-25T10:20:00Z",
-    "source": "offline_baseline"
+    "commit_sha": "875322dac7e34001ebea1a27fa97733ba5cea9e9",
+    "captured_at_utc": "2026-12-25T19:05:05Z",
+    "source": "legacy_checkout",
+    "discovered_decorators": [
+      "AutoCombat",
+      "CloseTeamSelect",
+      "CombatDrink",
+      "Counter",
+      "Debug",
+      "DungeonFail",
+      "Formation",
+      "GoBack",
+      "GroupAvatarInfo",
+      "InfoShareAction",
+      "MissionLogic",
+      "QuestSelect",
+      "ResourceRecord",
+      "SelectSupport",
+      "TeamSelect",
+      "TraverseMatch",
+      "WeeklyMission"
+    ]
   },
   "shared_fixtures": {
     "support_rules": {
@@ -16,6 +35,11 @@
       "path": "tests/golden/support_replay_v1.json",
       "schema": "support_replay.v1",
       "sha256": "bfa751f95fb19cedcd9b443dd717984265395763ea8aa489f4dc7ed2936df6b4"
+    },
+    "support_replay_jsonl": {
+      "path": "tests/golden/support_replay_dump_v1.jsonl",
+      "schema": "support_replay_dump.v1.jsonl",
+      "sha256": "7e7b95fcf68513758b847bcc52f9df72c103083b867bc7fcf7da58616a965860"
     }
   },
   "waves": [
@@ -70,7 +94,7 @@
           "fixture": "tests/golden/wave1/resource_record.v1.json",
           "schema": "wave1_action_golden.v1",
           "legacy_source": "src/agent/custom/action/resource_record.py",
-          "sha256": "403ff0a1a26b4b6fecb6ba891e2dd125bfecfe2b4670774dd1af61f5bde7a0ae"
+          "sha256": "5dc716852c5204b88f9eba9a690cdd982b66a9cbea7989f139acc68b66546b23"
         }
       ]
     }

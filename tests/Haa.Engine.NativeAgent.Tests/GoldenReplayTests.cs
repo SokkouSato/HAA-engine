@@ -79,7 +79,7 @@ internal static class GoldenReplayTests
 
         // Verify shared fixtures exist and match declared SHA-256 digests.
         var shared = manifest["shared_fixtures"]!.AsObject();
-        foreach (var key in new[] { "support_rules", "support_replay" })
+        foreach (var key in new[] { "support_rules", "support_replay", "support_replay_jsonl" })
         {
             var entry = shared[key]!.AsObject();
             var rel = entry["path"]!.GetValue<string>();
@@ -186,7 +186,98 @@ internal static class GoldenReplayTests
         foreach (var required in new[] { "scoring", "filtering", "ocr_fallback", "action_trace" })
             Assert.True(categories.Contains(required), $"support_replay.v1 missing required category '{required}'.");
 
+        // Also replay real support_replay.py schema_version=1 JSONL fixture through SupportRuleVm.
+        var jsonlPath = Path.Combine(repoRoot, "tests", "golden", "support_replay_dump_v1.jsonl");
+        Assert.True(File.Exists(jsonlPath), "support_replay_dump_v1.jsonl fixture missing.");
+        var jsonlLines = File.ReadAllLines(jsonlPath).Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+        Assert.True(jsonlLines.Count >= 3, "Expected at least 3 JSONL replay records.");
+        for (var i = 0; i < jsonlLines.Count; i++)
+        {
+            var rec = JsonNode.Parse(jsonlLines[i])!.AsObject();
+            Assert.Equal(1, rec["schema_version"]!.GetValue<int>(), $"JSONL line {i}: expected schema_version=1.");
+            var rule = rec["rule"]!.AsObject();
+            var arData = rule["ar_data"] as JsonObject ?? new JsonObject();
+            var filterExpr = rule["filter_expression"]?.GetValue<string>()
+                             ?? rule["filter"]?.GetValue<string>()
+                             ?? "";
+            var sortObj = rule["sort"] as JsonObject;
+            var scoreExpr = sortObj?["formula"]?.GetValue<string>()
+                            ?? rule["score_formula"]?.GetValue<string>()
+                            ?? rule["score_expression"]?.GetValue<string>()
+                            ?? rule["score"]?.GetValue<string>()
+                            ?? "ATK";
+
+            var compiledFilter = SupportRuleVm.CompileFilterExpression(filterExpr);
+            Assert.True(compiledFilter.IsValid, $"JSONL line {i}: filter compile failed: {compiledFilter.Error}");
+            var compiledScore = SupportRuleVm.CompileScoreFormula(scoreExpr);
+            Assert.True(compiledScore.IsValid, $"JSONL line {i}: score compile failed: {compiledScore.Error}");
+
+            var scored = new List<(int Index, JsonObject Card, double Score)>();
+            var candidates = rec["candidates"]!.AsArray().OfType<JsonObject>().ToList();
+            for (var cIdx = 0; cIdx < candidates.Count; cIdx++)
+            {
+                var card = candidates[cIdx];
+                var adapted = AdaptJsonlCardToRuleCandidate(card);
+                var cand = Program.BuildCandidate(adapted, arData);
+                if (!compiledFilter.Program!.Evaluate(cand))
+                    continue;
+                var eval = compiledScore.Program!.Evaluate(Program.BuildStats(adapted));
+                Assert.True(eval.Ok, $"JSONL line {i}: score eval failed: {eval.Error}");
+                scored.Add((cIdx, card, eval.Score));
+            }
+
+            scored.Sort((a, b) =>
+            {
+                var cmp = b.Score.CompareTo(a.Score);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+
+            var actualSelected = scored.Count > 0 ? scored[0].Card : null;
+            var expectedSelected = rec["selected"] as JsonObject;
+            if (expectedSelected is null)
+            {
+                Assert.True(actualSelected is null, $"JSONL line {i}: expected null selected card.");
+            }
+            else
+            {
+                Assert.NotNull(actualSelected, $"JSONL line {i}: expected selected card but got null.");
+                Assert.Equal(expectedSelected["character_id"]!.GetValue<string>(), actualSelected!["character_id"]!.GetValue<string>(), $"JSONL line {i}: character_id");
+                Assert.Equal(expectedSelected["ar_id"]!.GetValue<string>(), actualSelected["ar_id"]!.GetValue<string>(), $"JSONL line {i}: ar_id");
+                Assert.Equal(expectedSelected["page_index"]!.GetValue<int>(), actualSelected["page_index"]!.GetValue<int>(), $"JSONL line {i}: page_index");
+                Assert.Equal(expectedSelected["slot_index"]!.GetValue<int>(), actualSelected["slot_index"]!.GetValue<int>(), $"JSONL line {i}: slot_index");
+            }
+        }
+
         return Task.CompletedTask;
+    }
+
+    private static JsonObject AdaptJsonlCardToRuleCandidate(JsonObject card)
+    {
+        var cid = card["character_id"]?.ToString() ?? "";
+        var arId = card["ar_id"]?.GetValue<string>() ?? "";
+        var matchedNames = new JsonArray();
+        if (!string.IsNullOrWhiteSpace(arId))
+            matchedNames.Add((JsonNode?)JsonValue.Create(arId));
+
+        return new JsonObject
+        {
+            ["character_name"] = cid,
+            ["character_id"] = cid,
+            ["element"] = card["element"]?.GetValue<string>() ?? "",
+            ["Level"] = card["Level"]?.DeepClone(),
+            ["HP"] = card["HP"]?.DeepClone(),
+            ["ATK"] = card["ATK"]?.DeepClone(),
+            ["S.A.Lv"] = card["S.A.Lv"]?.DeepClone(),
+            ["Skill"] = card["Skill"]?.DeepClone(),
+            ["AR_Lv"] = card["AR_Lv"]?.DeepClone(),
+            ["is_friend"] = card["is_friend"]?.DeepClone(),
+            ["AR"] = new JsonObject
+            {
+                ["matched"] = !string.IsNullOrWhiteSpace(arId),
+                ["name"] = arId,
+                ["matched_names"] = matchedNames
+            }
+        };
     }
 
     public static Task TestWave1ActionGoldenFixturesAsync()
@@ -628,6 +719,18 @@ internal static class GoldenReplayTests
             {
                 Assert.NotNull(snap.Dp, $"{prefix}: DP expected non-null.");
                 Assert.Equal(dpObj["value"]!.GetValue<int>(), snap.Dp!.Value, $"{prefix}: DP.value mismatch.");
+            }
+        }
+
+        if (expected["absent_resources"] is JsonArray absentArr && absentArr.Count > 0)
+        {
+            var statePath = Path.Combine(workspaceRoot, "data", "state.json");
+            var rawObj = JsonNode.Parse(File.ReadAllText(statePath))!.AsObject();
+            var resObj = rawObj["HAA"]?["resources"] as JsonObject;
+            if (resObj is not null)
+            {
+                foreach (var key in ReadStringArray(absentArr))
+                    Assert.False(resObj.ContainsKey(key), $"{prefix}: expected resource '{key}' to remain absent under sparse update.");
             }
         }
 

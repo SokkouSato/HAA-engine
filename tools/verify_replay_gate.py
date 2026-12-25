@@ -34,15 +34,33 @@ from typing import Any
 MANIFEST_SCHEMA = "golden_manifest.v1"
 SUPPORT_RULES_SCHEMA = "rule_bc.v1.golden"
 SUPPORT_REPLAY_SCHEMA = "support_replay.v1"
+SUPPORT_REPLAY_JSONL_SCHEMA = "support_replay_dump.v1.jsonl"
 WAVE1_ACTION_SCHEMA = "wave1_action_golden.v1"
 
+SANITIZED_JSONL_CARD_FIELDS = frozenset(
+    {
+        "character_id",
+        "ar_id",
+        "element",
+        "Level",
+        "HP",
+        "ATK",
+        "S.A.Lv",
+        "Skill",
+        "AR_Lv",
+        "is_friend",
+        "page_index",
+        "slot_index",
+    }
+)
 REQUIRED_REPLAY_CATEGORIES = frozenset({"scoring", "filtering", "ocr_fallback", "action_trace"})
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_DECORATOR_RE = re.compile(r"""@AgentServer\.custom_action\(\s*["']([^"']+)["']\s*\)""")
+_DECORATOR_RE = re.compile(r"""@AgentServer\.custom_(?:action|recognition)\(\s*["']([^"']+)["']\s*\)""")
 _HANDLER_NAME_CONST_RE = re.compile(r'public\s+const\s+string\s+HandlerName\s*=\s*"([^"]+)"\s*;')
-_CLASS_NAME_RE = re.compile(r'\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b')
+_CLASS_DEF_RE = re.compile(r'\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b')
 _REG_HANDLER_REF_RE = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\.HandlerName\b')
+_DESCRIPTOR_LITERAL_RE = re.compile(r'\bnew(?:\s+NativeHandlerDescriptor)?\s*\(\s*"([^"]+)"\s*,\s*NativeHandlerKind\.(?:Action|Recognizer)')
 
 MAX_EXPRESSION_LENGTH = 4096
 MAX_RECURSION_DEPTH = 64
@@ -905,10 +923,6 @@ def _ref_run_resource_record(
     if changed:
         haa = env.state_root.setdefault("HAA", {})
         res = haa.setdefault("resources", {})
-        res.setdefault("DP", {"value": 0, "last_updated": 0})
-        res.setdefault("AP", {"value": 0, "upper_limit": 0, "last_updated": 0})
-        res.setdefault("Stone", 0)
-        res.setdefault("RF", 0)
         if stone is not None:
             res["Stone"] = stone
         if rf is not None:
@@ -975,6 +989,10 @@ def _check_expected_env(prefix: str, env: RefActionEnv, expected: dict[str, Any]
             else:
                 if res.get(rk) != rv:
                     errors.append(f"{prefix}: resources.{rk} expected {rv!r}, got {res.get(rk)!r}")
+    for absent_key in expected.get("absent_resources", []):
+        res = (env.state_root.get("HAA") or {}).get("resources") or {}
+        if absent_key in res:
+            errors.append(f"{prefix}: resources.{absent_key} expected absent (sparse update), got {res.get(absent_key)!r}")
     for pk, pv in expected.get("preserved_keys", {}).items():
         actual_pv = (env.state_root.get("HAA") or {}).get(pk)
         if actual_pv != pv:
@@ -987,29 +1005,59 @@ def _check_expected_env(prefix: str, env: RefActionEnv, expected: dict[str, Any]
 # ---------------------------------------------------------------------------
 
 
+def _extract_class_handler_names(cs_text: str) -> dict[str, str]:
+    """Extracts (ClassName -> HandlerName) pairs from a C# source file, supporting multiple classes per file."""
+    class_matches = list(_CLASS_DEF_RE.finditer(cs_text))
+    const_matches = list(_HANDLER_NAME_CONST_RE.finditer(cs_text))
+    mapping: dict[str, str] = {}
+    for cm in const_matches:
+        h_name = cm.group(1)
+        owner = ""
+        for cls_m in class_matches:
+            if cls_m.start() < cm.start():
+                owner = cls_m.group(1)
+            else:
+                break
+        if owner:
+            mapping[owner] = h_name
+        else:
+            mapping[h_name] = h_name
+    return mapping
+
+
 def discover_registered_native_handlers(repo_root: Path) -> set[str]:
-    """Extracts registered native handler names from src/Haa.Engine.NativeAgent."""
+    """Extracts registered native handler names from Actions/, Recognizers/, NativeAgentCatalog.cs, and Wave* files."""
     native_root = repo_root / "src" / "Haa.Engine.NativeAgent"
-    actions_dir = native_root / "Actions"
     class_to_handler: dict[str, str] = {}
     handlers: set[str] = set()
 
-    if actions_dir.is_dir():
-        for cs_file in sorted(actions_dir.glob("*.cs")):
+    for sub_dir_name in ("Actions", "Recognizers"):
+        sub_dir = native_root / sub_dir_name
+        if not sub_dir.is_dir():
+            continue
+        for cs_file in sorted(sub_dir.glob("*.cs")):
             text = cs_file.read_text(encoding="utf-8")
-            cls_match = _CLASS_NAME_RE.search(text)
-            name_match = _HANDLER_NAME_CONST_RE.search(text)
-            if name_match:
-                h_name = name_match.group(1)
+            extracted = _extract_class_handler_names(text)
+            for cls_name, h_name in extracted.items():
+                class_to_handler[cls_name] = h_name
                 handlers.add(h_name)
-                if cls_match:
-                    class_to_handler[cls_match.group(1)] = h_name
 
-    for reg_file in sorted(native_root.glob("Wave*NativeAgentRegistration.cs")):
+    catalog_files: list[Path] = []
+    catalog_cs = native_root / "NativeAgentCatalog.cs"
+    if catalog_cs.is_file():
+        catalog_files.append(catalog_cs)
+    for pattern in ("Wave*NativeAgentRegistration.cs", "Wave*NativeAgentModule.cs", "Wave*NativeHandlerModule.cs"):
+        for f in sorted(native_root.glob(pattern)):
+            if f not in catalog_files:
+                catalog_files.append(f)
+
+    for reg_file in catalog_files:
         text = reg_file.read_text(encoding="utf-8")
         for cls_ref in _REG_HANDLER_REF_RE.findall(text):
             if cls_ref in class_to_handler:
                 handlers.add(class_to_handler[cls_ref])
+        for literal_name in _DESCRIPTOR_LITERAL_RE.findall(text):
+            handlers.add(literal_name)
 
     return handlers
 
@@ -1045,6 +1093,7 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> tuple[dict[str, A
         for key, expected_schema in (
             ("support_rules", SUPPORT_RULES_SCHEMA),
             ("support_replay", SUPPORT_REPLAY_SCHEMA),
+            ("support_replay_jsonl", SUPPORT_REPLAY_JSONL_SCHEMA),
         ):
             entry = shared.get(key)
             if not isinstance(entry, dict):
@@ -1071,14 +1120,18 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> tuple[dict[str, A
                 errors.append(
                     f"Shared fixture {key} ({rel}) sha256 mismatch: manifest={decl_hash}, actual={actual_hash}"
                 )
-            try:
-                fdata = json.loads(fpath.read_text(encoding="utf-8"))
-                if fdata.get("schema") != expected_schema:
-                    errors.append(
-                        f"Shared fixture {rel} schema expected {expected_schema!r}, got {fdata.get('schema')!r}"
-                    )
-            except (OSError, json.JSONDecodeError) as exc:
-                errors.append(f"Failed to parse shared fixture {rel}: {exc}")
+            if expected_schema == SUPPORT_REPLAY_JSONL_SCHEMA:
+                _, parse_errs = parse_support_replay_jsonl(fpath)
+                errors.extend(parse_errs)
+            else:
+                try:
+                    fdata = json.loads(fpath.read_text(encoding="utf-8"))
+                    if fdata.get("schema") != expected_schema:
+                        errors.append(
+                            f"Shared fixture {rel} schema expected {expected_schema!r}, got {fdata.get('schema')!r}"
+                        )
+                except (OSError, json.JSONDecodeError) as exc:
+                    errors.append(f"Failed to parse shared fixture {rel}: {exc}")
 
     waves = manifest.get("waves")
     if not isinstance(waves, list) or not waves:
@@ -1363,6 +1416,157 @@ def verify_support_replay_v1(
     return errors
 
 
+def jsonl_card_to_rule_candidate(card: dict[str, Any]) -> dict[str, Any]:
+    """Converts a sanitized support_replay.py schema_version=1 card into a support_rules.py candidate."""
+    cid = str(card.get("character_id") or "").strip()
+    ar_id = str(card.get("ar_id") or "").strip()
+    return {
+        "character_name": cid,
+        "character_id": cid,
+        "element": str(card.get("element") or "").strip().lower(),
+        "Level": card.get("Level", 0),
+        "HP": card.get("HP", 0),
+        "ATK": card.get("ATK", 0),
+        "S.A.Lv": card.get("S.A.Lv", 0),
+        "Skill": card.get("Skill", 0),
+        "AR_Lv": card.get("AR_Lv", 0),
+        "is_friend": bool(card.get("is_friend", False)),
+        "AR": {
+            "matched": bool(ar_id),
+            "name": ar_id,
+            "matched_names": [ar_id] if ar_id else [],
+        },
+    }
+
+
+def _jsonl_card_identity(card: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(card.get("character_id") or "").strip(),
+        str(card.get("ar_id") or "").strip(),
+        int(card.get("page_index", 0)),
+        int(card.get("slot_index", 0)),
+    )
+
+
+def parse_support_replay_jsonl(jsonl_path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parses and validates a support_replay.py schema_version=1 JSONL file."""
+    records: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        raw_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return [], [f"Failed to read support_replay JSONL {jsonl_path}: {exc}"]
+
+    for line_no, raw in enumerate(raw_lines, start=1):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{jsonl_path.name}:{line_no}: invalid JSON: {exc}")
+            continue
+        if not isinstance(obj, dict):
+            errors.append(f"{jsonl_path.name}:{line_no}: line must be a JSON object")
+            continue
+        if obj.get("schema_version") != 1:
+            errors.append(
+                f"{jsonl_path.name}:{line_no}: schema_version expected 1, got {obj.get('schema_version')!r}"
+            )
+        for req_key in ("ts", "pages_scanned", "rule", "candidates", "selected", "backend_summary"):
+            if req_key not in obj:
+                errors.append(f"{jsonl_path.name}:{line_no}: missing required key {req_key!r}")
+        candidates = obj.get("candidates")
+        if not isinstance(candidates, list):
+            errors.append(f"{jsonl_path.name}:{line_no}: 'candidates' must be a list")
+        else:
+            for cidx, card in enumerate(candidates):
+                if not isinstance(card, dict):
+                    errors.append(f"{jsonl_path.name}:{line_no}: candidates[{cidx}] must be an object")
+                    continue
+                missing = sorted(SANITIZED_JSONL_CARD_FIELDS - set(card.keys()))
+                if missing:
+                    errors.append(
+                        f"{jsonl_path.name}:{line_no}: candidates[{cidx}] missing fields: {', '.join(missing)}"
+                    )
+        records.append(obj)
+
+    if not records and not errors:
+        errors.append(f"{jsonl_path.name}: JSONL file must contain at least one schema_version=1 record")
+    return records, errors
+
+
+def verify_support_replay_jsonl(
+    jsonl_path: Path,
+    eval_score_fn=ref_eval_score,
+    eval_filter_fn=ref_eval_filter,
+) -> list[str]:
+    """Replays real support_replay.py schema_version=1 JSONL records against filter + score evaluators."""
+    records, errors = parse_support_replay_jsonl(jsonl_path)
+    if errors:
+        return errors
+
+    for idx, rec in enumerate(records):
+        rule = rec.get("rule") or {}
+        if not isinstance(rule, dict):
+            errors.append(f"support_replay_jsonl[{idx}]: 'rule' must be an object")
+            continue
+
+        ar_data = rule.get("ar_data") if isinstance(rule.get("ar_data"), dict) else {}
+        filter_expr = str(rule.get("filter_expression") or rule.get("filter") or "").strip()
+        sort_cfg = rule.get("sort") if isinstance(rule.get("sort"), dict) else {}
+        score_expr = str(
+            sort_cfg.get("formula")
+            or rule.get("score_formula")
+            or rule.get("score_expression")
+            or rule.get("score")
+            or "ATK"
+        ).strip()
+
+        matched: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+        for cidx, card in enumerate(rec.get("candidates") or []):
+            cand = jsonl_card_to_rule_candidate(card)
+            try:
+                if eval_filter_fn(filter_expr, cand, ar_data):
+                    matched.append((cidx, card, cand))
+            except ValueError as exc:
+                errors.append(f"support_replay_jsonl[{idx}]: filter error: {exc}")
+                matched = []
+                break
+
+        scored: list[tuple[float, int, dict[str, Any]]] = []
+        for cidx, card, cand in matched:
+            try:
+                score = eval_score_fn(score_expr, cand)
+            except ValueError as exc:
+                errors.append(f"support_replay_jsonl[{idx}]: score error: {exc}")
+                scored = []
+                break
+            scored.append((score, cidx, card))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        actual_selected = scored[0][2] if scored else None
+        expected_selected = rec.get("selected")
+
+        if expected_selected is None:
+            if actual_selected is not None:
+                errors.append(
+                    f"support_replay_jsonl[{idx}]: expected selected=None, got {_jsonl_card_identity(actual_selected)}"
+                )
+        else:
+            if actual_selected is None:
+                errors.append(
+                    f"support_replay_jsonl[{idx}]: expected selected={_jsonl_card_identity(expected_selected)}, got None"
+                )
+            elif _jsonl_card_identity(actual_selected) != _jsonl_card_identity(expected_selected):
+                errors.append(
+                    f"support_replay_jsonl[{idx}]: selected mismatch: expected "
+                    f"{_jsonl_card_identity(expected_selected)}, got {_jsonl_card_identity(actual_selected)}"
+                )
+
+    return errors
+
+
 def verify_wave1_action_fixtures(repo_root: Path, manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     for wave in manifest.get("waves", []):
@@ -1463,6 +1667,16 @@ def verify_legacy_repo(
                     eval_filter_fn=mod.eval_filter_expression,
                 )
             )
+            jsonl_entry = (manifest.get("shared_fixtures") or {}).get("support_replay_jsonl")
+            if isinstance(jsonl_entry, dict) and jsonl_entry.get("path"):
+                jsonl_path = repo_root / jsonl_entry["path"]
+                errors.extend(
+                    verify_support_replay_jsonl(
+                        jsonl_path,
+                        eval_score_fn=mod.eval_score_expression,
+                        eval_filter_fn=mod.eval_filter_expression,
+                    )
+                )
 
     return errors
 
@@ -1489,8 +1703,10 @@ def run_replay_gate(
     errors.extend(verify_registered_handler_coverage(repo_root, manifest))
     support_rules_path = (repo_root / manifest["shared_fixtures"]["support_rules"]["path"]).resolve()
     replay_path = (repo_root / manifest["shared_fixtures"]["support_replay"]["path"]).resolve()
+    replay_jsonl_path = (repo_root / manifest["shared_fixtures"]["support_replay_jsonl"]["path"]).resolve()
     errors.extend(verify_support_rules_golden(support_rules_path))
     errors.extend(verify_support_replay_v1(replay_path))
+    errors.extend(verify_support_replay_jsonl(replay_jsonl_path))
     errors.extend(verify_wave1_action_fixtures(repo_root, manifest))
 
     if strict_legacy or legacy_repo_dir:

@@ -795,6 +795,7 @@ public static class MaaAdapterTests
             Assert.True(binding.IsDisposed);
             Assert.False(adapter.HasAllocatedEventSinkPin);
 
+            var idxAgentDisconnect = trace.FindIndex(s => s == "AgentDisconnect");
             var idxPostStop = trace.FindIndex(s => s.StartsWith("TaskerPostStop:", StringComparison.Ordinal));
             var idxRemoveSink = trace.FindIndex(s => s.StartsWith("TaskerRemoveSink:", StringComparison.Ordinal));
             var idxTaskerDestroy = trace.FindIndex(s => s.StartsWith("TaskerDestroy:", StringComparison.Ordinal));
@@ -803,6 +804,8 @@ public static class MaaAdapterTests
             var idxUnregAct = trace.FindIndex(s => s.StartsWith("UnregisterAction:Act1", StringComparison.Ordinal));
             var idxResDestroy = trace.FindIndex(s => s.StartsWith("ResourceDestroy:", StringComparison.Ordinal));
 
+            Assert.True(idxAgentDisconnect >= 0 && idxAgentDisconnect < idxTaskerDestroy,
+                $"Expected AgentDisconnect before TaskerDestroy, trace: {string.Join(" -> ", trace)}");
             Assert.True(idxPostStop >= 0 && idxRemoveSink > idxPostStop);
             Assert.True(idxTaskerDestroy > idxRemoveSink);
             Assert.True(idxAgentDestroy > idxTaskerDestroy);
@@ -890,7 +893,36 @@ public static class MaaAdapterTests
                 Assert.Equal((byte)11, packed[rowBytes]);
             }
 
-            // 4. IMaaActionContext default interface implementations forward Click/Touch to Controller
+            // 4. BGR24 normalization for 1-ch grayscale, 3-ch BGR, 4-ch BGRA, and Shell -1 infinite-wait sentinel
+            var gray = new MaaBgrFrame([10, 20, 99, 30, 40, 88], width: 2, height: 2, channels: 1, stride: 3);
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24(gray, out var grayBgr));
+            Assert.Equal(2 * 2 * 3, grayBgr.Length);
+            Assert.Equal((byte)10, grayBgr[0]);
+            Assert.Equal((byte)10, grayBgr[1]);
+            Assert.Equal((byte)10, grayBgr[2]);
+            Assert.Equal((byte)40, grayBgr[9]);
+            Assert.Equal((byte)40, grayBgr[10]);
+            Assert.Equal((byte)40, grayBgr[11]);
+
+            var bgra = new MaaBgrFrame([1, 2, 3, 255, 4, 5, 6, 128], width: 2, height: 1, channels: 4, stride: 8);
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24(bgra, out var bgraBgr));
+            Assert.Equal(2 * 1 * 3, bgraBgr.Length);
+            Assert.Equal((byte)1, bgraBgr[0]);
+            Assert.Equal((byte)2, bgraBgr[1]);
+            Assert.Equal((byte)3, bgraBgr[2]);
+            Assert.Equal((byte)4, bgraBgr[3]);
+            Assert.Equal((byte)5, bgraBgr[4]);
+            Assert.Equal((byte)6, bgraBgr[5]);
+
+            var invalid2Ch = new MaaBgrFrame(new byte[8], width: 2, height: 2, channels: 2);
+            Assert.False(NativeMaaActionContext.TryNormalizeToBgr24(invalid2Ch, out _));
+
+            Assert.Equal(-1L, NativeMaaControllerContext.NormalizeShellTimeoutMs(-1));
+            Assert.Equal(0L, NativeMaaControllerContext.NormalizeShellTimeoutMs(0));
+            Assert.Equal(0L, NativeMaaControllerContext.NormalizeShellTimeoutMs(-50));
+            Assert.Equal(20000L, NativeMaaControllerContext.NormalizeShellTimeoutMs(20000));
+
+            // 5. IMaaActionContext default interface implementations forward Click/Touch to Controller
             IMaaActionContext fakeCtx = new MinimalWave1ActionContext();
             Assert.True(fakeCtx.Controller.Click(10, 20));
             Assert.True(fakeCtx.Controller.TouchDown(0, 10, 20));
@@ -1015,6 +1047,26 @@ public static class MaaAdapterTests
             Assert.Equal("MISSING_NATIVE_HANDLERS", rMissing.ReasonCode);
             Assert.Contains("LegacyPythonAction", rMissing.Message);
 
+            // 2b. Auto mode fails closed with MISSING_NATIVE_HANDLERS when MissingHandlers > 0 and no agent/main.py exists
+            using var noAgentWs = new TempWorkspace();
+            var noAgentAssets = Path.Combine(noAgentWs.Root, "assets");
+            var noAgentPipelineDir = Path.Combine(noAgentAssets, "resource", "base", "pipeline");
+            Directory.CreateDirectory(noAgentPipelineDir);
+            Directory.CreateDirectory(Path.Combine(noAgentAssets, "data"));
+            File.Copy(Path.Combine(assets, "interface.json"), Path.Combine(noAgentAssets, "interface.json"));
+            File.Copy(Path.Combine(assets, "data", "task_capabilities.json"), Path.Combine(noAgentAssets, "data", "task_capabilities.json"));
+            File.Copy(Path.Combine(pipelineDir, "flow.json"), Path.Combine(noAgentPipelineDir, "flow.json"));
+            var autoMissingBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: noAgentAssets, AgentMode: "auto"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, noAgentWs.Root, "MaaFramework.dll", null, [noAgentWs.Root]), new FakeMaaSession()),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                customHandlers: fullRegistry);
+            var rAutoMissing = await autoMissingBackend.ExecuteAsync(new ExecutionContextInfo("intent-auto-missing", mixedCommit, noAgentWs.Root), CancellationToken.None);
+            Assert.False(rAutoMissing.Succeeded);
+            Assert.Equal("MISSING_NATIVE_HANDLERS", rAutoMissing.ReasonCode);
+            Assert.Contains("LegacyPythonAction", rAutoMissing.Message);
+
             // 3. Coexistence mode: RegisterCustomHandlers executes AFTER ConnectAgentAsync
             var fakePy = Path.Combine(ws.Root, "python.exe");
             File.WriteAllText(fakePy, "");
@@ -1042,7 +1094,77 @@ public static class MaaAdapterTests
             Assert.True(coexLauncher.CapturedEnv is not null && coexLauncher.CapturedEnv.ContainsKey("HAA_AGENT_SKIP_HANDLERS"));
             Assert.True(coexLauncher.CapturedEnv!.ContainsKey("HAA_SESSION_STATE_PATH"));
 
-            // 4. Verify `haa --help` documents --no-agent and --agent-mode
+            // 4. Verify MaaPipelineHandlerAnalyzer resolves [Anchor] edges (matching real reward.json pattern)
+            using var anchorWs = new TempWorkspace();
+            var anchorPipelineDir = Path.Combine(anchorWs.Root, "bundle", "pipeline");
+            Directory.CreateDirectory(anchorPipelineDir);
+            File.WriteAllText(Path.Combine(anchorPipelineDir, "reward.json"), """
+            {
+              "Reward.Entry": {
+                "next": ["Reward.SelectEvent"]
+              },
+              "Reward.SelectEvent": {
+                "next": ["Reward.EventSelected"]
+              },
+              "Reward.EventSelected": {
+                "anchor": { "Reward.AfterMissionClaim": "Reward.SelectWeekly" },
+                "next": ["Reward.Get"]
+              },
+              "Reward.SelectWeekly": {
+                "next": ["Reward.WeeklySelected"]
+              },
+              "Reward.WeeklySelected": {
+                "anchor": { "Reward.AfterMissionClaim": "Reward.Back" },
+                "next": ["Reward.Get"]
+              },
+              "Reward.Get": {
+                "next": ["Reward.Get1", "[Anchor]Reward.AfterMissionClaim"]
+              },
+              "Reward.Get1": {
+                "next": ["Reward.Get1", "[Anchor]Reward.AfterMissionClaim"]
+              },
+              "Reward.Back": {
+                "action": { "type": "Custom", "param": { "custom_action": "Counter" } }
+              },
+              "Reward.Unresolved": {
+                "next": ["[Anchor]Reward.MissingAnchor"]
+              }
+            }
+            """);
+
+            var anchorReport = MaaPipelineHandlerAnalyzer.Analyze(
+                [Path.Combine(anchorWs.Root, "bundle")],
+                [new CompiledTaskCommitment("Reward.Entry", null, "Reward", new Dictionary<string, string>(), "{}")],
+                fullRegistry);
+            Assert.False(anchorReport.HasUncertainCoverage, string.Join("; ", anchorReport.Diagnostics));
+            Assert.True(anchorReport.IsComplete, string.Join("; ", anchorReport.Diagnostics));
+            Assert.True(anchorReport.RequiredActions.Contains("Counter"),
+                "Anchor expansion must reach Reward.Back and discover its custom action.");
+
+            var missingAnchorReport = MaaPipelineHandlerAnalyzer.Analyze(
+                [Path.Combine(anchorWs.Root, "bundle")],
+                [new CompiledTaskCommitment("Reward.Unresolved", null, "RewardBad", new Dictionary<string, string>(), "{}")],
+                fullRegistry);
+            Assert.True(missingAnchorReport.HasUncertainCoverage,
+                "Unresolved [Anchor] edge must remain fail-closed uncertain.");
+
+            // When HAA_LEGACY_REPO_DIR is configured, also verify against real reward.json in assets/resource/base
+            var legacyRepoDir = (Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR") ?? "").Trim();
+            if (!string.IsNullOrEmpty(legacyRepoDir))
+            {
+                var realBaseBundle = Path.Combine(legacyRepoDir, "assets", "resource", "base");
+                if (Directory.Exists(Path.Combine(realBaseBundle, "pipeline")))
+                {
+                    var realRewardReport = MaaPipelineHandlerAnalyzer.Analyze(
+                        [realBaseBundle],
+                        [new CompiledTaskCommitment("Reward.Entry", null, "Reward", new Dictionary<string, string>(), "{}")],
+                        fullRegistry);
+                    Assert.False(realRewardReport.HasUncertainCoverage,
+                        $"Real reward.json Reward.Entry had uncertain coverage: {string.Join("; ", realRewardReport.Diagnostics)}");
+                }
+            }
+
+            // 5. Verify `haa --help` documents --no-agent and --agent-mode
             var prevOut = Console.Out;
             try
             {

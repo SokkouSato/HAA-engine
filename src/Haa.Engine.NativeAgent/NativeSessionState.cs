@@ -325,7 +325,7 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
                 {
                     return;
                 }
-                catch (IOException) when (attempt + 1 < MaxIoAttempts)
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < MaxIoAttempts)
                 {
                     Thread.Sleep(IoRetryDelayMs);
                 }
@@ -376,7 +376,7 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
                     }
                     return;
                 }
-                catch (IOException) when (attempt + 1 < MaxIoAttempts)
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < MaxIoAttempts)
                 {
                     Thread.Sleep(IoRetryDelayMs);
                 }
@@ -401,7 +401,7 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
                     File.Delete(path);
                 return;
             }
-            catch (IOException) when (attempt + 1 < MaxIoAttempts)
+            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < MaxIoAttempts)
             {
                 Thread.Sleep(IoRetryDelayMs);
             }
