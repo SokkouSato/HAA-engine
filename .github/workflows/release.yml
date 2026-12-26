@@ -122,7 +122,7 @@ jobs:
 
           Get-Content (Join-Path $outDir "SHA256SUMS.txt")
 
-      - name: Verify NativeAOT release gates (size <= 8 MB, SHA256, cold-start ms, zero-Python mode, live MCP E2E)
+      - name: Verify NativeAOT release gates (size <= 8 MB, <= 1500 ms startup, <= 46 MiB RSS, zero bloat, SHA256, zero-Python MAA mode, live MCP E2E)
         shell: pwsh
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
@@ -131,17 +131,21 @@ jobs:
             --haa-exe release/out/haa.exe `
             --zip $zipPath `
             --sha256sums release/out/SHA256SUMS.txt `
-            --max-size-mb 8.0
+            --max-size-mb 8.0 `
+            --max-cold-start-ms 1500.0 `
+            --max-rss-mb 46.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $json
           $metrics = $json | ConvertFrom-Json
           "### Release ${{ steps.ver.outputs.tag }} (win-x64 NativeAOT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- haa.exe size: $($metrics.haaExeMb) MB ($($metrics.haaExeBytes) bytes)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Peak RSS: $($metrics.peakRssMb) MiB (limit <= $($metrics.maxRssMb) MiB, within budget: $($metrics.rssWithinBudget))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Zero Python/OpenBLAS bloat check: $($metrics.bloatCheckPassed)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- SHA256 verified: $($metrics.sha256Verified), Zip verified: $($metrics.zipVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Zero-Python verified (--agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Zero-Python verified (--backend maa --agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified) (maaBackendVerified=$($metrics.maaBackendVerified))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol), standaloneMaa=$($metrics.mcpStandaloneMaaVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4

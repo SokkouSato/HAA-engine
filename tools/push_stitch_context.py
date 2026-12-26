@@ -466,7 +466,7 @@ def _count_golden_cases(repo_root: Path) -> dict[str, Any]:
     sr_path = golden_dir / "support_rules_golden.json"
     if sr_path.is_file():
         sr_data = json.loads(sr_path.read_text(encoding="utf-8"))
-        for key in ("cases", "valid_cases", "invalid_cases", "tests"):
+        for key in ("score_cases", "filter_cases", "cases", "valid_cases", "invalid_cases", "tests"):
             val = sr_data.get(key)
             if isinstance(val, list):
                 support_rules_cases += len(val)
@@ -475,7 +475,9 @@ def _count_golden_cases(repo_root: Path) -> dict[str, Any]:
     rep_path = golden_dir / "support_replay_v1.json"
     if rep_path.is_file():
         rep_data = json.loads(rep_path.read_text(encoding="utf-8"))
-        if isinstance(rep_data.get("cases"), list):
+        if isinstance(rep_data.get("episodes"), list):
+            replay_cases = len(rep_data["episodes"])
+        elif isinstance(rep_data.get("cases"), list):
             replay_cases = len(rep_data["cases"])
         elif isinstance(rep_data.get("records"), list):
             replay_cases = len(rep_data["records"])
@@ -604,6 +606,8 @@ def _collect_aot_metrics(
             "source": source,
             "budgetMb": 8.0,
             "idealTargetMb": 5.0,
+            "coldStartBudgetMs": verify_aot_release.DEFAULT_MAX_COLD_START_MS,
+            "rssBudgetMb": verify_aot_release.DEFAULT_MAX_RSS_MB,
         }
 
     size_bytes = int(raw.get("haaExeBytes", 0))
@@ -620,12 +624,20 @@ def _collect_aot_metrics(
         "withinBudget": size_mb <= budget_mb,
         "meetsIdealUnder5Mb": bool(raw.get("meetsIdealUnder5Mb", size_mb < 5.0)),
         "budgetHeadroomMb": round(budget_mb - size_mb, 3),
+        "maxColdStartMs": raw.get("maxColdStartMs"),
         "coldStartHelpFirstMs": raw.get("coldStartHelpFirstMs"),
         "coldStartHelpMedianMs": raw.get("coldStartHelpMedianMs"),
         "coldStartVersionFirstMs": raw.get("coldStartVersionFirstMs"),
         "coldStartVersionMedianMs": raw.get("coldStartVersionMedianMs"),
         "coldStartDoctorFirstMs": raw.get("coldStartDoctorFirstMs"),
         "coldStartDoctorMedianMs": raw.get("coldStartDoctorMedianMs"),
+        "maxRssMb": raw.get("maxRssMb"),
+        "peakRssMb": raw.get("peakRssMb"),
+        "rssWithinBudget": raw.get("rssWithinBudget"),
+        "bloatCheckPassed": raw.get("bloatCheckPassed"),
+        "doctorBackend": raw.get("doctorBackend"),
+        "maaBackendVerified": raw.get("maaBackendVerified"),
+        "zeroPythonVerified": raw.get("zeroPythonVerified"),
         "mcpSmokeOk": bool(raw.get("mcpSmokeOk", False)),
         "mcpToolCount": int(raw.get("mcpToolCount", 0) or 0),
         "mcpNegotiatedProtocol": raw.get("mcpNegotiatedProtocol"),
@@ -964,6 +976,95 @@ def extract_context_id(response: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_context_items(response: Any) -> list[dict[str, Any]]:
+    if isinstance(response, list):
+        return [item for item in response if isinstance(item, dict)]
+    if not isinstance(response, dict):
+        return []
+    data = response.get("data")
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        for key in ("items", "contexts"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return [item for item in val if isinstance(item, dict)]
+    for key in ("items", "contexts"):
+        val = response.get(key)
+        if isinstance(val, list):
+            return [item for item in val if isinstance(item, dict)]
+    return []
+
+
+def _context_sort_timestamp(item: dict[str, Any]) -> str:
+    for key in ("updatedAt", "updateTime", "createdAt", "createTime"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    data = item.get("data")
+    if isinstance(data, dict):
+        val = data.get("collectedAtUtc")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def find_remote_contexts_by_stream(
+    stitch_cmd: list[str],
+    workspace: str,
+    repo_slug: str,
+    envelopes: list[ContextEnvelope],
+    cwd: Path,
+) -> dict[str, str]:
+    """Query existing Stitch workspace contexts and match them by repo + stream annotations.
+
+    Selects the newest matching context ID deterministically when duplicates exist.
+    Fails closed if the Stitch CLI command returns a non-zero exit code.
+    """
+    resp = run_stitch_json(stitch_cmd, ["find", "contexts", "-w", workspace, "--json"], cwd=cwd)
+    items = _extract_context_items(resp)
+    if not items:
+        return {}
+
+    by_stream_name = {env.stream_name: env for env in envelopes}
+    by_data_source = {env.data_source: env.stream_name for env in envelopes}
+    candidates: dict[str, list[tuple[int, str, str]]] = {}
+
+    for item in items:
+        ctx_id = extract_context_id(item)
+        if not ctx_id:
+            continue
+        annotations = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
+        ann_repo = str(annotations.get("repo", "")).strip()
+        ann_stream = str(annotations.get("stream", "")).strip()
+        data_source = str(item.get("dataSource", "")).strip()
+
+        if ann_repo and ann_repo != repo_slug:
+            continue
+
+        matched_stream: str | None = None
+        match_rank = 0
+        if ann_stream in by_stream_name and ann_repo == repo_slug:
+            matched_stream = ann_stream
+            match_rank = 2
+        elif ann_stream in by_stream_name and not ann_repo:
+            matched_stream = ann_stream
+            match_rank = 1
+        elif data_source in by_data_source:
+            matched_stream = by_data_source[data_source]
+            match_rank = 1 if ann_repo == repo_slug else 0
+
+        if matched_stream is not None:
+            ts = _context_sort_timestamp(item)
+            candidates.setdefault(matched_stream, []).append((match_rank, ts, ctx_id))
+
+    resolved: dict[str, str] = {}
+    for stream_name, entries in candidates.items():
+        entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
+        resolved[stream_name] = entries[0][2]
+    return resolved
+
+
 def build_context_command(
     *,
     mode: str,
@@ -1091,6 +1192,18 @@ def push_telemetry(
     state_path = state_file if state_file is not None else (repo_root / DEFAULT_STATE_FILE)
     state = load_context_state(state_path)
     contexts_map: dict[str, str] = dict(state["contexts"]) if state.get("workspace") in {None, workspace} else {}
+
+    if mode == "upsert" and any(env.stream_name not in contexts_map for env in envelopes):
+        remote_ids = find_remote_contexts_by_stream(
+            stitch_cmd=stitch_cmd,
+            workspace=workspace,
+            repo_slug=DEFAULT_REPO_SLUG,
+            envelopes=envelopes,
+            cwd=repo_root,
+        )
+        for env in envelopes:
+            if env.stream_name not in contexts_map and env.stream_name in remote_ids:
+                contexts_map[env.stream_name] = remote_ids[env.stream_name]
 
     schema_check: dict[str, Any] | None = None
     if dry_run:

@@ -4,25 +4,31 @@ Checks enforced:
 1. Single-file NativeAOT verification: `haa.exe` exists, begins with PE `MZ` header,
    and has no managed `haa.dll` companion in its directory.
 2. Size gate: `haa.exe` byte size <= `--max-size-mb` (default 8.0 MB; reports `< 5.0 MB` ideal target).
-3. Cold-start latency measurement for `haa.exe --help`, `haa.exe version`, and
-   `haa.exe doctor --standalone [--agent-mode disabled]` (plus optional upper bound gate
-   `--max-cold-start-ms`), executed under a Python-free child environment by default.
-4. Optional `SHA256SUMS.txt` and release `.zip` archive verification.
+3. Cold-start latency and peak RSS measurement for `haa.exe --help`, `haa.exe version`, and
+   `haa.exe doctor --standalone [--backend maa --agent-mode disabled]` (enforcing
+   `--max-cold-start-ms` default 1500.0 ms on both `--help` and `doctor`, and
+   `--max-rss-mb` default 46.0 MiB peak resident memory), executed under a Python-free
+   child environment by default.
+4. Bundle/publish bloat check (forbidding Python/OpenBLAS artifacts) and optional
+   `SHA256SUMS.txt` + release `.zip` archive verification.
 5. Full live official MCP Python SDK E2E smoke test directly against the NativeAOT `haa.exe`
-   binary (`tools/e2e_mcp_smoke.py`), using `--agent-mode disabled` and the scrubbed
-   Python-free environment by default.
+   binary (`tools/e2e_mcp_smoke.py`), using `--agent-mode disabled`, `--backend maa` on
+   standalone read-only `haa mcp`, and the scrubbed Python-free environment by default.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+import ctypes
+import fnmatch
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import statistics
 import subprocess
 import sys
@@ -58,6 +64,22 @@ _PYTHON_PATH_SEGMENTS = frozenset(
 )
 _PYTHON_BIN_NAMES = ("python.exe", "python3.exe", "pythonw.exe", "py.exe", "python", "python3")
 _DRIVE_PREFIX_RE = re.compile(r"^[a-z]:")
+
+REQUIRED_MAA_DOCTOR_CHECKS = (
+    "maa.runtime",
+    "maa.adb",
+    "maa.devices",
+    "native_agent.handlers",
+)
+FORBIDDEN_BLOAT_PATTERNS = (
+    "python*.dll",
+    "python*.exe",
+    "*openblas*",
+    "*.pyd",
+    "*.pyc",
+)
+DEFAULT_MAX_COLD_START_MS = 1500.0
+DEFAULT_MAX_RSS_MB = 46.0
 
 
 def _normalize_path_entry(entry: str) -> str:
@@ -198,38 +220,251 @@ def verify_sha256sums(sums_path: Path, expected_files: list[Path]) -> dict[str, 
     return verified
 
 
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def _get_windows_peak_rss_bytes(process_handle: int) -> int | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        try:
+            func = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+        except OSError:
+            func = ctypes.WinDLL("kernel32", use_last_error=True).K32GetProcessMemoryInfo
+        func.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters), wintypes.DWORD]
+        func.restype = wintypes.BOOL
+        ok = func(wintypes.HANDLE(process_handle), ctypes.byref(counters), counters.cb)
+        if not ok:
+            return None
+        return int(counters.PeakWorkingSetSize)
+    except Exception:
+        return None
+
+
+def _parse_proc_status_rss_bytes(status_text: str) -> int | None:
+    vm_hwm_kb: int | None = None
+    vm_rss_kb: int | None = None
+    for line in status_text.splitlines():
+        if line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vm_hwm_kb = int(parts[1])
+        elif line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vm_rss_kb = int(parts[1])
+    chosen_kb = vm_hwm_kb if vm_hwm_kb is not None else vm_rss_kb
+    return chosen_kb * 1024 if chosen_kb is not None else None
+
+
+def _read_linux_proc_peak_rss_bytes(pid: int) -> int | None:
+    status_path = Path(f"/proc/{pid}/status")
+    try:
+        return _parse_proc_status_rss_bytes(status_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+
+
+def _run_command_with_rss(
+    args: list[str],
+    env: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, str, str, int | None]:
+    if sys.platform == "win32":
+        with subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+            peak_rss_bytes = _get_windows_peak_rss_bytes(int(proc._handle))
+            return proc.returncode, stdout, stderr, peak_rss_bytes
+
+    # POSIX / Linux fallback: drain pipes with selectors, sample /proc/<pid>/status,
+    # and reap with os.wait4 for accurate kernel-reported peak RSS (ru_maxrss).
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    proc_rss_bytes = _read_linux_proc_peak_rss_bytes(proc.pid)
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                try:
+                    os.wait4(proc.pid, 0)
+                except ChildProcessError:
+                    pass
+                raise subprocess.TimeoutExpired(args, timeout)
+            events = sel.select(timeout=min(remaining, 0.05))
+            sampled = _read_linux_proc_peak_rss_bytes(proc.pid)
+            if sampled is not None:
+                proc_rss_bytes = max(proc_rss_bytes or 0, sampled)
+            for key, _ in events:
+                stream = key.fileobj
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    sel.unregister(stream)
+                    continue
+                if key.data == "stdout":
+                    stdout_chunks.append(chunk)
+                else:
+                    stderr_chunks.append(chunk)
+    finally:
+        sel.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    wait4_rss_bytes: int | None = None
+    try:
+        _, status, rusage = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        if rusage.ru_maxrss > 0:
+            wait4_rss_bytes = int(rusage.ru_maxrss) if sys.platform == "darwin" else int(rusage.ru_maxrss) * 1024
+    except ChildProcessError:
+        proc.wait(timeout=1)
+
+    rss_candidates = [v for v in (proc_rss_bytes, wait4_rss_bytes) if v is not None and v > 0]
+    peak_rss_bytes = max(rss_candidates) if rss_candidates else None
+    stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    return proc.returncode, stdout_text, stderr_text, peak_rss_bytes
+
+
+def measure_command_with_rss(
+    args: list[str],
+    runs: int = 3,
+    env: dict[str, str] | None = None,
+) -> tuple[float, float, float | None, str]:
+    samples: list[float] = []
+    rss_bytes_samples: list[int] = []
+    last_stdout = ""
+    for _ in range(max(1, runs)):
+        start = time.perf_counter()
+        returncode, stdout, stderr, peak_rss_bytes = _run_command_with_rss(args, env=env, timeout=15.0)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        if returncode != 0:
+            raise RuntimeError(
+                f"Command failed (exit={returncode}): {args}\nstderr={stderr}\nstdout={stdout}"
+            )
+        samples.append(elapsed_ms)
+        if peak_rss_bytes is not None:
+            rss_bytes_samples.append(peak_rss_bytes)
+        last_stdout = stdout
+    peak_rss_mb = round(max(rss_bytes_samples) / (1024 * 1024), 3) if rss_bytes_samples else None
+    return round(samples[0], 2), round(statistics.median(samples), 2), peak_rss_mb, last_stdout
+
+
 def measure_command_ms(
     args: list[str],
     runs: int = 3,
     env: dict[str, str] | None = None,
 ) -> tuple[float, float, str]:
-    samples: list[float] = []
-    last_stdout = ""
-    for _ in range(max(1, runs)):
-        start = time.perf_counter()
-        proc = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-            timeout=15,
-            check=False,
+    first_ms, median_ms, _, last_stdout = measure_command_with_rss(args, runs=runs, env=env)
+    return first_ms, median_ms, last_stdout
+
+
+def validate_maa_doctor_checks(doc_report: dict) -> dict[str, str]:
+    """Validate `haa doctor --backend maa` checks array.
+
+    Requires `maa.runtime`, `maa.adb`, `maa.devices`, and `native_agent.handlers` to be
+    present, requires zero checks to have status `error`, and accepts `ok` or `warn` on
+    `native_agent.handlers`.
+    """
+    checks = doc_report.get("checks")
+    if not isinstance(checks, list):
+        raise RuntimeError(
+            f"haa doctor --backend maa output missing 'checks' array: {doc_report}"
         )
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Command failed (exit={proc.returncode}): {args}\nstderr={proc.stderr}\nstdout={proc.stdout}"
-            )
-        samples.append(elapsed_ms)
-        last_stdout = proc.stdout
-    return round(samples[0], 2), round(statistics.median(samples), 2), last_stdout
+
+    status_by_id: dict[str, str] = {}
+    error_checks: list[str] = []
+    for chk in checks:
+        if not isinstance(chk, dict):
+            continue
+        cid = str(chk.get("id", "")).strip()
+        status = str(chk.get("status", "")).strip().lower()
+        if cid:
+            status_by_id[cid] = status
+        if status == "error":
+            error_checks.append(cid or "<unnamed>")
+
+    if error_checks:
+        raise RuntimeError(
+            f"haa doctor --backend maa reported check(s) with status 'error': {sorted(error_checks)}"
+        )
+
+    missing = [cid for cid in REQUIRED_MAA_DOCTOR_CHECKS if cid not in status_by_id]
+    if missing:
+        raise RuntimeError(
+            f"haa doctor --backend maa missing required diagnostic check(s): {missing} "
+            f"(present={sorted(status_by_id.keys())})"
+        )
+
+    native_status = status_by_id["native_agent.handlers"]
+    if native_status not in {"ok", "warn"}:
+        raise RuntimeError(
+            f"haa doctor --backend maa expected 'native_agent.handlers' status in {{'ok', 'warn'}}, "
+            f"got {native_status!r}"
+        )
+
+    return {cid: status_by_id[cid] for cid in REQUIRED_MAA_DOCTOR_CHECKS}
+
+
+def find_forbidden_bloat_artifacts(names: Iterable[str]) -> list[str]:
+    """Return sorted list of entries matching forbidden Python/OpenBLAS artifact patterns."""
+    offending: set[str] = set()
+    for raw in names:
+        normalized = str(raw).replace("\\", "/")
+        basename = Path(normalized).name.lower()
+        if not basename:
+            continue
+        if any(fnmatch.fnmatch(basename, pat) for pat in FORBIDDEN_BLOAT_PATTERNS):
+            offending.add(normalized)
+    return sorted(offending)
 
 
 def verify_aot_release(
     haa_exe: Path,
     max_size_mb: float = 8.0,
-    max_cold_start_ms: float = 2000.0,
+    max_cold_start_ms: float = DEFAULT_MAX_COLD_START_MS,
+    max_rss_mb: float = DEFAULT_MAX_RSS_MB,
     zip_path: Path | None = None,
     sha256sums_path: Path | None = None,
     assets_dir: Path | None = None,
@@ -260,11 +495,24 @@ def verify_aot_release(
             f"NativeAOT binary size {size_mb:.3f} MB ({size_bytes} bytes) exceeds limit {max_size_mb:.2f} MB ({max_bytes} bytes)."
         )
 
+    # 2b. Publish output directory bloat check (zero Python / OpenBLAS artifacts)
+    publish_rel_files = sorted(
+        str(p.relative_to(haa_exe.parent)).replace("\\", "/")
+        for p in haa_exe.parent.rglob("*")
+        if p.is_file()
+    )
+    publish_bloat = find_forbidden_bloat_artifacts(publish_rel_files)
+    if publish_bloat:
+        raise RuntimeError(
+            f"Publish output directory contains forbidden Python/OpenBLAS artifact(s): {publish_bloat}"
+        )
+
     child_env = build_python_free_env() if zero_python else None
     agent_mode = "disabled" if zero_python else None
+    doctor_backend = "maa" if zero_python else "dry-run"
 
-    # 3. Cold-start latency checks (`--help`, `version`, `doctor --standalone [--agent-mode disabled]`)
-    help_first_ms, help_median_ms, help_out = measure_command_ms(
+    # 3. Cold-start latency and peak RSS checks (`--help`, `version`, `doctor --standalone [--backend maa --agent-mode disabled]`)
+    help_first_ms, help_median_ms, help_rss_mb, help_out = measure_command_with_rss(
         [str(haa_exe), "--help"],
         runs=3,
         env=child_env,
@@ -272,7 +520,7 @@ def verify_aot_release(
     if "haa - HAA-engine CLI" not in help_out:
         raise RuntimeError(f"Unexpected --help output: {help_out!r}")
 
-    ver_first_ms, ver_median_ms, ver_out = measure_command_ms(
+    ver_first_ms, ver_median_ms, ver_rss_mb, ver_out = measure_command_with_rss(
         [str(haa_exe), "version"],
         runs=3,
         env=child_env,
@@ -280,6 +528,8 @@ def verify_aot_release(
     if not ver_out.strip().startswith("haa-engine"):
         raise RuntimeError(f"Unexpected version output: {ver_out!r}")
 
+    maa_backend_verified = False
+    maa_doctor_checks: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="haa_aot_doctor_") as tmp:
         tmp_path = Path(tmp)
         syn_assets = (
@@ -296,9 +546,11 @@ def verify_aot_release(
             str(syn_assets),
             "--standalone",
         ]
+        if zero_python:
+            doctor_args.extend(["--backend", "maa"])
         if agent_mode is not None:
             doctor_args.extend(["--agent-mode", agent_mode])
-        doc_first_ms, doc_median_ms, doc_out = measure_command_ms(
+        doc_first_ms, doc_median_ms, doc_rss_mb, doc_out = measure_command_with_rss(
             doctor_args,
             runs=3,
             env=child_env,
@@ -308,13 +560,27 @@ def verify_aot_release(
             raise RuntimeError(
                 f"haa doctor failed on NativeAOT binary (cmd={doctor_args}): {doc_report}"
             )
+        if zero_python:
+            maa_doctor_checks = validate_maa_doctor_checks(doc_report)
+            maa_backend_verified = True
 
     if help_median_ms > max_cold_start_ms:
         raise RuntimeError(
             f"Cold-start median latency for --help ({help_median_ms:.2f} ms) exceeds limit {max_cold_start_ms:.2f} ms."
         )
+    if doc_median_ms > max_cold_start_ms:
+        raise RuntimeError(
+            f"Cold-start median latency for doctor ({doc_median_ms:.2f} ms) exceeds limit {max_cold_start_ms:.2f} ms."
+        )
 
-    # 4. Optional zip & SHA256SUMS verification
+    rss_samples = [v for v in (help_rss_mb, ver_rss_mb, doc_rss_mb) if v is not None]
+    peak_rss_mb = round(max(rss_samples), 3) if rss_samples else None
+    if peak_rss_mb is not None and peak_rss_mb > max_rss_mb:
+        raise RuntimeError(
+            f"Peak resident memory ({peak_rss_mb:.3f} MiB) exceeds limit {max_rss_mb:.2f} MiB."
+        )
+
+    # 4. Optional zip & SHA256SUMS verification + zip bloat check
     zip_entries: list[str] = []
     if zip_path is not None:
         zip_path = zip_path.resolve()
@@ -327,6 +593,11 @@ def verify_aot_release(
             zip_entries = zf.namelist()
             if not any(Path(n).name.lower() == "haa.exe" for n in zip_entries):
                 raise RuntimeError(f"Release zip missing haa.exe: {zip_entries}")
+            zip_bloat = find_forbidden_bloat_artifacts(zip_entries)
+            if zip_bloat:
+                raise RuntimeError(
+                    f"Release zip contains forbidden Python/OpenBLAS artifact(s): {zip_bloat}"
+                )
 
     sha256_verified: dict[str, str] = {}
     if sha256sums_path is not None:
@@ -347,12 +618,15 @@ def verify_aot_release(
                     haa_bin=haa_exe,
                     agent_mode=agent_mode,
                     child_env=child_env,
+                    standalone_backend="maa" if zero_python else None,
                 ),
                 timeout=60,
             )
         )
         if mcp_summary.get("launchMode") != "native-bin":
             raise RuntimeError(f"Expected native-bin launch mode, got {mcp_summary}")
+
+    zero_python_verified = bool(zero_python and maa_backend_verified)
 
     return {
         "ok": True,
@@ -362,18 +636,32 @@ def verify_aot_release(
         "maxSizeMb": max_size_mb,
         "meetsIdealUnder5Mb": size_mb < 5.0,
         "haaExeSha256": compute_sha256(haa_exe),
+        "maxColdStartMs": max_cold_start_ms,
         "coldStartHelpFirstMs": help_first_ms,
         "coldStartHelpMedianMs": help_median_ms,
         "coldStartVersionFirstMs": ver_first_ms,
         "coldStartVersionMedianMs": ver_median_ms,
         "coldStartDoctorFirstMs": doc_first_ms,
         "coldStartDoctorMedianMs": doc_median_ms,
-        "zeroPythonVerified": bool(zero_python),
+        "maxRssMb": max_rss_mb,
+        "peakRssMb": peak_rss_mb,
+        "rssHelpPeakMb": help_rss_mb,
+        "rssVersionPeakMb": ver_rss_mb,
+        "rssDoctorPeakMb": doc_rss_mb,
+        "rssWithinBudget": (peak_rss_mb <= max_rss_mb) if peak_rss_mb is not None else None,
+        "bloatCheckPassed": True,
+        "forbiddenArtifactsFound": [],
+        "publishDirFileCount": len(publish_rel_files),
+        "doctorBackend": doctor_backend,
+        "maaBackendVerified": maa_backend_verified,
+        "maaDoctorChecks": maa_doctor_checks,
+        "zeroPythonVerified": zero_python_verified,
         "zipVerified": bool(zip_path),
         "zipEntryCount": len(zip_entries),
         "sha256Verified": bool(sha256_verified),
         "sha256Digests": sha256_verified,
         "mcpSmokeOk": mcp_summary is not None,
+        "mcpStandaloneMaaVerified": bool(mcp_summary.get("standaloneMaaChecksVerified")) if mcp_summary else False,
         "mcpToolCount": mcp_summary.get("toolCount") if mcp_summary else 0,
         "mcpNegotiatedProtocol": mcp_summary.get("negotiatedProtocol") if mcp_summary else None,
         "mcpSdkVersion": mcp_summary.get("mcpSdkVersion") if mcp_summary else None,
@@ -387,8 +675,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-cold-start-ms",
         type=float,
-        default=2000.0,
-        help="Max allowed median cold-start latency for --help in ms (default: 2000.0)",
+        default=DEFAULT_MAX_COLD_START_MS,
+        help=f"Max allowed median cold-start latency for --help and doctor in ms (default: {DEFAULT_MAX_COLD_START_MS})",
+    )
+    parser.add_argument(
+        "--max-rss-mb",
+        type=float,
+        default=DEFAULT_MAX_RSS_MB,
+        help=f"Max allowed peak resident memory (RSS / working set) in MiB (default: {DEFAULT_MAX_RSS_MB})",
     )
     parser.add_argument("--zip", dest="zip_path", default=None, help="Optional release zip to verify")
     parser.add_argument("--sha256sums", default=None, help="Optional SHA256SUMS.txt to verify")
@@ -397,7 +691,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-zero-python",
         action="store_true",
-        help="Disable zero-Python environment scrubbing and --agent-mode disabled verification",
+        help="Disable zero-Python environment scrubbing and --backend maa --agent-mode disabled verification",
     )
     args = parser.parse_args(argv)
 
@@ -405,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         haa_exe=Path(args.haa_exe),
         max_size_mb=args.max_size_mb,
         max_cold_start_ms=args.max_cold_start_ms,
+        max_rss_mb=args.max_rss_mb,
         zip_path=Path(args.zip_path) if args.zip_path else None,
         sha256sums_path=Path(args.sha256sums) if args.sha256sums else None,
         assets_dir=Path(args.assets) if args.assets else None,
