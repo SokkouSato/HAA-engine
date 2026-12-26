@@ -40,7 +40,20 @@ WAVE2_ACTION_SCHEMA = "wave2_action_golden.v1"
 WAVE2B_RECOGNIZER_SCHEMA = "wave2b_recognizer_golden.v1"
 WAVE3_ACTION_SCHEMA = "wave3_action_golden.v1"
 WAVE2_VALID_FRAMES = frozenset(
-    {"small", "homepage_yellow", "blank_720p", "bright_menu_720p", "dim_menu_720p", "settlement_720p"}
+    {
+        "small",
+        "homepage_yellow",
+        "blank_720p",
+        "bright_menu_720p",
+        "dim_menu_720p",
+        "settlement_720p",
+        "v2_kyouma_slot0_720p",
+        "v2_shiva_slot0_720p",
+        "v2_group_kyouma_ar_alpha_720p",
+        "v2_group_mob_fire_water_720p",
+        "v2_support_kyouma_coin_ar_720p",
+        "v2_support_kyouma_wrong_ar_720p",
+    }
 )
 
 SANITIZED_JSONL_CARD_FIELDS = frozenset(

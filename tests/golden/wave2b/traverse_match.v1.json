@@ -203,6 +203,78 @@
           "name": "ar_test_card"
         }
       }
+    },
+    {
+      "id": "v2_portrait_verify_accepts_matching_kyouma",
+      "description": "In single_target mode with count < 32, AvatarIdentifierV2.VerifyCharacterPortrait accepts a matching synthetic kyouma portrait crop.",
+      "frame": "v2_kyouma_slot0_720p",
+      "avatar_index_preset": "synthetic_v2_default",
+      "metadata": {
+        "characters": {
+          "kyouma": {
+            "02": "character/kyouma/02"
+          }
+        }
+      },
+      "templates": {
+        "character/kyouma/02": [
+          "character/kyouma/02/default/icon_kyouma02_default.png"
+        ]
+      },
+      "recognition_responses": [
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "character/kyouma/02/default/icon_kyouma02_default.png",
+          "hit": true,
+          "filtered": [
+            { "box": [490, 120, 96, 96], "count": 20 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2,\"single_target\":true}",
+      "expected": {
+        "matched": true,
+        "box": [490, 120, 96, 96],
+        "detail": {
+          "skin": "default",
+          "path": "character/kyouma/02/default/icon_kyouma02_default.png",
+          "name": "kyouma",
+          "id": "02",
+          "iffriend": false
+        }
+      }
+    },
+    {
+      "id": "v2_portrait_verify_rejects_mismatched_shiva_as_kyouma",
+      "description": "In single_target mode with count < 32, AvatarIdentifierV2.VerifyCharacterPortrait rejects a mismatched synthetic shiva portrait crop when searching for kyouma.",
+      "frame": "v2_shiva_slot0_720p",
+      "avatar_index_preset": "synthetic_v2_default",
+      "metadata": {
+        "characters": {
+          "kyouma": {
+            "02": "character/kyouma/02"
+          }
+        }
+      },
+      "templates": {
+        "character/kyouma/02": [
+          "character/kyouma/02/default/icon_kyouma02_default.png"
+        ]
+      },
+      "recognition_responses": [
+        {
+          "entry": "UtilsFeatureMatch",
+          "template": "character/kyouma/02/default/icon_kyouma02_default.png",
+          "hit": true,
+          "filtered": [
+            { "box": [490, 120, 96, 96], "count": 20 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2,\"single_target\":true}",
+      "expected": {
+        "matched": false
+      }
     }
   ]
 }

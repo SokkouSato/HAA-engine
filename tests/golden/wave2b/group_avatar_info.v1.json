@@ -208,6 +208,100 @@
       "expected": {
         "matched": false
       }
+    },
+    {
+      "id": "v2_fast_path_slot_boxes_identifies_kyouma_and_ar_alpha",
+      "description": "AvatarIdentifierV2 fast-path resolves kyouma in slot 0 (skipping shiva in slot 1) via IdentifyAvatarRegion and matches ar_alpha via IdentifyArRegion with zero TraverseMatch calls.",
+      "frame": "v2_group_kyouma_ar_alpha_720p",
+      "avatar_index_preset": "synthetic_v2_default",
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "hit": true,
+          "all_results": [
+            { "text": "Level", "box": [760, 110, 60, 22], "score": 0.98 },
+            { "text": "Skill/S.A.Lv", "box": [760, 140, 100, 22], "score": 0.96 },
+            { "text": "HP", "box": [760, 170, 40, 22], "score": 0.99 },
+            { "text": "ATK", "box": [760, 200, 48, 22], "score": 0.99 }
+          ],
+          "filtered_results": [
+            { "text": "85/85", "box": [870, 112, 60, 20], "score": 0.97 },
+            { "text": "100/100", "box": [870, 142, 70, 20], "score": 0.95 },
+            { "text": "9100", "box": [870, 171, 60, 20], "score": 0.98 },
+            { "text": "6400", "box": [870, 201, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"kyouma\",\"id\":2,\"Level\":70,\"AR\":{\"name\":\"ar_alpha\"},\"slot_boxes\":[[490,120,96,96],[490,320,96,96]]}",
+      "expected": {
+        "matched": true,
+        "box": [34, 99, 965, 155],
+        "detail": {
+          "kyouma": {
+            "2": {
+              "res_0": {
+                "Level": 85,
+                "SLevel": null,
+                "Skill": 100,
+                "SSkill": null,
+                "S.A.Lv": 100,
+                "ATK": 6400,
+                "SATK": null,
+                "HP": 9100,
+                "SHP": null,
+                "AR": { "name": "ar_alpha", "matched": true },
+                "iffriend": true,
+                "path": "character/kyouma/02/default/icon_kyouma02.png",
+                "box": [490, 120, 96, 96]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "v2_fast_path_lowstar_chroma_disambiguates_agent_fire_and_ar_beta",
+      "description": "AvatarIdentifierV2 Stage 3 chroma bank disambiguates lowstar agent fire (slot 0) from water (slot 1) via slot_boxes and matches ar_beta via IdentifyArRegion.",
+      "frame": "v2_group_mob_fire_water_720p",
+      "avatar_index_preset": "synthetic_v2_default",
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "hit": true,
+          "all_results": [
+            { "text": "ATK", "box": [760, 120, 48, 22], "score": 0.98 }
+          ],
+          "filtered_results": [
+            { "text": "4750", "box": [860, 120, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "custom_recognition_param": "{\"name\":\"agent\",\"element\":\"fire\",\"ATK\":1,\"AR\":{\"name\":\"ar_beta\"},\"slot_boxes\":[[490,120,96,96],[490,320,96,96]]}",
+      "expected": {
+        "matched": true,
+        "box": [34, 99, 965, 155],
+        "detail": {
+          "agent": {
+            "fire": {
+              "res_0": {
+                "Level": 70,
+                "SLevel": null,
+                "Skill": 100,
+                "SSkill": null,
+                "S.A.Lv": 1,
+                "ATK": 4750,
+                "SATK": null,
+                "HP": 0,
+                "SHP": null,
+                "AR": { "name": "ar_beta", "matched": true },
+                "iffriend": true,
+                "path": "character/agent/fire/default/icon_agentfire01.png",
+                "box": [490, 120, 96, 96]
+              }
+            }
+          }
+        }
+      }
     }
   ]
 }

@@ -9,6 +9,7 @@ using Haa.Engine.NativeAgent;
 using Haa.Engine.NativeAgent.Actions;
 using Haa.Engine.NativeAgent.Recognizers;
 using Haa.Engine.NativeAgent.Rules;
+using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent.Tests;
 
@@ -16,6 +17,12 @@ internal static class GoldenReplayTests
 {
     private static readonly Regex CommitShaRegex = new("^[0-9a-f]{40}$", RegexOptions.Compiled);
     private static readonly Regex LegacyDecoratorRegex = new("""@AgentServer\.custom_(?:action|recognition)\(\s*["']([^"']+)["']\s*\)""", RegexOptions.Compiled);
+    private static readonly HashSet<string> SanitizedJsonlCardFields = new(StringComparer.Ordinal)
+    {
+        "character_id", "ar_id", "element",
+        "Level", "HP", "ATK", "S.A.Lv", "Skill", "AR_Lv",
+        "is_friend", "page_index", "slot_index"
+    };
 
     public static string FindRepoRoot()
     {
@@ -247,9 +254,409 @@ internal static class GoldenReplayTests
                 Assert.Equal(expectedSelected["page_index"]!.GetValue<int>(), actualSelected["page_index"]!.GetValue<int>(), $"JSONL line {i}: page_index");
                 Assert.Equal(expectedSelected["slot_index"]!.GetValue<int>(), actualSelected["slot_index"]!.GetValue<int>(), $"JSONL line {i}: slot_index");
             }
+
+            // Verify strict PII sanitization on the fixture record itself, then replay end-to-end through SelectSupportAction.
+            AssertJsonlRecordSanitized($"JSONL line {i}", rec);
+            ReplayJsonlRecordThroughSelectSupportAction(i, rec);
         }
 
         return Task.CompletedTask;
+    }
+
+    private static void AssertJsonlRecordSanitized(string label, JsonObject rec)
+    {
+        if (rec["candidates"] is JsonArray cands)
+        {
+            for (var cIdx = 0; cIdx < cands.Count; cIdx++)
+            {
+                var card = cands[cIdx]!.AsObject();
+                foreach (var (key, _) in card)
+                    Assert.True(SanitizedJsonlCardFields.Contains(key), $"{label} candidate[{cIdx}]: unsanitized field '{key}' leaked.");
+            }
+        }
+        if (rec["selected"] is JsonObject sel)
+        {
+            foreach (var (key, _) in sel)
+                Assert.True(SanitizedJsonlCardFields.Contains(key), $"{label} selected: unsanitized field '{key}' leaked.");
+        }
+    }
+
+    private static string MapJsonlElementToSupportTab(string? rawElement)
+    {
+        var norm = (rawElement ?? "").Trim().ToLowerInvariant();
+        return norm switch
+        {
+            "aether" => "light",
+            "shadow" or "nether" => "dark",
+            _ => SelectSupportAction.NormalizeSupportTab(norm) ?? "default"
+        };
+    }
+
+    private static string GetTabLabelText(string tab) => tab switch
+    {
+        "default" => "FREE",
+        "fire" => "火",
+        "water" => "水",
+        "wood" => "木",
+        "light" => "天",
+        "dark" => "冥",
+        "evil" => "魔",
+        "hero" => "英雄",
+        "world" => "世界",
+        "all" => "全",
+        "zero" => "零",
+        "infinity" => "无限",
+        _ => "FREE"
+    };
+
+    private static void ReplayJsonlRecordThroughSelectSupportAction(int lineIdx, JsonObject rec)
+    {
+        var candidates = rec["candidates"]!.AsArray().OfType<JsonObject>().ToList();
+        var expectedSelected = rec["selected"] as JsonObject;
+        var origRule = rec["rule"]!.AsObject();
+
+        // Build per-tab pages from JSONL candidates while preserving slot ordering.
+        var tabOrder = new List<string>();
+        var byTabAndPage = new Dictionary<(string Tab, int Page), List<JsonObject>>();
+        var maxPagesPerTab = 1;
+        var arKeys = new List<string>();
+        var tabSlotMap = new Dictionary<JsonObject, (string Tab, int Page, int Slot)>(ReferenceEqualityComparer.Instance);
+
+        var tabPageCounters = new Dictionary<string, Dictionary<int, int>>(StringComparer.Ordinal);
+        foreach (var card in candidates)
+        {
+            var tab = MapJsonlElementToSupportTab(card["element"]?.GetValue<string>());
+            if (!tabOrder.Contains(tab, StringComparer.Ordinal))
+                tabOrder.Add(tab);
+
+            var rawPage = Math.Max(0, card["page_index"]?.GetValue<int>() ?? 0);
+            if (!tabPageCounters.TryGetValue(tab, out var pageRemap))
+            {
+                pageRemap = new Dictionary<int, int>();
+                tabPageCounters[tab] = pageRemap;
+            }
+            if (!pageRemap.TryGetValue(rawPage, out var localPage))
+            {
+                localPage = pageRemap.Count;
+                pageRemap[rawPage] = localPage;
+            }
+            maxPagesPerTab = Math.Max(maxPagesPerTab, localPage + 1);
+
+            var key = (tab, localPage);
+            if (!byTabAndPage.TryGetValue(key, out var list))
+            {
+                list = [];
+                byTabAndPage[key] = list;
+            }
+            var localSlot = list.Count;
+            list.Add(card);
+            tabSlotMap[card] = (tab, localPage, localSlot);
+
+            var arId = card["ar_id"]?.GetValue<string>() ?? "";
+            if (!string.IsNullOrWhiteSpace(arId))
+                arKeys.Add(arId);
+        }
+
+        if (tabOrder.Count == 0)
+            tabOrder.Add("default");
+
+        var (arIndex, arPatches) = GoldenSyntheticVisionFactory.BuildDynamicArIndex(arKeys);
+        var pageFrames = new Dictionary<(string Tab, int Page), MaaBgrFrame>();
+        foreach (var (key, pageCards) in byTabAndPage)
+        {
+            var patches = pageCards
+                .Select(c =>
+                {
+                    var arId = c["ar_id"]?.GetValue<string>() ?? "";
+                    return !string.IsNullOrWhiteSpace(arId) && arPatches.TryGetValue(arId, out var p) ? p : null;
+                })
+                .ToList();
+            pageFrames[key] = GoldenSyntheticVisionFactory.CreateSupportPageFrameWithArSlots(patches);
+        }
+
+        // Adapt JSONL rule for SelectSupportAction V2 execution:
+        // map sort.mode "formula" -> "expression" and set fallback="fail" so unmatched records return false.
+        var adaptedRule = origRule.DeepClone().AsObject();
+        adaptedRule["search_level"] = "custom";
+        var searchElemsArr = new JsonArray();
+        foreach (var t in tabOrder)
+            searchElemsArr.Add((JsonNode?)JsonValue.Create(t));
+        adaptedRule["search_elements"] = searchElemsArr;
+        adaptedRule["max_pages_per_tab"] = maxPagesPerTab;
+        adaptedRule["fallback"] = "fail";
+        if (adaptedRule["sort"] is JsonObject sortObj &&
+            string.Equals(sortObj["mode"]?.GetValue<string>(), "formula", StringComparison.OrdinalIgnoreCase))
+        {
+            sortObj["mode"] = "expression";
+        }
+
+        var actionParamJson = new JsonObject { ["rule"] = adaptedRule }.ToJsonString();
+
+        using var tmp = new TempDir();
+        var dumpFile = Path.Combine(tmp.Root, $"jsonl_e2e_{lineIdx}.jsonl");
+        var sessions = new NativeSessionStore();
+        var sessionKey = $"jsonl-e2e-{lineIdx}";
+        sessions.BeginRun(sessionKey, Path.Combine(tmp.Root, "session.json"));
+        var now = new DateTimeOffset(2026, 12, 25, 14, 30, 0, TimeSpan.Zero);
+        var guard = new NativeTimeoutGuard(() => now);
+        var logs = new List<string>();
+
+        var action = new SelectSupportAction(
+            tmp.Root,
+            sessions,
+            tinyOcr: null,
+            guard,
+            avatarIndexProvider: () => arIndex,
+            metadataProvider: () => TraverseMetadataCatalog.Empty,
+            clock: () => now,
+            randomInt: (min, max) => (min + max) / 2,
+            replayDumpPathOverride: dumpFile,
+            log: msg => logs.Add(msg));
+
+        var ctx = new JsonlReplayActionContext(sessionKey, tabOrder[0], byTabAndPage, pageFrames, lineIdx);
+        var ok = action.Run(ctx, new MaaActionParam(1, "Global.AutoCombat.SelectSupport", "SelectSupport", actionParamJson, 0, default));
+
+        Assert.True(File.Exists(dumpFile), $"JSONL E2E line {lineIdx}: SelectSupportAction did not emit replay dump.");
+        var rawDump = File.ReadAllText(dumpFile).Trim();
+        Assert.False(rawDump.Contains("ReplaySecretIgn", StringComparison.Ordinal),
+            $"JSONL E2E line {lineIdx}: replay dump leaked synthetic player IGN PII.");
+        var dumpedRec = JsonNode.Parse(rawDump)!.AsObject();
+        AssertJsonlRecordSanitized($"JSONL E2E dump line {lineIdx}", dumpedRec);
+
+        if (expectedSelected is null)
+        {
+            Assert.False(ok, $"JSONL E2E line {lineIdx}: expected SelectSupportAction to return false when selected is null.");
+            Assert.Equal(0, ctx.CardClicks.Count, $"JSONL E2E line {lineIdx}: expected zero card clicks.");
+            Assert.True(ctx.ExecutedTasks.Contains("Global.GoBackToHomePage"), $"JSONL E2E line {lineIdx}: expected GoBackToHomePage on failure.");
+            Assert.True(dumpedRec["selected"] is null, $"JSONL E2E line {lineIdx}: expected dumped selected=null.");
+        }
+        else
+        {
+            Assert.True(ok, $"JSONL E2E line {lineIdx}: expected SelectSupportAction to succeed. Logs: {string.Join(" | ", logs)}");
+            Assert.Equal(1, ctx.CardClicks.Count, $"JSONL E2E line {lineIdx}: expected exactly 1 support card click.");
+
+            var expectedCand = candidates.First(c =>
+                string.Equals(c["character_id"]!.GetValue<string>(), expectedSelected["character_id"]!.GetValue<string>(), StringComparison.Ordinal) &&
+                string.Equals(c["ar_id"]!.GetValue<string>(), expectedSelected["ar_id"]!.GetValue<string>(), StringComparison.Ordinal) &&
+                c["page_index"]!.GetValue<int>() == expectedSelected["page_index"]!.GetValue<int>() &&
+                c["slot_index"]!.GetValue<int>() == expectedSelected["slot_index"]!.GetValue<int>());
+            var (expTab, _, expSlot) = tabSlotMap[expectedCand];
+            var expClickBox = JsonlReplayActionContext.SlotClickBox(expSlot);
+            var (cx, cy, clickTab) = ctx.CardClicks[0];
+            Assert.Equal(expTab, clickTab, $"JSONL E2E line {lineIdx}: clicked on wrong tab.");
+            Assert.True(
+                cx >= expClickBox.X && cx <= expClickBox.X + expClickBox.Width &&
+                cy >= expClickBox.Y && cy <= expClickBox.Y + expClickBox.Height,
+                $"JSONL E2E line {lineIdx}: clicked ({cx},{cy}) outside expected slot {expSlot} box [{expClickBox.X},{expClickBox.Y},{expClickBox.Width},{expClickBox.Height}].");
+
+            var dumpedSel = dumpedRec["selected"]!.AsObject();
+            Assert.Equal(expectedSelected["Level"]!.GetValue<int>(), dumpedSel["Level"]!.GetValue<int>(), $"JSONL E2E line {lineIdx}: dumped Level");
+            Assert.Equal(expectedSelected["HP"]!.GetValue<int>(), dumpedSel["HP"]!.GetValue<int>(), $"JSONL E2E line {lineIdx}: dumped HP");
+            Assert.Equal(expectedSelected["ATK"]!.GetValue<int>(), dumpedSel["ATK"]!.GetValue<int>(), $"JSONL E2E line {lineIdx}: dumped ATK");
+            Assert.Equal(expectedSelected["S.A.Lv"]!.GetValue<int>(), dumpedSel["S.A.Lv"]!.GetValue<int>(), $"JSONL E2E line {lineIdx}: dumped S.A.Lv");
+            Assert.Equal(expectedSelected["Skill"]!.GetValue<int>(), dumpedSel["Skill"]!.GetValue<int>(), $"JSONL E2E line {lineIdx}: dumped Skill");
+            Assert.Equal(expectedSelected["is_friend"]!.GetValue<bool>(), dumpedSel["is_friend"]!.GetValue<bool>(), $"JSONL E2E line {lineIdx}: dumped is_friend");
+        }
+
+        sessions.EndRun(sessionKey);
+    }
+
+    private sealed class JsonlReplayActionContext(
+        string sessionKey,
+        string initialTab,
+        Dictionary<(string Tab, int Page), List<JsonObject>> byTabAndPage,
+        Dictionary<(string Tab, int Page), MaaBgrFrame> pageFrames,
+        int lineIdx) : IMaaActionContext
+    {
+        private static readonly MaaBgrFrame FallbackFrame = GoldenSyntheticVisionFactory.CreateSupportPageFrameWithArSlots([]);
+        private string _activeTab = initialTab;
+        private int _currentPage;
+        private int _infoView = 2;
+        private MaaBgrFrame? _lastFrame;
+
+        public string SessionKey { get; } = sessionKey;
+        public bool IsStopping { get; set; }
+        public List<string> ExecutedTasks { get; } = [];
+        public List<(int X, int Y, string Tab)> CardClicks { get; } = [];
+
+        public static MaaRect SlotClickBox(int slot)
+        {
+            var rankY = 232 + slot * 170;
+            var cardTop = Math.Max(165, rankY - 62);
+            return new MaaRect(730, cardTop + 22, 220, 95);
+        }
+
+        public bool RunTask(string entry, string pipelineOverrideJson = "{}")
+        {
+            ExecutedTasks.Add(entry);
+            return true;
+        }
+
+        public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}")
+        {
+            if (!string.Equals(entry, "UtilsOCR", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "Custom", false, null, "{}", [], []);
+
+            var roiX = TryExtractRoiX(pipelineOverrideJson);
+            if (roiX == 10)
+            {
+                var label = GetTabLabelText(_activeTab);
+                var items = new List<MaaOcrItem> { new(label, new MaaRect(18, 108, 70, 32), 0.99) };
+                return new MaaRecognitionDetail(1, entry, "OCR", true, items[0].Box, "{}", items, items);
+            }
+            if (roiX == 913)
+            {
+                var label = _infoView == 2 ? "信息2" : "信息1";
+                var items = new List<MaaOcrItem> { new(label, new MaaRect(1080, 104, 120, 40), 0.99) };
+                return new MaaRecognitionDetail(1, entry, "OCR", true, items[0].Box, "{}", items, items);
+            }
+            if (roiX == 40)
+            {
+                if (!byTabAndPage.TryGetValue((_activeTab, _currentPage), out var pageCards) || pageCards.Count == 0)
+                    return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+
+                var allItems = BuildPageOcrItems(pageCards, _infoView, lineIdx, _activeTab, _currentPage);
+                return new MaaRecognitionDetail(1, entry, "OCR", true, allItems[0].Box, "{}", [], allItems);
+            }
+
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        }
+
+        public bool RunAction(string entry, MaaRect box, string recoDetail = "", string pipelineOverrideJson = "{}")
+        {
+            if (string.Equals(entry, "UtilsSwipe", StringComparison.Ordinal))
+            {
+                var (beginY, endY) = TryExtractSwipeY(pipelineOverrideJson);
+                if (beginY > endY)
+                    _currentPage++;
+                else if (beginY < endY)
+                    _currentPage = Math.Max(0, _currentPage - 1);
+            }
+            return true;
+        }
+
+        public string? GetNodeDataJson(string nodeName) => null;
+
+        public MaaBgrFrame? GetCachedImage() => _lastFrame ?? CaptureScreen();
+
+        public MaaBgrFrame? CaptureScreen()
+        {
+            _lastFrame = pageFrames.TryGetValue((_activeTab, _currentPage), out var frame) ? frame : FallbackFrame;
+            return _lastFrame;
+        }
+
+        public bool Click(int x, int y, int contact = 0, int pressure = 1)
+        {
+            // Element tab bar click (Y == ElementTabY)
+            if (Math.Abs(y - SelectSupportAction.ElementTabY) <= 10)
+            {
+                foreach (var (tab, tx) in SelectSupportAction.ElementTabX)
+                {
+                    if (tab != "god" && Math.Abs(x - tx) <= 12)
+                    {
+                        _activeTab = tab;
+                        return true;
+                    }
+                }
+            }
+
+            // Info1/Info2 toggle click
+            if (x >= 913 && y >= 94 && y <= 165)
+            {
+                _infoView = _infoView == 2 ? 1 : 2;
+                return true;
+            }
+
+            CardClicks.Add((x, y, _activeTab));
+            return true;
+        }
+
+        public bool TouchDown(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchMove(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchUp(int contact) => true;
+        public MaaRecognitionDetail? GetRecognitionDetail(long recoId) => null;
+        public void SleepMs(int milliseconds) { }
+
+        private static List<MaaOcrItem> BuildPageOcrItems(
+            List<JsonObject> pageCards,
+            int infoView,
+            int lineIdx,
+            string tab,
+            int page)
+        {
+            var items = new List<MaaOcrItem>();
+            for (var s = 0; s < pageCards.Count; s++)
+            {
+                var card = pageCards[s];
+                var rankY = 232 + s * 170;
+                var nameY = rankY - 37;
+                var lvY = rankY - 47;
+                var lv = card["Level"]?.GetValue<int>() ?? 70;
+                var hp = card["HP"]?.GetValue<int>() ?? 0;
+                var atk = card["ATK"]?.GetValue<int>() ?? 0;
+                var skill = card["Skill"]?.GetValue<int>() ?? 100;
+                var saLv = card["S.A.Lv"]?.GetValue<int>() ?? 1;
+                var arLv = card["AR_Lv"]?.GetValue<int>() ?? 0;
+                var isFriend = card["is_friend"]?.GetValue<bool>() ?? false;
+
+                // Synthetic player IGN to prove SelectSupportAction strips PII from replay dumps.
+                items.Add(new MaaOcrItem($"ReplaySecretIgn_{lineIdx}_{tab}_{page}_{s}", new MaaRect(60, nameY, 160, 24), 0.98));
+                if (isFriend)
+                    items.Add(new MaaOcrItem("战友", new MaaRect(225, nameY, 60, 24), 0.98));
+                items.Add(new MaaOcrItem("RANK", new MaaRect(60, rankY, 60, 20), 0.99));
+                items.Add(new MaaOcrItem((100 + s).ToString(CultureInfo.InvariantCulture), new MaaRect(65, rankY + 24, 45, 20), 0.99));
+
+                if (infoView == 2)
+                {
+                    items.Add(new MaaOcrItem("Level", new MaaRect(735, lvY, 65, 20), 0.98));
+                    items.Add(new MaaOcrItem($"{lv}/{lv}", new MaaRect(820, lvY, 60, 20), 0.98));
+                    items.Add(new MaaOcrItem("Skill/S.A.", new MaaRect(735, lvY + 28, 78, 20), 0.98));
+                    items.Add(new MaaOcrItem($"{skill}/{saLv}", new MaaRect(820, lvY + 28, 65, 20), 0.98));
+                    items.Add(new MaaOcrItem("HP", new MaaRect(735, lvY + 55, 45, 20), 0.98));
+                    items.Add(new MaaOcrItem(hp.ToString(CultureInfo.InvariantCulture), new MaaRect(820, lvY + 55, 65, 20), 0.98));
+                    items.Add(new MaaOcrItem("ATK", new MaaRect(735, lvY + 83, 50, 20), 0.98));
+                    items.Add(new MaaOcrItem(atk.ToString(CultureInfo.InvariantCulture), new MaaRect(820, lvY + 83, 65, 20), 0.98));
+                }
+                else
+                {
+                    items.Add(new MaaOcrItem($"{lv}/{lv}", new MaaRect(820, lvY, 60, 20), 0.98));
+                    items.Add(new MaaOcrItem($"{skill}/100", new MaaRect(820, lvY + 28, 65, 20), 0.98));
+                    items.Add(new MaaOcrItem($"{saLv}/100", new MaaRect(820, lvY + 55, 65, 20), 0.98));
+                    items.Add(new MaaOcrItem($"{arLv}/100", new MaaRect(820, lvY + 83, 65, 20), 0.98));
+                }
+            }
+            return items;
+        }
+
+        private static int? TryExtractRoiX(string overrideJson)
+        {
+            if (string.IsNullOrWhiteSpace(overrideJson))
+                return null;
+            try
+            {
+                var root = JsonNode.Parse(overrideJson) as JsonObject;
+                var roi = root?["UtilsOCR"]?["recognition"]?["param"]?["roi"] as JsonArray;
+                if (roi is not null && roi.Count >= 1)
+                    return roi[0]!.GetValue<int>();
+            }
+            catch { }
+            return null;
+        }
+
+        private static (int BeginY, int EndY) TryExtractSwipeY(string overrideJson)
+        {
+            try
+            {
+                var root = JsonNode.Parse(overrideJson) as JsonObject;
+                var p = root?["UtilsSwipe"]?["action"]?["param"] as JsonObject;
+                var b = p?["begin"] as JsonArray;
+                var e = p?["end"] as JsonArray;
+                if (b is not null && b.Count >= 2 && e is not null && e.Count >= 2)
+                    return (b[1]!.GetValue<int>(), e[1]!.GetValue<int>());
+            }
+            catch { }
+            return (0, 0);
+        }
     }
 
     private static JsonObject AdaptJsonlCardToRuleCandidate(JsonObject card)
@@ -488,29 +895,8 @@ internal static class GoldenReplayTests
             advanceClockOnSleep ? now.AddMilliseconds(ctx.Sleeps.Sum()) : now;
         guard = new NativeTimeoutGuard(wave3Clock);
 
-        TraverseMetadataCatalog formationMetadata = TraverseMetadataCatalog.Empty;
-        if (testCase["ar_entries"] is JsonObject arEntriesObj && arEntriesObj.Count > 0)
-        {
-            var arMap = new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal);
-            var arLegacy = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (arKey, arNode) in arEntriesObj)
-            {
-                if (arNode is not JsonObject arObj)
-                    continue;
-                var arPath = arObj["path"]?.GetValue<string>() ?? "";
-                var arRarity = arObj["rarity"]?.GetValue<int>() ?? 0;
-                var effects = arObj["effects"] is JsonArray effArr
-                    ? effArr.Select(e => e?.GetValue<string>() ?? "").Where(e => !string.IsNullOrEmpty(e)).ToArray()
-                    : Array.Empty<string>();
-                arMap[arKey] = new TraverseArEntry(arKey, arPath, effects, arRarity);
-                arLegacy[arKey] = arPath;
-            }
-            formationMetadata = new TraverseMetadataCatalog(
-                new Dictionary<string, IReadOnlyDictionary<string, string>>(),
-                new Dictionary<string, IReadOnlyDictionary<string, string>>(),
-                arLegacy,
-                arEntries: arMap);
-        }
+        var avatarIndex = GoldenSyntheticVisionFactory.ResolveAvatarIndex(testCase["avatar_index_preset"]?.GetValue<string>());
+        var metadata = ParseWave3Metadata(testCase);
 
         if (testCase["node_data"] is JsonObject ndObj)
         {
@@ -527,7 +913,7 @@ internal static class GoldenReplayTests
             foreach (var f in frameArr)
             {
                 if (f is JsonValue fv && fv.GetValueKind() == JsonValueKind.String)
-                    ctx.Frames.Add(ScriptedWave2ActionContext.CreateFrame(fv.GetValue<string>()));
+                    ctx.Frames.Add(GoldenSyntheticVisionFactory.CreateFrame(fv.GetValue<string>()));
             }
         }
         if (testCase["recognition_responses"] is JsonArray recoArr)
@@ -549,8 +935,8 @@ internal static class GoldenReplayTests
         {
             CombatDrinkAction.HandlerName => new CombatDrinkAction(sessions, tinyOcr: null, guard, wave3Clock, msg => logs.Add(msg)),
             AutoCombatAction.HandlerName => new AutoCombatAction(tmp.Root, sessions, store, tinyOcr: null, guard, wave3Clock, msg => logs.Add(msg)),
-            FormationAction.HandlerName => new FormationAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => formationMetadata, log: msg => logs.Add(msg)),
-            SelectSupportAction.HandlerName => new SelectSupportAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => TraverseMetadataCatalog.Empty, clock: wave3Clock, randomInt: (min, max) => (min + max) / 2, replayDumpPathOverride: "", log: msg => logs.Add(msg)),
+            FormationAction.HandlerName => new FormationAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => avatarIndex, metadataProvider: () => metadata, log: msg => logs.Add(msg)),
+            SelectSupportAction.HandlerName => new SelectSupportAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => avatarIndex, metadataProvider: () => metadata, clock: wave3Clock, randomInt: (min, max) => (min + max) / 2, replayDumpPathOverride: "", log: msg => logs.Add(msg)),
             _ => throw new InvalidOperationException($"Unsupported Wave 3 action: '{handlerName}'.")
         };
 
@@ -631,10 +1017,76 @@ internal static class GoldenReplayTests
         sessions.EndRun(sessionKey);
     }
 
+    private static TraverseMetadataCatalog ParseWave3Metadata(JsonObject testCase)
+    {
+        var arEntriesObj = testCase["ar_entries"] as JsonObject;
+        var charEntriesObj = testCase["character_entries"] as JsonObject;
+        if ((arEntriesObj is null || arEntriesObj.Count == 0) &&
+            (charEntriesObj is null || charEntriesObj.Count == 0))
+        {
+            return TraverseMetadataCatalog.Empty;
+        }
+
+        var arMap = new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal);
+        var arLegacy = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (arEntriesObj is not null)
+        {
+            foreach (var (arKey, arNode) in arEntriesObj)
+            {
+                if (arNode is not JsonObject arObj)
+                    continue;
+                var arPath = arObj["path"]?.GetValue<string>() ?? "";
+                var arRarity = arObj["rarity"]?.GetValue<int>() ?? 0;
+                var effects = arObj["effects"] is JsonArray effArr
+                    ? effArr.Select(e => e?.GetValue<string>() ?? "").Where(e => !string.IsNullOrEmpty(e)).ToArray()
+                    : Array.Empty<string>();
+                arMap[arKey] = new TraverseArEntry(arKey, arPath, effects, arRarity);
+                arLegacy[arKey] = arPath;
+            }
+        }
+
+        var charPaths = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        var charEntries = new Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>(StringComparer.OrdinalIgnoreCase);
+        if (charEntriesObj is not null)
+        {
+            foreach (var (charName, variantsNode) in charEntriesObj)
+            {
+                if (variantsNode is not JsonObject variantsObj)
+                    continue;
+                var pathInner = new Dictionary<string, string>(StringComparer.Ordinal);
+                var entryInner = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (variantId, vNode) in variantsObj)
+                {
+                    if (vNode is not JsonObject vObj)
+                        continue;
+                    var path = vObj["path"]?.GetValue<string>() ?? "";
+                    var elem = vObj["element"]?.GetValue<string>()?.ToLowerInvariant() ?? "";
+                    var rarity = vObj["rarity"]?.GetValue<int>() ?? 0;
+                    var weapon = vObj["weapon"]?.GetValue<string>()?.ToLowerInvariant() ?? "";
+                    if (!string.IsNullOrEmpty(path))
+                        pathInner[variantId] = path;
+                    entryInner[variantId] = new TraverseCharacterEntry(charName, variantId, elem, rarity, weapon, path);
+                }
+                if (pathInner.Count > 0)
+                    charPaths[charName] = pathInner;
+                if (entryInner.Count > 0)
+                    charEntries[charName] = entryInner;
+            }
+        }
+
+        return new TraverseMetadataCatalog(
+            charPaths,
+            new Dictionary<string, IReadOnlyDictionary<string, string>>(),
+            arLegacy,
+            arEntries: arMap,
+            characterEntries: charEntries.Count > 0 ? charEntries : null);
+    }
+
     private static void RunWave2BRecognizerCase(string prefix, string handlerName, JsonObject testCase)
     {
         var framePreset = testCase["frame"]?.GetValue<string>() ?? "blank_720p";
-        var frame = ScriptedWave2ActionContext.CreateFrame(framePreset);
+        var frame = GoldenSyntheticVisionFactory.CreateFrame(framePreset);
+        var avatarIndex = GoldenSyntheticVisionFactory.ResolveAvatarIndex(testCase["avatar_index_preset"]?.GetValue<string>());
         var customParam = testCase["custom_recognition_param"]?.GetValue<string>() ?? "";
 
         var responses = new List<JsonObject>();
@@ -698,7 +1150,7 @@ internal static class GoldenReplayTests
             recognizer = new TraverseMatchRecognizer(
                 workspaceRoot: "",
                 metadata: meta,
-                avatarIndexProvider: () => null,
+                avatarIndexProvider: () => avatarIndex,
                 imageBaseDir: "",
                 templateEnumerator: path =>
                 {
@@ -709,7 +1161,7 @@ internal static class GoldenReplayTests
         }
         else if (handlerName == GroupAvatarInfoRecognizer.HandlerName)
         {
-            recognizer = new GroupAvatarInfoRecognizer(workspaceRoot: "", avatarIndexProvider: () => null);
+            recognizer = new GroupAvatarInfoRecognizer(workspaceRoot: "", avatarIndexProvider: () => avatarIndex);
         }
         else
         {
