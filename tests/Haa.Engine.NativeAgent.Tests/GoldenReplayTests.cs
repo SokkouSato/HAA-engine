@@ -281,17 +281,6 @@ internal static class GoldenReplayTests
         }
     }
 
-    private static string MapJsonlElementToSupportTab(string? rawElement)
-    {
-        var norm = (rawElement ?? "").Trim().ToLowerInvariant();
-        return norm switch
-        {
-            "aether" => "light",
-            "shadow" or "nether" => "dark",
-            _ => SelectSupportAction.NormalizeSupportTab(norm) ?? "default"
-        };
-    }
-
     private static string GetTabLabelText(string tab) => tab switch
     {
         "default" => "FREE",
@@ -325,7 +314,7 @@ internal static class GoldenReplayTests
         var tabPageCounters = new Dictionary<string, Dictionary<int, int>>(StringComparer.Ordinal);
         foreach (var card in candidates)
         {
-            var tab = MapJsonlElementToSupportTab(card["element"]?.GetValue<string>());
+            var tab = SelectSupportAction.NormalizeSupportTab(card["element"]?.GetValue<string>()) ?? "default";
             if (!tabOrder.Contains(tab, StringComparer.Ordinal))
                 tabOrder.Add(tab);
 
@@ -374,8 +363,8 @@ internal static class GoldenReplayTests
             pageFrames[key] = GoldenSyntheticVisionFactory.CreateSupportPageFrameWithArSlots(patches);
         }
 
-        // Adapt JSONL rule for SelectSupportAction V2 execution:
-        // map sort.mode "formula" -> "expression" and set fallback="fail" so unmatched records return false.
+        // Execute raw JSONL rule (including sort.mode="formula" and raw element aliases) through SelectSupportAction V2,
+        // setting fallback="fail" so unmatched records return false.
         var adaptedRule = origRule.DeepClone().AsObject();
         adaptedRule["search_level"] = "custom";
         var searchElemsArr = new JsonArray();
@@ -384,11 +373,6 @@ internal static class GoldenReplayTests
         adaptedRule["search_elements"] = searchElemsArr;
         adaptedRule["max_pages_per_tab"] = maxPagesPerTab;
         adaptedRule["fallback"] = "fail";
-        if (adaptedRule["sort"] is JsonObject sortObj &&
-            string.Equals(sortObj["mode"]?.GetValue<string>(), "formula", StringComparison.OrdinalIgnoreCase))
-        {
-            sortObj["mode"] = "expression";
-        }
 
         var actionParamJson = new JsonObject { ["rule"] = adaptedRule }.ToJsonString();
 

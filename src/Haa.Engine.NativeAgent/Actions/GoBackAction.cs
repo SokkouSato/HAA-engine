@@ -255,194 +255,220 @@ public sealed class GoBackAction : IMaaCustomAction, IMaaCustomHandlerDependency
         var modalAttempts = 0;
         var settleRechecks = 0;
         var timedOut = false;
-        MaaBgrFrame? currentImage = null;
         var realImg = false;
         MaaRecognitionDetail? pendingBackRes = null;
+        PooledFrameLease currentLease = default;
 
-        while (state is not (GoBackState.Succeeded or GoBackState.Failed))
+        try
         {
-            if (state == GoBackState.CaptureAndInspect)
+            while (state is not (GoBackState.Succeeded or GoBackState.Failed))
             {
-                if (clicks >= MaxBackClicks)
+                if (state == GoBackState.CaptureAndInspect)
                 {
-                    _log?.Invoke("[GoBack] exceeded max back clicks");
-                    state = GoBackState.Failed;
-                    continue;
-                }
-                if (context.IsStopping)
-                {
-                    state = GoBackState.Failed;
-                    continue;
-                }
-                if (_timeoutGuard.CheckTimeout(param.NodeName))
-                {
-                    timedOut = true;
-                    state = GoBackState.Failed;
-                    continue;
-                }
+                    currentLease.Dispose();
 
-                currentImage = context.CaptureScreen() ?? context.GetCachedImage();
-                realImg = IsRealImage(currentImage);
-
-                if (realImg)
-                {
-                    if (IsHomepageFrame(currentImage))
+                    if (clicks >= MaxBackClicks)
                     {
-                        state = GoBackState.Succeeded;
+                        _log?.Invoke("[GoBack] exceeded max back clicks");
+                        state = GoBackState.Failed;
+                        continue;
+                    }
+                    if (context.IsStopping)
+                    {
+                        state = GoBackState.Failed;
+                        continue;
+                    }
+                    if (_timeoutGuard.CheckTimeout(param.NodeName))
+                    {
+                        timedOut = true;
+                        state = GoBackState.Failed;
                         continue;
                     }
 
-                    var loadingRes = RecognizeLoading(context, currentImage!);
-                    if (Wave2ActionHelpers.GetBestResult(loadingRes) is not null)
+                    Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out currentLease);
+                    var currentImage = currentLease.Frame;
+                    realImg = IsRealImage(currentImage);
+
+                    if (realImg)
+                    {
+                        if (IsHomepageFrame(currentImage))
+                        {
+                            currentLease.Dispose();
+                            state = GoBackState.Succeeded;
+                            continue;
+                        }
+
+                        var loadingRes = RecognizeLoading(context, currentImage!);
+                        if (Wave2ActionHelpers.GetBestResult(loadingRes) is not null)
+                        {
+                            currentLease.Dispose();
+                            state = GoBackState.WaitLoading;
+                            continue;
+                        }
+
+                        var backRes = RecognizeBack(context, currentImage!, expected);
+                        if (IsValidBackHit(backRes))
+                        {
+                            currentLease.Dispose();
+                            pendingBackRes = backRes;
+                            state = GoBackState.ReconfirmAndClickBack;
+                            continue;
+                        }
+
+                        if (modalAttempts < MaxModalDismissAttempts)
+                        {
+                            state = GoBackState.DismissModal;
+                        }
+                        else
+                        {
+                            currentLease.Dispose();
+                            state = GoBackState.SettleRecheck;
+                        }
+                        continue;
+                    }
+
+                    // Synthetic / small-frame path (unit test compatibility matching go_back.py)
+                    var syntheticFrame = currentImage ?? new MaaBgrFrame(new byte[3], 1, 1, 3);
+                    var synthBack = RecognizeBack(context, syntheticFrame, expected);
+                    if (IsValidBackHit(synthBack))
+                    {
+                        currentLease.Dispose();
+                        pendingBackRes = synthBack;
+                        state = GoBackState.ReconfirmAndClickBack;
+                        continue;
+                    }
+
+                    var synthLoading = RecognizeLoading(context, syntheticFrame);
+                    currentLease.Dispose();
+                    if (Wave2ActionHelpers.GetBestResult(synthLoading) is not null)
                     {
                         state = GoBackState.WaitLoading;
                         continue;
                     }
 
-                    var backRes = RecognizeBack(context, currentImage!, expected);
-                    if (IsValidBackHit(backRes))
-                    {
-                        pendingBackRes = backRes;
-                        state = GoBackState.ReconfirmAndClickBack;
-                        continue;
-                    }
-
-                    state = modalAttempts < MaxModalDismissAttempts
-                        ? GoBackState.DismissModal
-                        : GoBackState.SettleRecheck;
+                    state = GoBackState.Succeeded;
                     continue;
                 }
 
-                // Synthetic / small-frame path (unit test compatibility matching go_back.py)
-                var syntheticFrame = currentImage ?? new MaaBgrFrame(new byte[3], 1, 1, 3);
-                var synthBack = RecognizeBack(context, syntheticFrame, expected);
-                if (IsValidBackHit(synthBack))
+                if (state == GoBackState.WaitLoading)
                 {
-                    pendingBackRes = synthBack;
-                    state = GoBackState.ReconfirmAndClickBack;
-                    continue;
-                }
-
-                var synthLoading = RecognizeLoading(context, syntheticFrame);
-                if (Wave2ActionHelpers.GetBestResult(synthLoading) is not null)
-                {
-                    state = GoBackState.WaitLoading;
-                    continue;
-                }
-
-                state = GoBackState.Succeeded;
-                continue;
-            }
-
-            if (state == GoBackState.WaitLoading)
-            {
-                if (!Wave2ActionHelpers.SleepProbe(context, probeAttempt))
-                {
-                    state = GoBackState.Failed;
-                    continue;
-                }
-                probeAttempt++;
-                settleRechecks = 0;
-                state = GoBackState.CaptureAndInspect;
-                continue;
-            }
-
-            if (state == GoBackState.ReconfirmAndClickBack)
-            {
-                var backRes = pendingBackRes;
-                pendingBackRes = null;
-
-                if (realImg)
-                {
-                    if (!Wave2ActionHelpers.SleepStoppableMs(context, ReconfirmSettleMs))
+                    if (!Wave2ActionHelpers.SleepProbe(context, probeAttempt))
                     {
                         state = GoBackState.Failed;
                         continue;
                     }
-                    var confirmImage = context.CaptureScreen() ?? context.GetCachedImage();
-                    if (IsHomepageFrame(confirmImage))
-                    {
-                        state = GoBackState.Succeeded;
-                        continue;
-                    }
-                    if (confirmImage is not null)
-                    {
-                        var confirmLoading = RecognizeLoading(context, confirmImage);
-                        if (Wave2ActionHelpers.GetBestResult(confirmLoading) is not null)
-                        {
-                            state = GoBackState.WaitLoading;
-                            continue;
-                        }
-                        var confirmBack = RecognizeBack(context, confirmImage, expected);
-                        if (!IsValidBackHit(confirmBack))
-                        {
-                            settleRechecks = 0;
-                            state = GoBackState.CaptureAndInspect;
-                            continue;
-                        }
-                        backRes = confirmBack;
-                    }
-                }
-
-                var clickBox = Wave2ActionHelpers.ExtractHitBox(backRes);
-                if (!Wave2ActionHelpers.ClickBox(context, clickBox))
-                {
-                    state = GoBackState.Failed;
+                    probeAttempt++;
+                    settleRechecks = 0;
+                    state = GoBackState.CaptureAndInspect;
                     continue;
                 }
 
-                clicks++;
-                probeAttempt = 0;
-                settleRechecks = 0;
-                if (realImg && !Wave2ActionHelpers.SleepStoppableMs(context, PostClickSettleMs))
+                if (state == GoBackState.ReconfirmAndClickBack)
                 {
-                    state = GoBackState.Failed;
-                    continue;
-                }
-                state = GoBackState.CaptureAndInspect;
-                continue;
-            }
+                    var backRes = pendingBackRes;
+                    pendingBackRes = null;
 
-            if (state == GoBackState.DismissModal)
-            {
-                var (matchedNode, dismissed) = DismissKnownModal(context, currentImage!);
-                if (matchedNode is not null)
-                {
-                    modalAttempts++;
-                    if (dismissed)
+                    if (realImg)
                     {
-                        probeAttempt = 0;
-                        settleRechecks = 0;
-                        if (!Wave2ActionHelpers.SleepStoppableMs(context, PostClickSettleMs))
+                        if (!Wave2ActionHelpers.SleepStoppableMs(context, ReconfirmSettleMs))
                         {
                             state = GoBackState.Failed;
                             continue;
                         }
-                        state = GoBackState.CaptureAndInspect;
+                        Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var confirmLease);
+                        using (confirmLease)
+                        {
+                            var confirmImage = confirmLease.Frame;
+                            if (IsHomepageFrame(confirmImage))
+                            {
+                                state = GoBackState.Succeeded;
+                                continue;
+                            }
+                            if (confirmImage is not null)
+                            {
+                                var confirmLoading = RecognizeLoading(context, confirmImage);
+                                if (Wave2ActionHelpers.GetBestResult(confirmLoading) is not null)
+                                {
+                                    state = GoBackState.WaitLoading;
+                                    continue;
+                                }
+                                var confirmBack = RecognizeBack(context, confirmImage, expected);
+                                if (!IsValidBackHit(confirmBack))
+                                {
+                                    settleRechecks = 0;
+                                    state = GoBackState.CaptureAndInspect;
+                                    continue;
+                                }
+                                backRes = confirmBack;
+                            }
+                        }
+                    }
+
+                    var clickBox = Wave2ActionHelpers.ExtractHitBox(backRes);
+                    if (!Wave2ActionHelpers.ClickBox(context, clickBox))
+                    {
+                        state = GoBackState.Failed;
                         continue;
                     }
-                }
-                state = GoBackState.SettleRecheck;
-                continue;
-            }
 
-            if (state == GoBackState.SettleRecheck)
-            {
-                if (settleRechecks < MaxSettleRechecks)
-                {
-                    settleRechecks++;
-                    if (!Wave2ActionHelpers.SleepStoppableMs(context, BlankTransitionRecheckMs))
+                    clicks++;
+                    probeAttempt = 0;
+                    settleRechecks = 0;
+                    if (realImg && !Wave2ActionHelpers.SleepStoppableMs(context, PostClickSettleMs))
                     {
                         state = GoBackState.Failed;
                         continue;
                     }
                     state = GoBackState.CaptureAndInspect;
+                    continue;
                 }
-                else
+
+                if (state == GoBackState.DismissModal)
                 {
-                    state = GoBackState.Failed;
+                    var (matchedNode, dismissed) = DismissKnownModal(context, currentLease.Frame!);
+                    currentLease.Dispose();
+                    if (matchedNode is not null)
+                    {
+                        modalAttempts++;
+                        if (dismissed)
+                        {
+                            probeAttempt = 0;
+                            settleRechecks = 0;
+                            if (!Wave2ActionHelpers.SleepStoppableMs(context, PostClickSettleMs))
+                            {
+                                state = GoBackState.Failed;
+                                continue;
+                            }
+                            state = GoBackState.CaptureAndInspect;
+                            continue;
+                        }
+                    }
+                    state = GoBackState.SettleRecheck;
+                    continue;
+                }
+
+                if (state == GoBackState.SettleRecheck)
+                {
+                    if (settleRechecks < MaxSettleRechecks)
+                    {
+                        settleRechecks++;
+                        if (!Wave2ActionHelpers.SleepStoppableMs(context, BlankTransitionRecheckMs))
+                        {
+                            state = GoBackState.Failed;
+                            continue;
+                        }
+                        state = GoBackState.CaptureAndInspect;
+                    }
+                    else
+                    {
+                        state = GoBackState.Failed;
+                    }
                 }
             }
+        }
+        finally
+        {
+            currentLease.Dispose();
         }
 
         var succeeded = state == GoBackState.Succeeded;

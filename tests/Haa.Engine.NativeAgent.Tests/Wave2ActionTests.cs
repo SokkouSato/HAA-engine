@@ -459,7 +459,96 @@ internal static class Wave2ActionTests
         Assert.Contains("modules=wave1,wave2,wave2b,wave3", diag.Message);
         Assert.Contains("QuestSelect", diag.Message);
 
+        AssertNoUnpooledActionCaptures();
+        AssertPooledCaptureHelperFallbacks();
+
         return Task.CompletedTask;
+    }
+
+    private static void AssertNoUnpooledActionCaptures()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Haa.Engine.sln")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+
+        var actionsDir = Path.Combine(dir!.FullName, "src", "Haa.Engine.NativeAgent", "Actions");
+        Assert.True(Directory.Exists(actionsDir), $"Expected Actions directory at {actionsDir}");
+
+        var actionFiles = Directory.GetFiles(actionsDir, "*.cs", SearchOption.TopDirectoryOnly);
+        Assert.True(actionFiles.Length >= 10, $"Expected at least 10 action files, found {actionFiles.Length}");
+
+        var violations = new List<string>();
+        foreach (var file in actionFiles)
+        {
+            var lines = File.ReadAllLines(file);
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                var commentIdx = line.IndexOf("//", StringComparison.Ordinal);
+                var code = commentIdx >= 0 ? line[..commentIdx] : line;
+                if (code.Contains(".CaptureScreen(", StringComparison.Ordinal) ||
+                    code.Contains(".GetCachedImage(", StringComparison.Ordinal))
+                {
+                    violations.Add($"{Path.GetFileName(file)}:{i + 1}: {line.Trim()}");
+                }
+            }
+        }
+
+        Assert.True(violations.Count == 0,
+            $"Unpooled frame capture calls found in NativeAgent Actions:\n{string.Join('\n', violations)}");
+    }
+
+    private static void AssertPooledCaptureHelperFallbacks()
+    {
+        var homepageFrame = ScriptedWave2ActionContext.CreateHomepageYellowFrame();
+        var guard = new NativeTimeoutGuard();
+        var goBack = new GoBackAction(guard);
+        var param = new MaaActionParam(1, "GoBackPooledTest", "GoBack", "{}", 1, new MaaRect(0, 0, 1280, 720));
+
+        // 1. Primary pooled capture succeeds; unpooled CaptureScreen/GetCachedImage must never be invoked
+        var ctx1 = new PooledFallbackTestContext(homepageFrame, null);
+        Assert.True(goBack.Run(ctx1, param));
+        Assert.Equal(1, ctx1.CaptureCalls);
+        Assert.Equal(0, ctx1.CachedCalls);
+
+        // 2. Primary pooled capture returns false -> falls back to TryGetCachedImagePooled
+        var ctx2 = new PooledFallbackTestContext(null, homepageFrame);
+        Assert.True(goBack.Run(ctx2, param));
+        Assert.Equal(1, ctx2.CaptureCalls);
+        Assert.Equal(1, ctx2.CachedCalls);
+    }
+
+    private sealed class PooledFallbackTestContext(MaaBgrFrame? captureFrame, MaaBgrFrame? cachedFrame) : IMaaActionContext
+    {
+        public int CaptureCalls { get; private set; }
+        public int CachedCalls { get; private set; }
+        public string SessionKey => "pooled-fallback-test";
+        public bool IsStopping => false;
+        public bool RunTask(string entry, string pipelineOverrideJson = "{}") => true;
+        public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}") => null;
+        public bool RunAction(string entry, MaaRect box, string recoDetail = "", string pipelineOverrideJson = "{}") => true;
+        public string? GetNodeDataJson(string nodeName) => null;
+        public MaaBgrFrame? GetCachedImage() => throw new InvalidOperationException("Unpooled GetCachedImage() must not be called.");
+        public MaaBgrFrame? CaptureScreen() => throw new InvalidOperationException("Unpooled CaptureScreen() must not be called.");
+        public bool TryGetCachedImagePooled(out PooledFrameLease lease)
+        {
+            CachedCalls++;
+            lease = cachedFrame is not null ? new PooledFrameLease(cachedFrame) : default;
+            return lease.HasFrame;
+        }
+        public bool TryCaptureScreenPooled(out PooledFrameLease lease)
+        {
+            CaptureCalls++;
+            lease = captureFrame is not null ? new PooledFrameLease(captureFrame) : default;
+            return lease.HasFrame;
+        }
+        public bool Click(int x, int y, int contact = 0, int pressure = 1) => true;
+        public bool TouchDown(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchMove(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchUp(int contact) => true;
+        public MaaRecognitionDetail? GetRecognitionDetail(long recoId) => null;
+        public void SleepMs(int milliseconds) { }
     }
 
     public static Task TestWave2TimeoutGuardInLoopAndCrossRetryAsync()

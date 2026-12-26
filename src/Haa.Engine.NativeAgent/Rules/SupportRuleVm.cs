@@ -463,10 +463,7 @@ public sealed class CompiledFilterExpression
     }
 
     private static string NormalizeElement(string? raw)
-    {
-        var s = (raw ?? "").Trim().ToLowerInvariant();
-        return s == "god" ? "default" : s;
-    }
+        => SupportRuleVocabulary.NormalizeElementValue(raw);
 }
 
 public sealed record FilterCompileResult(
@@ -1173,7 +1170,10 @@ public static class SupportRuleVm
                 else
                 {
                     var strIndex = StringPool.Count;
-                    StringPool.Add(pattern.ToLowerInvariant());
+                    var normalizedLiteral = strEntry.Slot == StringFieldSlot.Element
+                        ? SupportRuleVocabulary.NormalizeElementValue(pattern)
+                        : pattern.ToLowerInvariant();
+                    StringPool.Add(normalizedLiteral);
                     Emit(new FilterInstruction(FilterOpcode.PushStrEq, Slot: (int)strEntry.Slot, SubOp: strIndex, Negate: op == "!="), +1);
                 }
                 return;

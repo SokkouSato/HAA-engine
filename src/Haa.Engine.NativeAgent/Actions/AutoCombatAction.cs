@@ -961,15 +961,22 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
                 return null;
             }
 
-            var frame = context.CaptureScreen() ?? context.GetCachedImage();
-            if (frame is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var frameLease))
                 return null;
 
-            var leader = context.RunRecognition(
-                "UtilsTemplateMatch",
-                frame,
-                Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/L.png", 0.8, LeaderBoardRoi));
-            var best = Wave2ActionHelpers.GetBestResult(leader);
+            MaaOcrItem? best;
+            using (frameLease)
+            {
+                var frame = frameLease.Frame;
+                if (frame is null)
+                    return null;
+
+                var leader = context.RunRecognition(
+                    "UtilsTemplateMatch",
+                    frame,
+                    Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/L.png", 0.8, LeaderBoardRoi));
+                best = Wave2ActionHelpers.GetBestResult(leader);
+            }
             if (best is not null && Wave2ActionHelpers.IsPositiveRect(best.Box))
                 return [best.Box.X + 38, best.Box.Y - 5];
 
@@ -1015,12 +1022,18 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
 
             var endPoints = BuildMoveEndPoints(step.Actions, [absPos.Value.X, absPos.Value.Y], _randomInt);
 
-            var frame = context.CaptureScreen() ?? context.GetCachedImage();
             var skillDisabled = false;
-            if (frame is not null)
+            if (Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var frameLease))
             {
-                var skillRes = RunOcr(context, frame, SkillRoi, ["SKILL"]);
-                skillDisabled = Wave2ActionHelpers.GetBestResult(skillRes) is not null;
+                using (frameLease)
+                {
+                    var frame = frameLease.Frame;
+                    if (frame is not null)
+                    {
+                        var skillRes = RunOcr(context, frame, SkillRoi, ["SKILL"]);
+                        skillDisabled = Wave2ActionHelpers.GetBestResult(skillRes) is not null;
+                    }
+                }
             }
 
             if (CheckStopping(context, runState))
@@ -1170,96 +1183,108 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
 
         while (Running())
         {
-            var image = context.CaptureScreen() ?? context.GetCachedImage();
-            if (image is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
                 return false;
 
-            var settingsRes = RunOcr(context, image, SettingsTabRoi, SettingsExpected);
-            var backRes = RunOcr(context, image, SettingsBackRoi, TopBackExpected);
-            if (settingsRes is null || backRes is null)
-                return false;
-
-            var settings = settingsRes.FilteredResults;
-            var back = backRes.FilteredResults;
-
-            if (settings.Count > 0 && back.Count > 0)
+            var checkComplete = false;
+            using (imageLease)
             {
-                if (closing)
-                {
-                    if (!ClickOptionBox(back[0].Box))
-                        return false;
-                }
-                else
-                {
-                    var switchesRes = RunOcr(context, image, SettingsSwitchesRoi, SwitchesExpected);
-                    if (switchesRes is null)
-                        return false;
-                    var switches = switchesRes.FilteredResults.OrderBy(r => r.Box.Y).ToList();
-                    var complete = switches.Count == 3 &&
-                                   switches[0].Box.Y is >= 210 and < 310 &&
-                                   switches[1].Box.Y is >= 310 and < 425 &&
-                                   switches[2].Box.Y is >= 425 and < 510;
-                    if (complete)
-                    {
-                        var offItems = new List<(int Index, MaaOcrItem Item)>();
-                        for (var idx = 0; idx < switches.Count; idx++)
-                        {
-                            if (string.Equals(switches[idx].Text.Trim(), "OFF", StringComparison.Ordinal))
-                                offItems.Add((idx, switches[idx]));
-                        }
+                var image = imageLease.Frame;
+                if (image is null)
+                    return false;
 
-                        if (offItems.Count == 0)
+                var settingsRes = RunOcr(context, image, SettingsTabRoi, SettingsExpected);
+                var backRes = RunOcr(context, image, SettingsBackRoi, TopBackExpected);
+                if (settingsRes is null || backRes is null)
+                    return false;
+
+                var settings = settingsRes.FilteredResults;
+                var back = backRes.FilteredResults;
+
+                if (settings.Count > 0 && back.Count > 0)
+                {
+                    if (closing)
+                    {
+                        if (!ClickOptionBox(back[0].Box))
+                            return false;
+                    }
+                    else
+                    {
+                        var switchesRes = RunOcr(context, image, SettingsSwitchesRoi, SwitchesExpected);
+                        if (switchesRes is null)
+                            return false;
+                        var switches = switchesRes.FilteredResults.OrderBy(r => r.Box.Y).ToList();
+                        var complete = switches.Count == 3 &&
+                                       switches[0].Box.Y is >= 210 and < 310 &&
+                                       switches[1].Box.Y is >= 310 and < 425 &&
+                                       switches[2].Box.Y is >= 425 and < 510;
+                        if (complete)
                         {
-                            closing = true;
-                            if (!ClickOptionBox(back[0].Box))
-                                return false;
-                        }
-                        else
-                        {
-                            var now = _clock();
-                            foreach (var (idx, item) in offItems)
+                            var offItems = new List<(int Index, MaaOcrItem Item)>();
+                            for (var idx = 0; idx < switches.Count; idx++)
                             {
-                                if (!clickedOptionsAt.TryGetValue(idx, out var lastClickAt) ||
-                                    (now - lastClickAt).TotalSeconds >= OptionRetryCooldownSec)
+                                if (string.Equals(switches[idx].Text.Trim(), "OFF", StringComparison.Ordinal))
+                                    offItems.Add((idx, switches[idx]));
+                            }
+
+                            if (offItems.Count == 0)
+                            {
+                                closing = true;
+                                if (!ClickOptionBox(back[0].Box))
+                                    return false;
+                            }
+                            else
+                            {
+                                var now = _clock();
+                                foreach (var (idx, item) in offItems)
                                 {
-                                    clickedOptionsAt[idx] = now;
-                                    if (!ClickOptionBox(item.Box))
-                                        return false;
-                                    break;
+                                    if (!clickedOptionsAt.TryGetValue(idx, out var lastClickAt) ||
+                                        (now - lastClickAt).TotalSeconds >= OptionRetryCooldownSec)
+                                    {
+                                        clickedOptionsAt[idx] = now;
+                                        if (!ClickOptionBox(item.Box))
+                                            return false;
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        else if (switches.Count == 0)
+                        {
+                            if (!ClickOptionBox(settings[0].Box))
+                                return false;
+                        }
                     }
-                    else if (switches.Count == 0)
+                }
+                else if (settings.Count == 0 && back.Count == 0)
+                {
+                    var menuRes = RunOcr(context, image, ToolbarRoi, ["^MENU$"]);
+                    if (menuRes is null)
+                        return false;
+
+                    var brightMenu = menuRes.FilteredResults
+                        .Where(item => IsMenuRegionBright(image, item.Box))
+                        .ToList();
+
+                    if (brightMenu.Count > 0)
                     {
-                        if (!ClickOptionBox(settings[0].Box))
+                        if (closing)
+                            return Running();
+                        if (!ClickOptionBox(brightMenu[0].Box))
                             return false;
+                    }
+                    else if (!closing)
+                    {
+                        checkComplete = true;
                     }
                 }
             }
-            else if (settings.Count == 0 && back.Count == 0)
+
+            if (checkComplete && DetectComplete(context, runState))
             {
-                var menuRes = RunOcr(context, image, ToolbarRoi, ["^MENU$"]);
-                if (menuRes is null)
+                if (runState.DetectCompleteError || runState.IsFailed)
                     return false;
-
-                var brightMenu = menuRes.FilteredResults
-                    .Where(item => IsMenuRegionBright(image, item.Box))
-                    .ToList();
-
-                if (brightMenu.Count > 0)
-                {
-                    if (closing)
-                        return Running();
-                    if (!ClickOptionBox(brightMenu[0].Box))
-                        return false;
-                }
-                else if (!closing && DetectComplete(context, runState))
-                {
-                    if (runState.DetectCompleteError || runState.IsFailed)
-                        return false;
-                    return true;
-                }
+                return true;
             }
 
             if (!Wave2ActionHelpers.SleepProbe(context, probeAttempt))
@@ -1274,19 +1299,27 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
 
     private static void EnsureSpeed4x(IMaaActionContext context)
     {
-        var image = context.CaptureScreen() ?? context.GetCachedImage();
-        if (image is null)
+        if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
             return;
 
-        var speedRes = context.RunRecognition(
-            "UtilsTemplateMatch",
-            image,
-            Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/speed.png", 0.95, ToolbarRoi));
-        var best = Wave2ActionHelpers.GetBestResult(speedRes);
-        if (best is null || !Wave2ActionHelpers.IsPositiveRect(best.Box))
-            return;
+        MaaOcrItem? best;
+        int speed;
+        using (imageLease)
+        {
+            var image = imageLease.Frame;
+            if (image is null)
+                return;
 
-        var speed = Math.Max(1, speedRes!.FilteredResults.Count);
+            var speedRes = context.RunRecognition(
+                "UtilsTemplateMatch",
+                image,
+                Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/speed.png", 0.95, ToolbarRoi));
+            best = Wave2ActionHelpers.GetBestResult(speedRes);
+            if (best is null || !Wave2ActionHelpers.IsPositiveRect(best.Box))
+                return;
+            speed = Math.Max(1, speedRes!.FilteredResults.Count);
+        }
+
         var clicks = Math.Max(0, 4 - speed);
         for (var i = 0; i < clicks; i++)
             Wave2ActionHelpers.ClickBox(context, best.Box);
@@ -1319,59 +1352,68 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
 
         try
         {
-            var image = context.CaptureScreen() ?? context.GetCachedImage();
-            if (image is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
             {
                 runState.DetectCompleteError = true;
                 return true;
             }
 
-            if (IsMenuVisible(context, image))
+            using (imageLease)
             {
-                runState.ExitConfirmHits = 0;
-                runState.MenuVisibleTicks++;
-                if (CheckStopping(context, runState))
-                    return true;
-                if (_activeDefeatCheckInterval > 0 && runState.MenuVisibleTicks % _activeDefeatCheckInterval == 0)
+                var image = imageLease.Frame;
+                if (image is null)
                 {
-                    if (DetectDefeat(context, image, runState))
-                        return true;
+                    runState.DetectCompleteError = true;
+                    return true;
+                }
+
+                if (IsMenuVisible(context, image))
+                {
+                    runState.ExitConfirmHits = 0;
+                    runState.MenuVisibleTicks++;
                     if (CheckStopping(context, runState))
                         return true;
+                    if (_activeDefeatCheckInterval > 0 && runState.MenuVisibleTicks % _activeDefeatCheckInterval == 0)
+                    {
+                        if (DetectDefeat(context, image, runState))
+                            return true;
+                        if (CheckStopping(context, runState))
+                            return true;
+                    }
+                    return false;
                 }
+
+                runState.MenuVisibleTicks = 0;
+                if (CheckStopping(context, runState))
+                    return true;
+
+                var completeRes = RunOcr(context, image, TouchScreenRoi, TouchScreenExpected, orderBy: "Expected");
+                var backRes = RunOcr(context, image, SettlementBackRoi, SettlementBackExpected, orderBy: "Expected");
+                if (CheckStopping(context, runState))
+                    return true;
+
+                var bestComplete = Wave2ActionHelpers.GetBestResult(completeRes);
+                if (bestComplete is not null && Wave2ActionHelpers.IsPositiveRect(bestComplete.Box))
+                {
+                    Wave2ActionHelpers.ClickBox(context, bestComplete.Box);
+                    runState.IsComplete = true;
+                    return true;
+                }
+
+                var bestBack = Wave2ActionHelpers.GetBestResult(backRes);
+                if (bestBack is not null)
+                {
+                    var tinyOcr = IsValidSettlementBgr(image) ? _tinyOcrProvider?.Invoke() : null;
+                    runState.CapturedLoot = ExtractSettlementLoot(context, image, tinyOcr, allowOcrFallback: true);
+                    runState.IsComplete = true;
+                    return true;
+                }
+
+                if (DetectDefeatOrExit(context, image, runState, menuAbsent: true))
+                    return true;
+
                 return false;
             }
-
-            runState.MenuVisibleTicks = 0;
-            if (CheckStopping(context, runState))
-                return true;
-
-            var completeRes = RunOcr(context, image, TouchScreenRoi, TouchScreenExpected, orderBy: "Expected");
-            var backRes = RunOcr(context, image, SettlementBackRoi, SettlementBackExpected, orderBy: "Expected");
-            if (CheckStopping(context, runState))
-                return true;
-
-            var bestComplete = Wave2ActionHelpers.GetBestResult(completeRes);
-            if (bestComplete is not null && Wave2ActionHelpers.IsPositiveRect(bestComplete.Box))
-            {
-                Wave2ActionHelpers.ClickBox(context, bestComplete.Box);
-                runState.IsComplete = true;
-                return true;
-            }
-
-            var bestBack = Wave2ActionHelpers.GetBestResult(backRes);
-            if (bestBack is not null)
-            {
-                var tinyOcr = IsValidSettlementBgr(image) ? _tinyOcrProvider?.Invoke() : null;
-                runState.CapturedLoot = ExtractSettlementLoot(context, image, tinyOcr, allowOcrFallback: true);
-                runState.IsComplete = true;
-                return true;
-            }
-
-            if (DetectDefeatOrExit(context, image, runState, menuAbsent: true))
-                return true;
-
-            return false;
         }
         catch (Exception ex)
         {
@@ -1460,14 +1502,50 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
             if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
                 break;
 
-            var img = context.CaptureScreen() ?? context.GetCachedImage();
-            if (img is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imgLease))
                 break;
 
-            // 1. Prefer safe retreat / give-up button (NEVER click revive / Transient Stone!)
-            var retreatRes = RunOcr(context, img, RetreatButtonRoi, RetreatExpected, orderBy: "Expected");
-            var bestRetreat = Wave2ActionHelpers.GetBestResult(retreatRes);
-            if (bestRetreat is not null && Wave2ActionHelpers.IsPositiveRect(bestRetreat.Box) && !ContainsReviveKeyword(bestRetreat.Text))
+            MaaOcrItem? bestRetreat;
+            bool backHit = false;
+            MaaOcrItem? bestExit = null;
+            using (imgLease)
+            {
+                var img = imgLease.Frame;
+                if (img is null)
+                    break;
+
+                // 1. Prefer safe retreat / give-up button (NEVER click revive / Transient Stone!)
+                var retreatRes = RunOcr(context, img, RetreatButtonRoi, RetreatExpected, orderBy: "Expected");
+                bestRetreat = Wave2ActionHelpers.GetBestResult(retreatRes);
+                if (bestRetreat is null || !Wave2ActionHelpers.IsPositiveRect(bestRetreat.Box) || ContainsReviveKeyword(bestRetreat.Text))
+                {
+                    bestRetreat = null;
+
+                    // 2. Check if already back on quest select / previous screen
+                    var topBack = RunOcr(context, img, TopBackRoi, TopBackExpected);
+                    if (Wave2ActionHelpers.GetBestResult(topBack) is not null)
+                    {
+                        backHit = true;
+                    }
+                    else
+                    {
+                        // 3. Secondary exit / settlement return buttons (strictly gated when revive modal is present)
+                        var reviveCheck = RunOcr(context, img, ReviveCheckRoi, ReviveCheckExpected);
+                        var hasRevivePrompt = Wave2ActionHelpers.GetBestResult(reviveCheck) is not null;
+
+                        IReadOnlyList<string> exitExpected = (!hasRevivePrompt && retreated)
+                            ? [.. DefeatExitBaseExpected, .. DefeatExitConfirmExpected]
+                            : DefeatExitBaseExpected;
+
+                        var exitRes = RunOcr(context, img, DefeatExitRoi, exitExpected, orderBy: "Expected");
+                        var candExit = Wave2ActionHelpers.GetBestResult(exitRes);
+                        if (candExit is not null && Wave2ActionHelpers.IsPositiveRect(candExit.Box) && !ContainsReviveKeyword(candExit.Text))
+                            bestExit = candExit;
+                    }
+                }
+            }
+
+            if (bestRetreat is not null)
             {
                 Wave2ActionHelpers.ClickBox(context, bestRetreat.Box);
                 retreated = true;
@@ -1476,22 +1554,10 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
                 continue;
             }
 
-            // 2. Check if already back on quest select / previous screen
-            var topBack = RunOcr(context, img, TopBackRoi, TopBackExpected);
-            if (Wave2ActionHelpers.GetBestResult(topBack) is not null)
+            if (backHit)
                 return true;
 
-            // 3. Secondary exit / settlement return buttons (strictly gated when revive modal is present)
-            var reviveCheck = RunOcr(context, img, ReviveCheckRoi, ReviveCheckExpected);
-            var hasRevivePrompt = Wave2ActionHelpers.GetBestResult(reviveCheck) is not null;
-
-            IReadOnlyList<string> exitExpected = (!hasRevivePrompt && retreated)
-                ? [.. DefeatExitBaseExpected, .. DefeatExitConfirmExpected]
-                : DefeatExitBaseExpected;
-
-            var exitRes = RunOcr(context, img, DefeatExitRoi, exitExpected, orderBy: "Expected");
-            var bestExit = Wave2ActionHelpers.GetBestResult(exitRes);
-            if (bestExit is not null && Wave2ActionHelpers.IsPositiveRect(bestExit.Box) && !ContainsReviveKeyword(bestExit.Text))
+            if (bestExit is not null)
             {
                 Wave2ActionHelpers.ClickBox(context, bestExit.Box);
                 retreated = true;
