@@ -453,4 +453,124 @@ internal static class Wave2ActionTests
 
         return Task.CompletedTask;
     }
+
+    public static Task TestWave2TimeoutGuardInLoopAndCrossRetryAsync()
+    {
+        using var tmp = new TempDir();
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var guard = new NativeTimeoutGuard(clock: () => now);
+        var sessions = new NativeSessionStore();
+        sessions.BeginRun("tg-w2", Path.Combine(tmp.Root, "session_tg_w2.json"));
+        sessions.Update("tg-w2", s => s.CurrentLang = "cn");
+        var stateStore = new AtomicStateStore(Path.Combine(tmp.Root, "state_tg_w2.json"));
+
+        // 1. WeeklyMissionAction: in-loop timeout abort inside CatchMissionData swipe loop
+        var weekly = new WeeklyMissionAction(sessions, stateStore, guard);
+        var wmCtx = new ClockAdvancingWave2Context(
+            sessionKey: "tg-w2",
+            onAction: () => now = now.AddSeconds(200));
+        wmCtx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        // Return changing fingerprints so it keeps swiping until timeout fires on iter 2
+        wmCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 516, true, null,
+            [new MaaOcrItem("显示支援者组队画面", new MaaRect(540, 200, 200, 30), 0.95)],
+            [new MaaOcrItem("显示支援者组队画面", new MaaRect(540, 200, 200, 30), 0.95)]));
+        wmCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 516, true, null,
+            [new MaaOcrItem("完成攻略3次地城", new MaaRect(540, 200, 200, 30), 0.95)],
+            [new MaaOcrItem("完成攻略3次地城", new MaaRect(540, 200, 200, 30), 0.95)]));
+        wmCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 516, true, null,
+            [new MaaOcrItem("累计消耗100点体力", new MaaRect(540, 200, 200, 30), 0.95)],
+            [new MaaOcrItem("累计消耗100点体力", new MaaRect(540, 200, 200, 30), 0.95)]));
+
+        Assert.False(weekly.Run(wmCtx, new MaaActionParam(1, "CheckWeeklyMissions.Record", "WeeklyMission", """{"mode":"record"}""", 0, default)));
+        Assert.Equal(2, wmCtx.ActionCallCount); // aborted in-loop after 2 swipes (400s > 300s), not 30
+
+        // 2. QuestSelectAction: cross-retry persistence + in-loop timeout abort in ScrollToTopSmart / search loop
+        var quest = new QuestSelectAction(sessions, stateStore, timeoutGuard: guard);
+        var qsParam = new MaaActionParam(2, "Quest.Select", "QuestSelect", """{"name":"不存在的关卡","difficulty":"N3"}""", 0, default);
+        var qsCtx = new ClockAdvancingWave2Context(
+            sessionKey: "tg-w2",
+            onAction: () => now = now.AddSeconds(200));
+        qsCtx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        Assert.False(quest.Run(qsCtx, qsParam));
+        Assert.True(qsCtx.ActionCallCount <= 3, $"Expected QuestSelect in-loop timeout abort within <=3 swipes, got {qsCtx.ActionCallCount}.");
+
+        // 3. TeamSelectAction: in-loop timeout abort inside attempt loop + cross-retry persistence
+        var team = new TeamSelectAction(guard);
+        var tsParam = new MaaActionParam(3, "Team.Select", "TeamSelect", "5", 0, default);
+        var tsCtx = new ClockAdvancingWave2Context(
+            sessionKey: "tg-w2",
+            onAction: () => now = now.AddSeconds(200));
+        tsCtx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        // Modal is open (Global.TeamSelectClose hits), team list shows Team 1..3 repeatedly
+        tsCtx.AlwaysHitClose = true;
+        tsCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 45, true, null,
+            [new MaaOcrItem("Team 1", new MaaRect(60, 200, 120, 30), 0.95)], []));
+        tsCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 45, true, null,
+            [new MaaOcrItem("Team 2", new MaaRect(60, 200, 120, 30), 0.95)], []));
+        tsCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 45, true, null,
+            [new MaaOcrItem("Team 3", new MaaRect(60, 200, 120, 30), 0.95)], []));
+
+        Assert.False(team.Run(tsCtx, tsParam));
+        Assert.Equal(2, tsCtx.ActionCallCount); // aborted in-loop after 2 swipes (400s > 300s), not 10
+
+        sessions.EndRun("tg-w2");
+        return Task.CompletedTask;
+    }
+
+    private sealed class ClockAdvancingWave2Context : IMaaActionContext
+    {
+        private readonly Action _onAction;
+        private int _recoIndex;
+
+        public ClockAdvancingWave2Context(string sessionKey, Action onAction)
+        {
+            SessionKey = sessionKey;
+            _onAction = onAction;
+        }
+
+        public string SessionKey { get; }
+        public bool IsStopping { get; set; }
+        public bool AlwaysHitClose { get; set; }
+        public int ActionCallCount { get; private set; }
+        public List<MaaBgrFrame> Frames { get; } = [];
+        public List<ScriptedRecognitionEntry> ScriptedRecognitions { get; } = [];
+
+        public bool RunTask(string entry, string pipelineOverrideJson = "{}") => true;
+
+        public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}")
+        {
+            if (AlwaysHitClose && string.Equals(entry, "Global.TeamSelectClose", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "TemplateMatch", true, new MaaRect(1000, 20, 50, 50), "{}", [], []);
+
+            if (_recoIndex < ScriptedRecognitions.Count)
+            {
+                var e = ScriptedRecognitions[_recoIndex++];
+                return new MaaRecognitionDetail(1, entry, "OCR", e.Hit, e.Box, "{}", e.AllResults ?? [], e.FilteredResults ?? []);
+            }
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        }
+
+        public bool RunAction(string entry, MaaRect box, string recoDetail = "", string pipelineOverrideJson = "{}")
+        {
+            ActionCallCount++;
+            _onAction();
+            return true;
+        }
+
+        public string? GetNodeDataJson(string nodeName) => null;
+        public MaaBgrFrame? GetCachedImage() => Frames.Count > 0 ? Frames[0] : null;
+        public MaaBgrFrame? CaptureScreen() => Frames.Count > 0 ? Frames[0] : null;
+        public bool Click(int x, int y, int contact = 0, int pressure = 1) => true;
+        public bool TouchDown(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchMove(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchUp(int contact) => true;
+        public MaaRecognitionDetail? GetRecognitionDetail(long recoId) => null;
+        public void SleepMs(int milliseconds) { }
+    }
 }

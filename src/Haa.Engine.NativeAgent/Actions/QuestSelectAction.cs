@@ -95,16 +95,16 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(param);
 
-        try
-        {
-            if (_timeoutGuard.CheckTimeout(param.NodeName))
-                return false;
-            return RunImpl(context, param);
-        }
-        finally
+        if (_timeoutGuard.CheckTimeout(param.NodeName))
         {
             _timeoutGuard.StopMonitoring(param.NodeName);
+            return false;
         }
+
+        var succeeded = RunImpl(context, param);
+        if (succeeded)
+            _timeoutGuard.StopMonitoring(param.NodeName);
+        return succeeded;
     }
 
     private bool RunImpl(IMaaActionContext context, MaaActionParam param)
@@ -154,7 +154,9 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
             return false;
         }
 
-        var earlyHit = ScrollToTopSmart(context, folderName, difficultyCandidates, tileMode);
+        var earlyHit = ScrollToTopSmart(context, param.NodeName, folderName, difficultyCandidates, tileMode, out var timedOut);
+        if (timedOut)
+            return false;
         if (earlyHit is not null)
         {
             if (tileMode)
@@ -180,6 +182,11 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         {
             if (context.IsStopping)
                 return false;
+            if (_timeoutGuard.CheckTimeout(param.NodeName))
+            {
+                _timeoutGuard.StopMonitoring(param.NodeName);
+                return false;
+            }
 
             var getQuest = RecognizeQuests(context, folderName);
             var results = getQuest?.FilteredResults ?? [];
@@ -289,6 +296,11 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         {
             if (context.IsStopping)
                 return false;
+            if (_timeoutGuard.CheckTimeout(param.NodeName))
+            {
+                _timeoutGuard.StopMonitoring(param.NodeName);
+                return false;
+            }
 
             var getQuest = RecognizeQuests(context, folderName);
             var best = Wave2ActionHelpers.GetBestResult(getQuest);
@@ -304,10 +316,13 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
 
     private MaaRecognitionDetail? ScrollToTopSmart(
         IMaaActionContext context,
+        string nodeName,
         IReadOnlyList<string> folderName,
         IReadOnlyList<string> difficultyCandidates,
-        bool tileMode)
+        bool tileMode,
+        out bool timedOut)
     {
+        timedOut = false;
         var maxTopSwipes = tileMode ? 3 : 5;
         string? prevSnapshot = null;
 
@@ -315,6 +330,12 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         {
             if (context.IsStopping)
                 return null;
+            if (_timeoutGuard.CheckTimeout(nodeName))
+            {
+                _timeoutGuard.StopMonitoring(nodeName);
+                timedOut = true;
+                return null;
+            }
 
             var probe = RecognizeQuests(context, folderName);
             if (tileMode)
@@ -340,7 +361,7 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
 
     private bool ConsumeApBudgetAllowsEnter(IMaaActionContext context)
     {
-        var session = _sessions.GetOrCreate(context.SessionKey);
+        var session = _sessions.GetSnapshot(context.SessionKey);
         var (goalMode, targetAp) = Wave2ActionHelpers.ResolveChallengeGoal(context, session);
         if (!string.Equals(goalMode, CounterAction.GoalModeConsumeAp, StringComparison.OrdinalIgnoreCase))
             return true;
@@ -377,28 +398,32 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         MaaRect selectedBox,
         MaaRecognitionDetail ocrRes)
     {
-        var session = _sessions.GetOrCreate(context.SessionKey);
         var folderDesc = string.Join(" ", folderName);
-        session.CurrentQuestName = $"{folderDesc} {selectedText}".Trim();
+        var questName = $"{folderDesc} {selectedText}".Trim();
 
-        var lang = Wave2ActionHelpers.NormalizeLanguageCode(session.CurrentLang);
+        var lang = _sessions.Read(context.SessionKey, s => Wave2ActionHelpers.NormalizeLanguageCode(s.CurrentLang));
         if (string.IsNullOrEmpty(lang))
             lang = "cn";
 
         var cost = ExtractRowApCost(context, ocrRes, selectedBox, lang);
-        session.StageApCost = cost;
 
+        JsonObject? resources = null;
         try
         {
-            var resources = _stateStore.ReadAppStateObject("resources");
-            Wave2ActionHelpers.SeedSessionApFromResources(session, resources, _clock());
+            resources = _stateStore.ReadAppStateObject("resources");
         }
         catch
         {
             // Keep session state consistent even if state.json is absent or temporarily unreadable.
         }
 
-        _sessions.Save(context.SessionKey);
+        _sessions.Update(context.SessionKey, session =>
+        {
+            session.CurrentQuestName = questName;
+            session.StageApCost = cost;
+            if (resources is not null)
+                Wave2ActionHelpers.SeedSessionApFromResources(session, resources, _clock());
+        });
     }
 
     private int ExtractRowApCost(

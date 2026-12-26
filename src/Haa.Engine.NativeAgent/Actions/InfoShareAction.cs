@@ -47,20 +47,32 @@ public sealed class InfoShareAction : IMaaCustomAction
         if (obj is null)
             return true;
 
-        var session = _sessions.GetOrCreate(context.SessionKey);
-        foreach (var (key, node) in obj)
+        _sessions.Update(context.SessionKey, session =>
         {
-            if (node is null)
-                continue;
-            ApplyTypedField(session, key, node);
-        }
-
-        _sessions.Save(context.SessionKey);
+            foreach (var (key, node) in obj)
+            {
+                if (node is null && !string.Equals(key, "remaining_ap", StringComparison.Ordinal))
+                    continue;
+                ApplyTypedField(session, key, node);
+            }
+        });
         return true;
     }
 
-    private static void ApplyTypedField(NativeSessionState session, string key, JsonNode node)
+    private static void ApplyTypedField(NativeSessionState session, string key, JsonNode? node)
     {
+        if (string.Equals(key, "remaining_ap", StringComparison.Ordinal))
+        {
+            if (node is null || (node is JsonValue jvNull && jvNull.GetValueKind() == JsonValueKind.Null))
+                session.RemainingAp = null;
+            else if (TryGetStrictInt(node, out var iRem))
+                session.RemainingAp = iRem;
+            return;
+        }
+
+        if (node is null)
+            return;
+
         switch (key)
         {
             case "is_first_run":

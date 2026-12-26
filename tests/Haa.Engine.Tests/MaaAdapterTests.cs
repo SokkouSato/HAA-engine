@@ -610,6 +610,7 @@ public static class MaaAdapterTests
             Assert.Equal("AGENT_SCRIPT_NOT_FOUND", rAgent.ReasonCode);
 
             // 2. Tasker not initialized -> MAA_TASKER_NOT_INITED + session disposed cleanly
+            WriteMinimalCombatPipeline(assets);
             var uninitSession = new FakeMaaSession { IsTaskerInited = false };
             var uninitBackend = new MaaExecutionBackend(
                 options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
@@ -822,6 +823,7 @@ public static class MaaAdapterTests
         {
             using var ws = new TempWorkspace();
             var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            WriteMinimalCombatPipeline(assets);
             var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
             var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
             var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
@@ -1269,6 +1271,7 @@ os.replace(tmp, p)
 
             // Verify MaaExecutionBackend cleans up sessionStore and session file on both success and failure
             var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            WriteMinimalCombatPipeline(assets);
             var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
             var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
             var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
@@ -1299,6 +1302,383 @@ os.replace(tmp, p)
             Assert.Equal(0, sessionStore.ActiveSessionCount);
             Assert.False(File.Exists(MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, "intent-clean-fail")));
         });
+
+        runner.AddAsync("Haa.Engine.Maa: Wave 3 run-scoped BudgetV1Document lifecycle, isolation, allow_premium guard, and backend handoff", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var sessionStore = new NativeSessionStore();
+            var run1Path = MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, "budget-run-1");
+            var run2Path = MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, "budget-run-2");
+
+            var budget1 = new BudgetV1Document("budget.v1", "budget-run-1", "digest-1", false, 60, 2, 1, 0, 0, true, false, DateTimeOffset.UtcNow);
+            var budget2 = new BudgetV1Document("budget.v1", "budget-run-2", "digest-2", false, 120, 4, 2, 1, 0, true, false, DateTimeOffset.UtcNow);
+
+            var budget1Path = Path.Combine(ws.Root, "b1.json");
+            var budget2Path = Path.Combine(ws.Root, "b2.json");
+
+            sessionStore.BeginRun("budget-run-1", run1Path, budget1, budget1Path);
+            sessionStore.BeginRun("budget-run-2", run2Path, budget2, budget2Path);
+
+            Assert.Equal(60, sessionStore.GetBudget("budget-run-1")!.MaxSpentAp);
+            Assert.Equal(Path.GetFullPath(budget1Path), sessionStore.GetBudgetFilePath("budget-run-1"));
+            Assert.Equal(120, sessionStore.GetBudget("budget-run-2")!.MaxSpentAp);
+            Assert.Equal(Path.GetFullPath(budget2Path), sessionStore.GetBudgetFilePath("budget-run-2"));
+
+            // Reject allow_premium=true
+            var premiumBudget = budget1 with { AllowPremium = true };
+            var threwPremium = false;
+            try
+            {
+                sessionStore.BeginRun("budget-premium", MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, "budget-premium"), premiumBudget);
+            }
+            catch (InvalidOperationException)
+            {
+                threwPremium = true;
+            }
+            Assert.True(threwPremium, "Expected AllowPremium=true budget to be rejected.");
+
+            // EndRun clears only the finished session's budget
+            sessionStore.EndRun("budget-run-1");
+            Assert.False(sessionStore.TryGetBudget("budget-run-1", out _));
+            Assert.Equal((string?)null, sessionStore.GetBudgetFilePath("budget-run-1"));
+            Assert.True(sessionStore.TryGetBudget("budget-run-2", out var stillPresent) && stillPresent!.MaxSpentAp == 120);
+            sessionStore.EndRun("budget-run-2");
+
+            // Verify MaaExecutionBackend hands BudgetV1Document + budgetFilePath into sessionLifecycle.BeginRun
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            WriteMinimalCombatPipeline(assets);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
+            var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
+
+            var captureLifecycle = new CapturingSessionLifecycle(sessionStore);
+            var okSession = new FakeMaaSession();
+            okSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+            var backend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), okSession),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                sessionLifecycle: captureLifecycle);
+
+            var res = await backend.ExecuteAsync(new ExecutionContextInfo("intent-budget-handoff", commitment, ws.Root), CancellationToken.None);
+            Assert.True(res.Succeeded, res.Message);
+            Assert.NotNull(captureLifecycle.LastBudget);
+            Assert.Equal(60, captureLifecycle.LastBudget!.MaxSpentAp);
+            Assert.Equal(2, captureLifecycle.LastBudget.MaxRuns);
+            Assert.False(captureLifecycle.LastBudget.AllowPremium);
+            Assert.True(!string.IsNullOrWhiteSpace(captureLifecycle.LastBudgetFilePath));
+            Assert.False(sessionStore.TryGetBudget("intent-budget-handoff", out _));
+        });
+
+        runner.Add("Haa.Engine.Maa: MaaPipelineHandlerAnalyzer expands declared dynamic handler dependencies and marks unresolvable targets", () =>
+        {
+            using var ws = new TempWorkspace();
+            var bundle = Path.Combine(ws.Root, "bundle");
+            var pipeDir = Path.Combine(bundle, "pipeline");
+            Directory.CreateDirectory(pipeDir);
+
+            File.WriteAllText(Path.Combine(pipeDir, "dynamic.json"), """
+            {
+              "Entry.Avatar": {
+                "recognition": { "type": "Custom", "param": { "custom_recognition": "GroupAvatarInfo" } },
+                "action": { "type": "DoNothing" }
+              },
+              "Entry.Dungeon": {
+                "recognition": { "type": "DirectHit" },
+                "action": { "type": "Custom", "param": { "custom_action": "DungeonFail" } }
+              },
+              "Entry.Team": {
+                "recognition": { "type": "DirectHit" },
+                "action": { "type": "Custom", "param": { "custom_action": "TeamSelect" } }
+              },
+              "Global.GoBackToHomePage": {
+                "recognition": { "type": "DirectHit" },
+                "action": { "type": "Custom", "param": { "custom_action": "GoBack" } }
+              },
+              "Global.TeamSelectClose": {
+                "recognition": { "type": "Custom", "param": { "custom_recognition": "CloseModalReco" } },
+                "action": { "type": "DoNothing" }
+              }
+            }
+            """);
+
+            static CompiledTaskCommitment TaskFor(string entry) => new(entry, null, entry, new Dictionary<string, string>(), "{}");
+
+            // 1. GroupAvatarInfo declares DirectRecognitionHandlers: ["TraverseMatch"]
+            var regMissingTraverse = new MaaCustomHandlerRegistry();
+            regMissingTraverse.RegisterRecognition(
+                new StubRecognizer("GroupAvatarInfo"),
+                Wave2BRecognizerModule.GroupAvatarInfoDependencies);
+            var covAvatarMissing = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.Avatar")], regMissingTraverse);
+            Assert.False(covAvatarMissing.IsComplete);
+            Assert.True(covAvatarMissing.MissingRecognizers.Contains("TraverseMatch"));
+
+            regMissingTraverse.RegisterRecognition(new StubRecognizer("TraverseMatch"));
+            var covAvatarOk = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.Avatar")], regMissingTraverse);
+            Assert.True(covAvatarOk.IsComplete);
+            Assert.False(covAvatarOk.HasUncertainCoverage);
+
+            // 2. DungeonFail dynamically runs Global.GoBackToHomePage -> requires GoBack
+            var regDungeon = new MaaCustomHandlerRegistry();
+            regDungeon.RegisterAction(new DungeonFailAction());
+            var covDungeonMissing = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.Dungeon")], regDungeon);
+            Assert.False(covDungeonMissing.IsComplete);
+            Assert.True(covDungeonMissing.MissingActions.Contains("GoBack"));
+
+            regDungeon.RegisterAction(new StubAction("GoBack"));
+            var covDungeonOk = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.Dungeon")], regDungeon);
+            Assert.True(covDungeonOk.IsComplete);
+
+            // 3. TeamSelect dynamically runs Global.GoBackToHomePage and Global.TeamSelectClose
+            var regTeam = new MaaCustomHandlerRegistry();
+            regTeam.RegisterAction(new TeamSelectAction());
+            var covTeamMissing = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.Team")], regTeam);
+            Assert.False(covTeamMissing.IsComplete);
+            Assert.True(covTeamMissing.MissingActions.Contains("GoBack"));
+            Assert.True(covTeamMissing.MissingRecognizers.Contains("CloseModalReco"));
+
+            regTeam.RegisterAction(new StubAction("GoBack"));
+            regTeam.RegisterRecognition(new StubRecognizer("CloseModalReco"));
+            var covTeamOk = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.Team")], regTeam);
+            Assert.True(covTeamOk.IsComplete);
+
+            // 4. Unresolvable dynamic target sets HasUncertainCoverage=true
+            var regUnresolvable = new MaaCustomHandlerRegistry();
+            regUnresolvable.RegisterAction(
+                new StubAction("DynamicMystery"),
+                new MaaHandlerDependencyMetadata(HasUnresolvableDynamicTargets: true));
+            File.WriteAllText(Path.Combine(pipeDir, "mystery.json"), """
+            {
+              "Entry.Mystery": {
+                "recognition": { "type": "DirectHit" },
+                "action": { "type": "Custom", "param": { "custom_action": "DynamicMystery" } }
+              }
+            }
+            """);
+            var covMystery = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.Mystery")], regUnresolvable);
+            Assert.True(covMystery.HasUncertainCoverage);
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: MaaExecutionBackend fails closed with UNCERTAIN_PIPELINE_COVERAGE under disabled and script-less auto", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
+            var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
+
+            // Missing pipeline JSON -> HasUncertainCoverage=true -> fails closed under --agent-mode disabled
+            var disabledSession = new FakeMaaSession();
+            var disabledBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), disabledSession),
+                adbPathResolver: () => @"C:\mock\adb.exe");
+            var rDisabled = await disabledBackend.ExecuteAsync(new ExecutionContextInfo("intent-uncertain-disabled", commitment, ws.Root), CancellationToken.None);
+            Assert.False(rDisabled.Succeeded);
+            Assert.Equal("UNCERTAIN_PIPELINE_COVERAGE", rDisabled.ReasonCode);
+
+            // Script-less --agent-mode auto (no src/agent/main.py) also fails closed with UNCERTAIN_PIPELINE_COVERAGE
+            var autoSession = new FakeMaaSession();
+            var autoBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "auto"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), autoSession),
+                adbPathResolver: () => @"C:\mock\adb.exe");
+            var rAuto = await autoBackend.ExecuteAsync(new ExecutionContextInfo("intent-uncertain-auto", commitment, ws.Root), CancellationToken.None);
+            Assert.False(rAuto.Succeeded);
+            Assert.Equal("UNCERTAIN_PIPELINE_COVERAGE", rAuto.ReasonCode);
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: NativeSessionStore cross-process lock, transactional updates, fail-closed JSON validation, and EndRun cleanup", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var sessionPath = MaaExecutionBackend.BuildSessionStateFilePath(ws.Root, "sync-test");
+            var storeA = new NativeSessionStore();
+            var storeB = new NativeSessionStore();
+            storeA.BeginRun("sync-test", sessionPath);
+            storeB.BeginRun("sync-test", sessionPath);
+
+            // 1. Concurrent transactional updates across two store instances preserve every increment
+            var tasks = new List<Task>();
+            for (var t = 0; t < 4; t++)
+            {
+                var store = (t % 2 == 0) ? storeA : storeB;
+                tasks.Add(Task.Run(() =>
+                {
+                    for (var i = 0; i < 15; i++)
+                        store.Update("sync-test", s => s.CompletedRuns++);
+                }));
+            }
+            await Task.WhenAll(tasks);
+            Assert.Equal(60, storeA.Read("sync-test", s => s.CompletedRuns));
+            Assert.Equal(60, storeB.Read("sync-test", s => s.CompletedRuns));
+
+            // 2. External cross-process lock file blocks Update until released
+            var lockPath = sessionPath + ".lock";
+            var lockAcquired = new ManualResetEventSlim(false);
+            var releaseLock = new ManualResetEventSlim(false);
+            var holderTask = Task.Run(() =>
+            {
+                using var fs = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                lockAcquired.Set();
+                releaseLock.Wait(TimeSpan.FromSeconds(5));
+            });
+            Assert.True(lockAcquired.Wait(TimeSpan.FromSeconds(5)));
+
+            var writerTask = Task.Run(() => storeA.Update("sync-test", s => s.Counter = 42));
+            await Task.Delay(80);
+            Assert.False(writerTask.IsCompleted, "Expected Update to wait while external lock file is held.");
+            releaseLock.Set();
+            await Task.WhenAll(holderTask, writerTask);
+            Assert.Equal(42, storeB.Read("sync-test", s => s.Counter));
+
+            // 3. Fail-closed on empty, malformed, and non-object JSON
+            foreach (var badJson in new[] { "", "   ", "{not-json", "[1,2,3]" })
+            {
+                File.WriteAllText(sessionPath, badJson);
+                var threw = false;
+                try
+                {
+                    _ = storeA.GetSnapshot("sync-test");
+                }
+                catch (InvalidDataException)
+                {
+                    threw = true;
+                }
+                Assert.True(threw, $"Expected InvalidDataException for corrupt session JSON: '{badJson}'");
+            }
+
+            // 4. EndRun cleans up session state file
+            storeA.EndRun("sync-test");
+            Assert.False(File.Exists(sessionPath));
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: NativeMaaSessionAdapter serializes concurrent RegisterCustomHandlers against Dispose with zero leaked pins", async () =>
+        {
+            var trace = new List<string>();
+            var traceLock = new object();
+            void Record(string step) { lock (traceLock) trace.Add(step); }
+
+            var enteredAttach = new ManualResetEventSlim(false);
+            var allowAttachFinish = new ManualResetEventSlim(false);
+
+            var registry = new MaaCustomHandlerRegistry();
+            registry.RegisterAction(new StubAction("RaceAction"));
+            registry.RegisterRecognition(new StubRecognizer("RaceReco"));
+
+            MaaNativeCustomHandlerBinding? createdBinding = null;
+            var ops = new NativeMaaSessionAdapter.NativeTeardownOps
+            {
+                TaskerPostStop = _ => Record("TaskerPostStop"),
+                TaskerRemoveSink = (_, _) => Record("TaskerRemoveSink"),
+                TaskerDestroy = _ => Record("TaskerDestroy"),
+                AgentDisconnect = _ => Record("AgentDisconnect"),
+                AgentDestroy = _ => Record("AgentDestroy"),
+                ControllerDestroy = _ => Record("ControllerDestroy"),
+                ResourceDestroy = _ => Record($"ResourceDestroy(pins={createdBinding?.ActivePinCount ?? 0})")
+            };
+
+            var adapter = new NativeMaaSessionAdapter(
+                resourceHandle: (nint)0x3001,
+                taskerHandle: (nint)0x1001,
+                controllerHandle: (nint)0x2001,
+                agentClientHandle: nint.Zero,
+                sinkId: 1,
+                customHandlerBinding: null,
+                teardownOps: ops,
+                attachCustomHandlers: (reg, resHandle, sessionKey) =>
+                {
+                    Record("AttachStart");
+                    enteredAttach.Set();
+                    allowAttachFinish.Wait(TimeSpan.FromSeconds(5));
+                    createdBinding = reg.AttachToResource(
+                        resHandle,
+                        registerAction: (_, _, _, _) => true,
+                        unregisterAction: (_, name) => { Record($"UnregisterAction:{name}"); return true; },
+                        registerRecognition: (_, _, _, _) => true,
+                        unregisterRecognition: (_, name) => { Record($"UnregisterReco:{name}"); return true; },
+                        sessionKey: sessionKey);
+                    Record("AttachDone");
+                    return createdBinding;
+                });
+
+            var regTask = Task.Run(() => adapter.RegisterCustomHandlers(registry, "race-session"));
+            Assert.True(enteredAttach.Wait(TimeSpan.FromSeconds(5)));
+
+            var disposeTask = Task.Run(() => adapter.Dispose());
+            await Task.Delay(50);
+            Assert.False(disposeTask.IsCompleted, "Dispose must wait for in-flight RegisterCustomHandlers before destroying resource.");
+
+            allowAttachFinish.Set();
+            var regThrewDisposed = false;
+            try
+            {
+                await regTask;
+            }
+            catch (ObjectDisposedException)
+            {
+                regThrewDisposed = true;
+            }
+            await disposeTask;
+            Assert.True(regThrewDisposed, "Expected in-flight RegisterCustomHandlers racing with Dispose to throw ObjectDisposedException.");
+
+            Assert.NotNull(createdBinding);
+            Assert.Equal(0, createdBinding!.ActivePinCount);
+            Assert.True(createdBinding.IsDisposed);
+            var idxUnregAction = trace.FindIndex(t => t == "UnregisterAction:RaceAction");
+            var idxUnregReco = trace.FindIndex(t => t == "UnregisterReco:RaceReco");
+            var idxResDestroy = trace.FindIndex(t => t.StartsWith("ResourceDestroy(", StringComparison.Ordinal));
+            Assert.True(idxUnregAction >= 0 && idxUnregReco >= 0 && idxResDestroy >= 0, $"Unexpected trace: {string.Join(" -> ", trace)}");
+            Assert.True(idxUnregAction < idxResDestroy && idxUnregReco < idxResDestroy, $"Handlers must unregister before ResourceDestroy: {string.Join(" -> ", trace)}");
+            Assert.Contains("pins=2", trace[idxResDestroy]);
+
+            // Post-dispose registration fails closed with ObjectDisposedException and leaks zero pins
+            var threwDisposed = false;
+            try
+            {
+                adapter.RegisterCustomHandlers(registry, "race-session");
+            }
+            catch (ObjectDisposedException)
+            {
+                threwDisposed = true;
+            }
+            Assert.True(threwDisposed);
+            Assert.Equal(0, createdBinding.ActivePinCount);
+        });
+    }
+
+    private static void WriteMinimalCombatPipeline(string assetsDir)
+    {
+        var pipeDir = Path.Combine(assetsDir, "resource", "base", "pipeline");
+        Directory.CreateDirectory(pipeDir);
+        File.WriteAllText(Path.Combine(pipeDir, "combat.json"), """
+        {
+          "Combat.Entry": {
+            "recognition": { "type": "DirectHit" },
+            "action": { "type": "DoNothing" }
+          }
+        }
+        """);
+    }
+
+    private sealed class CapturingSessionLifecycle(NativeSessionStore inner) : IMaaRunSessionLifecycle
+    {
+        public BudgetV1Document? LastBudget { get; private set; }
+        public string? LastBudgetFilePath { get; private set; }
+
+        public void BeginRun(string sessionKey, string sessionStateFilePath)
+            => inner.BeginRun(sessionKey, sessionStateFilePath);
+
+        public void BeginRun(string sessionKey, string sessionStateFilePath, BudgetV1Document? budget, string? budgetFilePath = null)
+        {
+            LastBudget = budget;
+            LastBudgetFilePath = budgetFilePath;
+            inner.BeginRun(sessionKey, sessionStateFilePath, budget, budgetFilePath);
+        }
+
+        public void EndRun(string sessionKey) => inner.EndRun(sessionKey);
     }
 
     private sealed class StubAction(string name) : IMaaCustomAction

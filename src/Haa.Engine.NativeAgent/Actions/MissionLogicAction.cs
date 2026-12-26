@@ -27,38 +27,39 @@ public sealed class MissionLogicAction : IMaaCustomAction
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(param);
 
-        try
-        {
-            if (_timeoutGuard.CheckTimeout(param.NodeName))
-                return false;
-
-            var session = _sessions.GetOrCreate(context.SessionKey);
-            var op = ResolveOperation(param);
-
-            switch (op)
-            {
-                case "reset_battle":
-                    session.ResetBattleState();
-                    _sessions.Save(context.SessionKey);
-                    return true;
-                case "check_weekly_stop":
-                    if (session.IsFirstRun)
-                    {
-                        session.ShowSupport = false;
-                        _sessions.Save(context.SessionKey);
-                    }
-                    return session.ShowSupport;
-                case "mark_run_complete":
-                    session.IsFirstRun = false;
-                    _sessions.Save(context.SessionKey);
-                    return true;
-                default:
-                    return true;
-            }
-        }
-        finally
+        if (_timeoutGuard.CheckTimeout(param.NodeName))
         {
             _timeoutGuard.StopMonitoring(param.NodeName);
+            return false;
+        }
+
+        var op = ResolveOperation(param);
+
+        switch (op)
+        {
+            case "reset_battle":
+                _sessions.Update(context.SessionKey, session => session.ResetBattleState());
+                _timeoutGuard.StopMonitoring(param.NodeName);
+                return true;
+            case "check_weekly_stop":
+            {
+                var showSupport = _sessions.Update(context.SessionKey, session =>
+                {
+                    if (session.IsFirstRun)
+                        session.ShowSupport = false;
+                    return session.ShowSupport;
+                });
+                if (showSupport)
+                    _timeoutGuard.StopMonitoring(param.NodeName);
+                return showSupport;
+            }
+            case "mark_run_complete":
+                _sessions.Update(context.SessionKey, session => session.IsFirstRun = false);
+                _timeoutGuard.StopMonitoring(param.NodeName);
+                return true;
+            default:
+                _timeoutGuard.StopMonitoring(param.NodeName);
+                return true;
         }
     }
 

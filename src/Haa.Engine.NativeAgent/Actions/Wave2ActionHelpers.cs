@@ -343,7 +343,6 @@ internal static partial class Wave2ActionHelpers
     public static string DetectLanguage(
         IMaaActionContext context,
         MaaRect roi,
-        NativeSessionState session,
         NativeSessionStore sessions,
         IReadOnlyList<string>? ignore = null,
         IReadOnlyList<string>? compareList = null,
@@ -382,10 +381,9 @@ internal static partial class Wave2ActionHelpers
 
         var detected = ClassifyTextListLanguage(ocrTexts, ignore ?? DefaultIgnoreWords);
         if (string.IsNullOrEmpty(detected))
-            return NormalizeLanguageCode(session.CurrentLang);
+            return sessions.Read(context.SessionKey, s => NormalizeLanguageCode(s.CurrentLang));
 
-        session.CurrentLang = detected;
-        sessions.Save(context.SessionKey);
+        sessions.Update(context.SessionKey, s => s.CurrentLang = detected);
         return detected;
     }
 

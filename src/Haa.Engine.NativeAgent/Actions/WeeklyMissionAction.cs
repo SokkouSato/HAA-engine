@@ -148,49 +148,51 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(param);
 
-        try
-        {
-            if (_timeoutGuard.CheckTimeout(param.NodeName))
-                return false;
-
-            var mode = ResolveMode(param);
-            if (string.Equals(mode, "record", StringComparison.Ordinal))
-            {
-                var missionData = CatchMissionData(context);
-                if (missionData is null)
-                    return false;
-                return _stateStore.WriteAppStateSection("weekly_missions", missionData);
-            }
-
-            if (string.Equals(mode, "all_completed", StringComparison.Ordinal))
-            {
-                var missionData = SetToCompleted(context);
-                if (missionData is null)
-                    return false;
-                return _stateStore.WriteAppStateSection("weekly_missions", missionData);
-            }
-
-            return true;
-        }
-        finally
+        if (_timeoutGuard.CheckTimeout(param.NodeName))
         {
             _timeoutGuard.StopMonitoring(param.NodeName);
+            return false;
         }
+
+        var mode = ResolveMode(param);
+        if (string.Equals(mode, "record", StringComparison.Ordinal))
+        {
+            var missionData = CatchMissionData(context, param.NodeName);
+            if (missionData is null)
+                return false;
+            var written = _stateStore.WriteAppStateSection("weekly_missions", missionData);
+            if (written)
+                _timeoutGuard.StopMonitoring(param.NodeName);
+            return written;
+        }
+
+        if (string.Equals(mode, "all_completed", StringComparison.Ordinal))
+        {
+            var missionData = SetToCompleted(context);
+            if (missionData is null)
+                return false;
+            var written = _stateStore.WriteAppStateSection("weekly_missions", missionData);
+            if (written)
+                _timeoutGuard.StopMonitoring(param.NodeName);
+            return written;
+        }
+
+        _timeoutGuard.StopMonitoring(param.NodeName);
+        return true;
     }
 
-    private string DetectScreenLang(IMaaActionContext context, NativeSessionState session)
+    private string DetectScreenLang(IMaaActionContext context)
     {
-        var cached = Wave2ActionHelpers.NormalizeLanguageCode(session.CurrentLang);
+        var cached = _sessions.Read(context.SessionKey, s => Wave2ActionHelpers.NormalizeLanguageCode(s.CurrentLang));
         if (Templates.ContainsKey(cached))
             return cached;
-        return Wave2ActionHelpers.DetectLanguage(context, LangDetectRoi, session, _sessions);
+        return Wave2ActionHelpers.DetectLanguage(context, LangDetectRoi, _sessions);
     }
 
-    private JsonObject? CatchMissionData(IMaaActionContext context)
+    private JsonObject? CatchMissionData(IMaaActionContext context, string nodeName)
     {
         var saved = LoadFilteredMissionData();
-        var session = _sessions.GetOrCreate(context.SessionKey);
-        var language = DetectScreenLang(context, session);
+        var language = DetectScreenLang(context);
         if (!Templates.TryGetValue(language, out var templateList))
         {
             _log?.Invoke("[WeeklyMission] failed to determine weekly mission UI language");
@@ -230,6 +232,11 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
         {
             if (context.IsStopping)
                 return null;
+            if (_timeoutGuard.CheckTimeout(nodeName))
+            {
+                _timeoutGuard.StopMonitoring(nodeName);
+                return null;
+            }
 
             var frame = context.CaptureScreen() ?? context.GetCachedImage();
             var missionRes = frame is not null
@@ -289,8 +296,7 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
             {
                 var supportKey = templateList[0].Title;
                 var completed = missionData[supportKey]?["completed"]?.GetValue<bool>() ?? false;
-                session.ShowSupport = completed;
-                _sessions.Save(context.SessionKey);
+                _sessions.Update(context.SessionKey, session => session.ShowSupport = completed);
                 return missionData;
             }
 
@@ -315,8 +321,7 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
 
     private JsonObject? SetToCompleted(IMaaActionContext context)
     {
-        var session = _sessions.GetOrCreate(context.SessionKey);
-        var lang = DetectScreenLang(context, session);
+        var lang = DetectScreenLang(context);
         if (!Templates.TryGetValue(lang, out var templateList))
         {
             _log?.Invoke("[WeeklyMission] failed to determine weekly mission UI language");
@@ -334,8 +339,7 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
             };
         }
 
-        session.ShowSupport = true;
-        _sessions.Save(context.SessionKey);
+        _sessions.Update(context.SessionKey, session => session.ShowSupport = true);
         return missionData;
     }
 

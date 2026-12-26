@@ -134,6 +134,9 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 
     private readonly object _lock = new();
     private readonly NativeTeardownOps _teardownOps;
+    private readonly Func<MaaCustomHandlerRegistry, nint, string?, MaaNativeCustomHandlerBinding> _attachCustomHandlers;
+    private readonly List<MaaNativeCustomHandlerBinding> _lateUnregisteredBindings = [];
+    private int _activeHandlerRegistrations;
     private nint _resource;
     private nint _controller;
     private nint _tasker;
@@ -216,6 +219,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     public NativeMaaSessionAdapter()
     {
         _teardownOps = new NativeTeardownOps();
+        _attachCustomHandlers = static (reg, res, sk) => reg.AttachToResource(res, sk);
         _resource = MaaNativeInterop.MaaResourceCreate();
         if (_resource == nint.Zero)
             throw new InvalidOperationException("Failed to create MaaResource.");
@@ -264,9 +268,11 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         nint agentClientHandle,
         long sinkId,
         MaaNativeCustomHandlerBinding? customHandlerBinding,
-        NativeTeardownOps teardownOps)
+        NativeTeardownOps teardownOps,
+        Func<MaaCustomHandlerRegistry, nint, string?, MaaNativeCustomHandlerBinding>? attachCustomHandlers = null)
     {
         _teardownOps = teardownOps ?? throw new ArgumentNullException(nameof(teardownOps));
+        _attachCustomHandlers = attachCustomHandlers ?? (static (reg, res, sk) => reg.AttachToResource(res, sk));
         _resource = resourceHandle;
         _tasker = taskerHandle;
         _controller = controllerHandle;
@@ -332,7 +338,6 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry, string? sessionKey)
     {
         ArgumentNullException.ThrowIfNull(registry);
-        ThrowIfDisposed();
 
         nint res;
         MaaNativeCustomHandlerBinding? oldBinding;
@@ -342,23 +347,59 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             res = _resource;
             oldBinding = _customHandlerBinding;
             _customHandlerBinding = null;
+            _activeHandlerRegistrations++;
         }
-        oldBinding?.Dispose();
 
-        if (registry.Count == 0 || res == nint.Zero)
-            return 0;
-
-        var binding = registry.AttachToResource(res, sessionKey);
-        lock (_lock)
+        MaaNativeCustomHandlerBinding? displacedBinding = null;
+        try
         {
-            if (_disposed)
+            oldBinding?.Dispose();
+
+            if (registry.Count == 0 || res == nint.Zero)
+                return 0;
+
+            var binding = _attachCustomHandlers(registry, res, sessionKey);
+
+            var disposedConcurrently = false;
+            lock (_lock)
             {
-                binding.ReleasePins();
+                if (_disposed)
+                {
+                    disposedConcurrently = true;
+                }
+                else
+                {
+                    displacedBinding = _customHandlerBinding;
+                    _customHandlerBinding = binding;
+                }
+            }
+
+            if (disposedConcurrently)
+            {
+                // Dispose() is blocked waiting for _activeHandlerRegistrations == 0 before
+                // calling ResourceDestroy(res), so res is still alive. Perform phase 1
+                // (UnregisterHandlers) now outside _lock, then hand the binding to Dispose()
+                // so phase 2 (ReleasePins) executes strictly after ResourceDestroy(res).
+                try { binding.UnregisterHandlers(); } catch { }
+                lock (_lock)
+                {
+                    _lateUnregisteredBindings.Add(binding);
+                }
                 ThrowIfDisposed();
             }
-            _customHandlerBinding = binding;
+
+            displacedBinding?.Dispose();
+            return binding.RegisteredActionCount + binding.RegisteredRecognitionCount;
         }
-        return binding.RegisteredActionCount + binding.RegisteredRecognitionCount;
+        finally
+        {
+            lock (_lock)
+            {
+                _activeHandlerRegistrations--;
+                if (_activeHandlerRegistrations == 0)
+                    Monitor.PulseAll(_lock);
+            }
+        }
     }
 
     public async Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct)
@@ -826,22 +867,44 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             try { _teardownOps.ControllerDestroy(ctrl); } catch { }
         }
 
-        // 4. Unregister custom handlers from MaaResource (phase 1) before destroying MaaResource.
+        // 4. Wait for any in-flight RegisterCustomHandlers calls to finish attaching and
+        // running phase 1 (UnregisterHandlers) before we destroy MaaResource.
+        List<MaaNativeCustomHandlerBinding>? lateBindings = null;
+        lock (_lock)
+        {
+            while (_activeHandlerRegistrations > 0)
+                Monitor.Wait(_lock);
+            if (_lateUnregisteredBindings.Count > 0)
+            {
+                lateBindings = [.. _lateUnregisteredBindings];
+                _lateUnregisteredBindings.Clear();
+            }
+        }
+
+        // 5. Unregister custom handlers from MaaResource (phase 1) before destroying MaaResource.
         if (customHandlerBinding is not null)
         {
             try { customHandlerBinding.UnregisterHandlers(); } catch { }
         }
 
-        // 5. Destroy MaaResource.
+        // 6. Destroy MaaResource.
         if (res != nint.Zero)
         {
             try { _teardownOps.ResourceDestroy(res); } catch { }
         }
 
-        // 6. Release all GCHandle pins only after native tasker and resource are fully destroyed.
+        // 7. Release all GCHandle pins only after native tasker and resource are fully destroyed.
         if (customHandlerBinding is not null)
         {
             try { customHandlerBinding.ReleasePins(); } catch { }
+        }
+
+        if (lateBindings is not null)
+        {
+            foreach (var lateBinding in lateBindings)
+            {
+                try { lateBinding.ReleasePins(); } catch { }
+            }
         }
 
         if (eventSinkPin.IsAllocated)
@@ -1136,6 +1199,16 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 Emit("maa.preflight", "preflight", "MISSING_NATIVE_HANDLERS", msg);
                 return new BackendExecutionResult(false, false, "MISSING_NATIVE_HANDLERS", msg);
             }
+
+            if (coverage.HasUncertainCoverage)
+            {
+                var diagText = coverage.Diagnostics.Count > 0
+                    ? string.Join("; ", coverage.Diagnostics)
+                    : "Pipeline reachability analysis reported uncertain coverage.";
+                var msg = $"Uncertain pipeline handler coverage under --no-agent / --agent-mode disabled: {diagText}";
+                Emit("maa.preflight", "preflight", "UNCERTAIN_PIPELINE_COVERAGE", msg);
+                return new BackendExecutionResult(false, false, "UNCERTAIN_PIPELINE_COVERAGE", msg);
+            }
         }
         else if (string.Equals(agentMode, "auto", StringComparison.Ordinal) && coverage.IsComplete)
         {
@@ -1167,6 +1240,16 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                     var msg = $"Missing required native custom handler(s) under --agent-mode auto and no Python agent script was found: {missingCsv}.";
                     Emit("maa.preflight", "preflight", "MISSING_NATIVE_HANDLERS", msg);
                     return new BackendExecutionResult(false, false, "MISSING_NATIVE_HANDLERS", msg);
+                }
+
+                if (coverage.HasUncertainCoverage)
+                {
+                    var diagText = coverage.Diagnostics.Count > 0
+                        ? string.Join("; ", coverage.Diagnostics)
+                        : "Pipeline reachability analysis reported uncertain coverage.";
+                    var msg = $"Uncertain pipeline handler coverage under --agent-mode auto and no Python agent script was found: {diagText}";
+                    Emit("maa.preflight", "preflight", "UNCERTAIN_PIPELINE_COVERAGE", msg);
+                    return new BackendExecutionResult(false, false, "UNCERTAIN_PIPELINE_COVERAGE", msg);
                 }
             }
 
@@ -1202,7 +1285,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
 
         try
         {
-            _sessionLifecycle?.BeginRun(intentId, sessionStatePath);
+            _sessionLifecycle?.BeginRun(intentId, sessionStatePath, budgetDoc, budgetFilePath);
 
             session = _sessionFactory.CreateSession(runtimeProbe.RuntimeDirectory);
             handle.Session = session;

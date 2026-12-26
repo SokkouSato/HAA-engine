@@ -79,6 +79,8 @@ public sealed record MaaRecognitionResult(
 public interface IMaaRunSessionLifecycle
 {
     void BeginRun(string sessionKey, string sessionStateFilePath);
+    void BeginRun(string sessionKey, string sessionStateFilePath, BudgetV1Document? budget, string? budgetFilePath = null)
+        => BeginRun(sessionKey, sessionStateFilePath);
     void EndRun(string sessionKey);
 }
 
@@ -166,6 +168,37 @@ internal sealed class NullMaaResourceContext : IMaaResourceContext
     public IReadOnlyList<string> GetNodeList() => [];
     public string? GetNodeDataJson(string nodeName) => null;
     public string? GetHash() => null;
+}
+
+/// <summary>
+/// NativeAOT-safe declarative manifest of dynamic pipeline nodes and custom handlers
+/// invoked by a native custom handler at runtime via RunTask, RunRecognition, or RunAction.
+/// </summary>
+public sealed record MaaHandlerDependencyMetadata(
+    IReadOnlyList<string>? RunTaskTargets = null,
+    IReadOnlyList<string>? RunRecognitionTargets = null,
+    IReadOnlyList<string>? RunActionTargets = null,
+    IReadOnlyList<string>? DirectActionHandlers = null,
+    IReadOnlyList<string>? DirectRecognitionHandlers = null,
+    bool HasUnresolvableDynamicTargets = false,
+    string? DynamicTargetReason = null)
+{
+    public static MaaHandlerDependencyMetadata Empty { get; } = new();
+
+    public IReadOnlyList<string> EffectiveRunTaskTargets => RunTaskTargets ?? [];
+    public IReadOnlyList<string> EffectiveRunRecognitionTargets => RunRecognitionTargets ?? [];
+    public IReadOnlyList<string> EffectiveRunActionTargets => RunActionTargets ?? [];
+    public IReadOnlyList<string> EffectiveDirectActionHandlers => DirectActionHandlers ?? [];
+    public IReadOnlyList<string> EffectiveDirectRecognitionHandlers => DirectRecognitionHandlers ?? [];
+}
+
+/// <summary>
+/// Optional interface implemented by native custom actions or recognizers to declare
+/// dynamic pipeline node or custom handler dependencies without reflection.
+/// </summary>
+public interface IMaaCustomHandlerDependencyProvider
+{
+    MaaHandlerDependencyMetadata Dependencies { get; }
 }
 
 public interface IMaaCustomAction

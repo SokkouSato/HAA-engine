@@ -229,7 +229,12 @@ public static class Program
             ("Wave2B: Wave2BRecognizerModule and 13-handler NativeAgentCatalog C-ABI lifecycle", VisionAndRecognizerTests.TestWave2BModuleAnd13HandlerCatalogAsync),
             ("Wave0: MaaCustomHandlerRegistry GCHandle lifecycle, rollback on failure, and C-ABI callback pointers", TestCustomHandlerRegistryLifecycleAsync),
             ("Wave0: MaaExecutionBackend registers native handlers and injects HAA_AGENT_SKIP_HANDLERS", TestSkipHandlersEnvPropagationAsync),
-            ("CLI/Diagnostics: --native-handlers auto|none|<csv> wiring in haa doctor and haa_diagnose_inspect", TestCliAndDoctorNativeHandlersAsync)
+            ("CLI/Diagnostics: --native-handlers auto|none|<csv> wiring in haa doctor and haa_diagnose_inspect", TestCliAndDoctorNativeHandlersAsync),
+            ("Wave3Contracts: TraverseMetadataCatalog ar.json effects and NativeHandlerRegistrationContext helpers", TestWave3ContractsAndCatalogMetadataAsync),
+            ("Wave1: InfoShareAction remaining_ap int/null sync and ResourceRecordAction AP session sync", TestRemainingApSyncAsync),
+            ("Wave1: MissionLogic and ResourceRecord timeout guard persists across retries and resets after timeout abort", TestWave1TimeoutGuardLifecycleAsync),
+            ("Wave2A: WeeklyMission, QuestSelect, and TeamSelect in-loop and cross-retry timeout guard enforcement", Wave2ActionTests.TestWave2TimeoutGuardInLoopAndCrossRetryAsync),
+            ("SupportRuleVm: negative/leading-dot numeric literals and RegexMatchTimeoutException fail-closed handling", TestSupportRuleVmFilterHardeningAsync)
         };
 
         var passed = 0;
@@ -917,5 +922,225 @@ public static class Program
         """);
         File.WriteAllText(Path.Combine(assets, "data", "task_capabilities.json"), """{"schemaVersion":1,"tasks":{}}""");
         return assets;
+    }
+
+    private static Task TestWave3ContractsAndCatalogMetadataAsync()
+    {
+        using var tmp = new TempDir();
+        var indexDir = Path.Combine(tmp.Root, "assets", "index");
+        Directory.CreateDirectory(indexDir);
+        File.WriteAllText(Path.Combine(indexDir, "ar.json"), """
+        {
+          "ar_coin_up": {
+            "path": "ar/ar_coin_up.png",
+            "effect": { "coin_up": 15, "Rank_Exp": 10 }
+          },
+          "ar_empty": {
+            "path": "ar/ar_empty.png"
+          }
+        }
+        """);
+
+        var sessions = new NativeSessionStore();
+        var budget = new BudgetV1Document("budget.v1", "w3-ctx", "dig", false, 90, 3, 1, 0, 0, true, false, DateTimeOffset.UtcNow);
+        sessions.BeginRun("w3-ctx", Path.Combine(tmp.Root, "session_w3.json"), budget, Path.Combine(tmp.Root, "budget_w3.json"));
+
+        var ctx = new NativeHandlerRegistrationContext(
+            tmp.Root,
+            sessions,
+            new AtomicStateStore(Path.Combine(tmp.Root, "state.json")),
+            new FakeTinyOcrEngine(available: false, []),
+            new NativeTimeoutGuard());
+
+        // TraverseMetadataCatalog preserves ArPaths and exposes typed ArEntries + GetArEffects
+        var meta = ctx.GetTraverseMetadata();
+        Assert.Equal("ar/ar_coin_up.png", meta.ArPaths["ar_coin_up"]);
+        Assert.True(meta.ArEntries.ContainsKey("ar_coin_up"));
+        var effects = meta.GetArEffects("ar_coin_up");
+        Assert.Equal(2, effects.Count);
+        Assert.True(effects.Contains("coin_up"));
+        Assert.True(effects.Contains("rank_exp"));
+        Assert.Equal(0, meta.GetArEffects("ar_empty").Count);
+
+        // SupportRuleVm helpers wired on NativeHandlerRegistrationContext evaluate areff rules
+        var candidate = new SupportCardCandidate
+        {
+            Stats = new SupportCardStats { Atk = 5000, Level = 80 },
+            Character = "Moritaka",
+            Element = "Fire",
+            ArNames = ["ar_coin_up"],
+            ArEffects = effects
+        };
+        var filterCompile = ctx.CompileFilterExpression("areff=='coin_up' && ATK>=4000");
+        Assert.True(filterCompile.IsValid, filterCompile.Error);
+        var filterEval = ctx.EvaluateFilter("areff=='coin_up' && ATK>=4000", candidate);
+        Assert.True(filterEval.IsValid && filterEval.Matched);
+        var scoreCompile = ctx.CompileScoreFormula("ATK * 0.01 + Level");
+        Assert.True(scoreCompile.IsValid, scoreCompile.Error);
+        var scoreEval = ctx.EvaluateScore("ATK * 0.01 + Level", candidate.Stats);
+        Assert.True(scoreEval.Ok, scoreEval.Error);
+        Assert.Close(130.0, scoreEval.Score, 1e-6);
+
+        // Run-scoped budget accessible through context
+        Assert.Equal(90, ctx.GetBudget("w3-ctx")!.MaxSpentAp);
+        Assert.Equal(Path.Combine(tmp.Root, "budget_w3.json"), ctx.GetBudgetFilePath("w3-ctx"));
+
+        sessions.EndRun("w3-ctx");
+        Assert.Equal((BudgetV1Document?)null, ctx.GetBudget("w3-ctx"));
+        return Task.CompletedTask;
+    }
+
+    private static Task TestRemainingApSyncAsync()
+    {
+        using var tmp = new TempDir();
+        var sessions = new NativeSessionStore();
+        var sessionPath = Path.Combine(tmp.Root, "session_ap.json");
+        sessions.BeginRun("ap-sync", sessionPath);
+
+        var ctx = new FakeActionContext { SessionKey = "ap-sync" };
+        var info = new InfoShareAction(sessions);
+
+        // 1. InfoShareAction sets integer remaining_ap
+        Assert.True(info.Run(ctx, new MaaActionParam(1, "Info.AP", "InfoShareAction", """{"remaining_ap":85,"ap_upper_limit":120}""", 0, default)));
+        Assert.Equal((int?)85, sessions.Read("ap-sync", s => s.RemainingAp));
+        Assert.Equal(120, sessions.Read("ap-sync", s => s.ApUpperLimit));
+
+        // 2. Non-int non-null values are ignored
+        Assert.True(info.Run(ctx, new MaaActionParam(2, "Info.AP", "InfoShareAction", """{"remaining_ap":"99"}""", 0, default)));
+        Assert.Equal((int?)85, sessions.Read("ap-sync", s => s.RemainingAp));
+        Assert.True(info.Run(ctx, new MaaActionParam(3, "Info.AP", "InfoShareAction", """{"remaining_ap":true}""", 0, default)));
+        Assert.Equal((int?)85, sessions.Read("ap-sync", s => s.RemainingAp));
+
+        // 3. Explicit JSON null clears remaining_ap
+        Assert.True(info.Run(ctx, new MaaActionParam(4, "Info.AP", "InfoShareAction", """{"remaining_ap":null}""", 0, default)));
+        Assert.Equal((int?)null, sessions.Read("ap-sync", s => s.RemainingAp));
+
+        // 4. ResourceRecordAction syncs RemainingAp and ApUpperLimit via pipeline OCR fallback
+        var stateStore = new AtomicStateStore(Path.Combine(tmp.Root, "state.json"));
+        var resourceAction = new ResourceRecordAction(stateStore, tinyOcr: null, sessions: sessions);
+        var apDetail = new MaaRecognitionDetail(
+            1,
+            "ResourceRecord.AP",
+            "OCR",
+            true,
+            new MaaRect(320, 626, 76, 30),
+            "{}",
+            [new MaaOcrItem("77/130", new MaaRect(320, 626, 76, 30), 0.99)],
+            [new MaaOcrItem("77/130", new MaaRect(320, 626, 76, 30), 0.99)]);
+        Assert.True(resourceAction.Run(ctx, new MaaActionParam(5, "ResourceRecord.AP", "ResourceRecord", """{"metric":"AP"}""", 1, default, apDetail)));
+        Assert.Equal((int?)77, sessions.Read("ap-sync", s => s.RemainingAp));
+        Assert.Equal(130, sessions.Read("ap-sync", s => s.ApUpperLimit));
+
+        // 5. ResourceRecordAction syncs RemainingAp and ApUpperLimit via TinyOCR batch path
+        var fakeTiny = new FakeTinyOcrEngine(
+            available: true,
+            results:
+            [
+                new TinyOcrItemResult("100", 0.95f),
+                new TinyOcrItemResult("50", 0.95f),
+                new TinyOcrItemResult("1000", 0.95f),
+                new TinyOcrItemResult("112/140", 0.95f)
+            ]);
+        ctx.CachedFrame = new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3, 1280 * 3);
+        var tinyResourceAction = new ResourceRecordAction(stateStore, tinyOcr: fakeTiny, sessions: sessions);
+        Assert.True(tinyResourceAction.Run(ctx, new MaaActionParam(6, "ResourceRecord.Batch", "ResourceRecord", """{"metric":"Batch"}""", 2, default)));
+        Assert.Equal((int?)112, sessions.Read("ap-sync", s => s.RemainingAp));
+        Assert.Equal(140, sessions.Read("ap-sync", s => s.ApUpperLimit));
+
+        sessions.EndRun("ap-sync");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestWave1TimeoutGuardLifecycleAsync()
+    {
+        using var tmp = new TempDir();
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var guard = new NativeTimeoutGuard(clock: () => now);
+        var sessions = new NativeSessionStore();
+        sessions.BeginRun("tg-w1", Path.Combine(tmp.Root, "session_tg.json"));
+        var ctx = new FakeActionContext { SessionKey = "tg-w1" };
+
+        // 1. MissionLogicAction: check_weekly_stop returns false -> monitoring persists across retries until timeout
+        var ml = new MissionLogicAction(sessions, guard);
+        var stopParam = new MaaActionParam(1, "CheckWeeklyMissions.Stop", "MissionLogic", """{"op":"check_weekly_stop"}""", 0, default);
+        Assert.False(ml.Run(ctx, stopParam));
+        now = now.AddSeconds(200);
+        Assert.False(ml.Run(ctx, stopParam));
+        now = now.AddSeconds(200); // total 400s > 300s -> triggers timeout abort and resets window
+        Assert.False(ml.Run(ctx, stopParam));
+
+        // After timeout abort, window is reset so a successful call succeeds cleanly
+        sessions.Update("tg-w1", s => { s.IsFirstRun = false; s.ShowSupport = true; });
+        now = now.AddSeconds(10);
+        Assert.True(ml.Run(ctx, stopParam));
+        // Successful completion stopped monitoring, so advancing >300s starts a fresh window
+        now = now.AddSeconds(400);
+        Assert.True(ml.Run(ctx, stopParam));
+
+        // 2. ResourceRecordAction: successful run stops monitoring; pre-elapsed timeout trips and resets window
+        var stateStore = new AtomicStateStore(Path.Combine(tmp.Root, "state_tg.json"));
+        var rr = new ResourceRecordAction(stateStore, timeoutGuard: guard);
+        var rrParam = new MaaActionParam(2, "ResourceRecord.Stone", "ResourceRecord", """{"metric":"Stone"}""", 0, default);
+        Assert.True(rr.Run(ctx, rrParam));
+        now = now.AddSeconds(400);
+        Assert.True(rr.Run(ctx, rrParam)); // did not trip because prior success stopped monitoring
+
+        // Manually start monitoring for ResourceRecord.Stone and advance past timeout -> trips and resets
+        Assert.False(guard.CheckTimeout("ResourceRecord.Stone"));
+        now = now.AddSeconds(350);
+        Assert.False(rr.Run(ctx, rrParam)); // timed out and stopped monitoring
+        now = now.AddSeconds(5);
+        Assert.True(rr.Run(ctx, rrParam)); // fresh window succeeds
+
+        sessions.EndRun("tg-w1");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSupportRuleVmFilterHardeningAsync()
+    {
+        var candidate = new SupportCardCandidate
+        {
+            Stats = new SupportCardStats { Hp = 1000, Atk = 500, Level = 1, Skill = 0 },
+            Character = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+            Element = "Fire",
+            ArNames = ["ar_1"],
+            ArEffects = ["coin_up"]
+        };
+
+        // 1. Negative and leading-dot numeric literals
+        var r1 = SupportRuleVm.EvaluateFilter("ATK > -5", candidate);
+        Assert.True(r1.IsValid && r1.Matched, r1.Error);
+        var r2 = SupportRuleVm.EvaluateFilter("ATK < -5", candidate);
+        Assert.True(r2.IsValid && !r2.Matched, r2.Error);
+        var r3 = SupportRuleVm.EvaluateFilter("Skill > -0.5", candidate);
+        Assert.True(r3.IsValid && r3.Matched, r3.Error);
+        var r4 = SupportRuleVm.EvaluateFilter("Level > .5", candidate);
+        Assert.True(r4.IsValid && r4.Matched, r4.Error);
+        var r5 = SupportRuleVm.EvaluateFilter("Skill > .5", candidate);
+        Assert.True(r5.IsValid && !r5.Matched, r5.Error);
+        var r6 = SupportRuleVm.EvaluateFilter("Skill > -.5", candidate);
+        Assert.True(r6.IsValid && r6.Matched, r6.Error);
+
+        // 2. Bare '-' and '.' must still be rejected
+        foreach (var bad in new[] { "ATK > -", "ATK > .", "ATK > -." })
+        {
+            var res = SupportRuleVm.CompileFilterExpression(bad);
+            Assert.False(res.IsValid, $"Expected invalid filter for '{bad}'.");
+        }
+
+        // 3. Catastrophic/polynomial backtracking regex without nested quantifiers fails closed to false without throwing
+        var slowPattern = ".*a.*a.*a.*a.*a.*a.*a.*b";
+        var evilCandidate = new SupportCardCandidate
+        {
+            Stats = candidate.Stats,
+            Character = new string('a', 60) + "!",
+            Element = "Fire",
+            ArNames = [],
+            ArEffects = []
+        };
+        var evilRes = SupportRuleVm.EvaluateFilter($"char ~= '{slowPattern}'", evilCandidate);
+        Assert.True(evilRes.IsValid, evilRes.Error);
+        Assert.False(evilRes.Matched);
+        return Task.CompletedTask;
     }
 }

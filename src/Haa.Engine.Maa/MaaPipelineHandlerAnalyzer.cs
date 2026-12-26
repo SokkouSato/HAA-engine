@@ -146,6 +146,8 @@ public static class MaaPipelineHandlerAnalyzer
             var queue = new Queue<string>();
             var anchorTargets = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
             var referencedAnchors = new HashSet<string>(StringComparer.Ordinal);
+            var expandedActions = new HashSet<string>(StringComparer.Ordinal);
+            var expandedRecognizers = new HashSet<string>(StringComparer.Ordinal);
             visited.Add(entry);
             queue.Enqueue(entry);
 
@@ -160,10 +162,38 @@ public static class MaaPipelineHandlerAnalyzer
                 }
 
                 if (!string.IsNullOrWhiteSpace(info.CustomAction))
+                {
                     requiredActions.Add(info.CustomAction);
+                    ExpandActionDependencies(
+                        info.CustomAction,
+                        registry,
+                        taskNodes,
+                        visited,
+                        queue,
+                        requiredActions,
+                        requiredRecognizers,
+                        expandedActions,
+                        expandedRecognizers,
+                        diagnostics,
+                        ref hasUncertain);
+                }
 
                 if (!string.IsNullOrWhiteSpace(info.CustomRecognition))
+                {
                     requiredRecognizers.Add(info.CustomRecognition);
+                    ExpandRecognitionDependencies(
+                        info.CustomRecognition,
+                        registry,
+                        taskNodes,
+                        visited,
+                        queue,
+                        requiredActions,
+                        requiredRecognizers,
+                        expandedActions,
+                        expandedRecognizers,
+                        diagnostics,
+                        ref hasUncertain);
+                }
 
                 foreach (var (anchorName, targetNode) in info.Anchors)
                 {
@@ -226,6 +256,146 @@ public static class MaaPipelineHandlerAnalyzer
             MissingRecognizers: missingRecognizers,
             MissingHandlers: [.. missingUnion],
             Diagnostics: diagnostics);
+    }
+
+    private static void ExpandActionDependencies(
+        string actionName,
+        MaaCustomHandlerRegistry? registry,
+        Dictionary<string, PipelineNodeInfo> taskNodes,
+        HashSet<string> visited,
+        Queue<string> queue,
+        SortedSet<string> requiredActions,
+        SortedSet<string> requiredRecognizers,
+        HashSet<string> expandedActions,
+        HashSet<string> expandedRecognizers,
+        List<string> diagnostics,
+        ref bool hasUncertain)
+    {
+        if (registry is null || !expandedActions.Add(actionName))
+            return;
+
+        if (!registry.TryGetActionDependencies(actionName, out var deps) || deps is null)
+            return;
+
+        ExpandDependencyMetadata(
+            handlerKind: "action",
+            handlerName: actionName,
+            deps: deps,
+            registry: registry,
+            taskNodes: taskNodes,
+            visited: visited,
+            queue: queue,
+            requiredActions: requiredActions,
+            requiredRecognizers: requiredRecognizers,
+            expandedActions: expandedActions,
+            expandedRecognizers: expandedRecognizers,
+            diagnostics: diagnostics,
+            hasUncertain: ref hasUncertain);
+    }
+
+    private static void ExpandRecognitionDependencies(
+        string recognitionName,
+        MaaCustomHandlerRegistry? registry,
+        Dictionary<string, PipelineNodeInfo> taskNodes,
+        HashSet<string> visited,
+        Queue<string> queue,
+        SortedSet<string> requiredActions,
+        SortedSet<string> requiredRecognizers,
+        HashSet<string> expandedActions,
+        HashSet<string> expandedRecognizers,
+        List<string> diagnostics,
+        ref bool hasUncertain)
+    {
+        if (registry is null || !expandedRecognizers.Add(recognitionName))
+            return;
+
+        if (!registry.TryGetRecognitionDependencies(recognitionName, out var deps) || deps is null)
+            return;
+
+        ExpandDependencyMetadata(
+            handlerKind: "recognizer",
+            handlerName: recognitionName,
+            deps: deps,
+            registry: registry,
+            taskNodes: taskNodes,
+            visited: visited,
+            queue: queue,
+            requiredActions: requiredActions,
+            requiredRecognizers: requiredRecognizers,
+            expandedActions: expandedActions,
+            expandedRecognizers: expandedRecognizers,
+            diagnostics: diagnostics,
+            hasUncertain: ref hasUncertain);
+    }
+
+    private static void ExpandDependencyMetadata(
+        string handlerKind,
+        string handlerName,
+        MaaHandlerDependencyMetadata deps,
+        MaaCustomHandlerRegistry registry,
+        Dictionary<string, PipelineNodeInfo> taskNodes,
+        HashSet<string> visited,
+        Queue<string> queue,
+        SortedSet<string> requiredActions,
+        SortedSet<string> requiredRecognizers,
+        HashSet<string> expandedActions,
+        HashSet<string> expandedRecognizers,
+        List<string> diagnostics,
+        ref bool hasUncertain)
+    {
+        if (deps.HasUnresolvableDynamicTargets)
+        {
+            hasUncertain = true;
+            var reason = string.IsNullOrWhiteSpace(deps.DynamicTargetReason)
+                ? "declares unresolvable dynamic runtime targets"
+                : deps.DynamicTargetReason.Trim();
+            diagnostics.Add($"Custom {handlerKind} '{handlerName}' {reason}.");
+        }
+
+        EnqueueDynamicTargets(deps.EffectiveRunTaskTargets, visited, queue);
+        EnqueueDynamicTargets(deps.EffectiveRunRecognitionTargets, visited, queue);
+        EnqueueDynamicTargets(deps.EffectiveRunActionTargets, visited, queue);
+
+        foreach (var rawAct in deps.EffectiveDirectActionHandlers)
+        {
+            var act = (rawAct ?? "").Trim();
+            if (string.IsNullOrEmpty(act))
+                continue;
+            requiredActions.Add(act);
+            if (taskNodes.ContainsKey(act) && visited.Add(act))
+                queue.Enqueue(act);
+            ExpandActionDependencies(
+                act, registry, taskNodes, visited, queue,
+                requiredActions, requiredRecognizers, expandedActions, expandedRecognizers,
+                diagnostics, ref hasUncertain);
+        }
+
+        foreach (var rawReco in deps.EffectiveDirectRecognitionHandlers)
+        {
+            var reco = (rawReco ?? "").Trim();
+            if (string.IsNullOrEmpty(reco))
+                continue;
+            requiredRecognizers.Add(reco);
+            if (taskNodes.ContainsKey(reco) && visited.Add(reco))
+                queue.Enqueue(reco);
+            ExpandRecognitionDependencies(
+                reco, registry, taskNodes, visited, queue,
+                requiredActions, requiredRecognizers, expandedActions, expandedRecognizers,
+                diagnostics, ref hasUncertain);
+        }
+    }
+
+    private static void EnqueueDynamicTargets(
+        IReadOnlyList<string> targets,
+        HashSet<string> visited,
+        Queue<string> queue)
+    {
+        foreach (var raw in targets)
+        {
+            var target = (raw ?? "").Trim();
+            if (!string.IsNullOrEmpty(target) && visited.Add(target))
+                queue.Enqueue(target);
+        }
     }
 
     private static void EnqueueEdges(

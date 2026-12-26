@@ -29,42 +29,40 @@ public sealed class CounterAction : IMaaCustomAction
         ArgumentNullException.ThrowIfNull(param);
 
         var (target, shouldReset) = ParseArgs(param);
-        var session = _sessions.GetOrCreate(context.SessionKey);
 
         if (shouldReset)
         {
-            session.Counter = 1;
-            _sessions.Save(context.SessionKey);
+            _sessions.Update(context.SessionKey, session => session.Counter = 1);
             return true;
         }
 
-        var (goalMode, goalValue) = ResolveChallengeGoal(context, session, param.CustomActionParam);
-        if (string.Equals(goalMode, GoalModeConsumeAp, StringComparison.OrdinalIgnoreCase))
+        return _sessions.Update(context.SessionKey, session =>
         {
-            var consumedAp = Math.Max(0, session.ConsumedAp);
-            var completedRuns = Math.Max(0, session.CompletedRuns);
-            var stageApCost = Math.Max(0, session.StageApCost);
-            var effectiveConsumed = Math.Max(consumedAp, completedRuns * stageApCost);
-
-            if (ShouldStopConsumeAp(goalValue, effectiveConsumed, stageApCost))
+            var (goalMode, goalValue) = ResolveChallengeGoal(context, session, param.CustomActionParam);
+            if (string.Equals(goalMode, GoalModeConsumeAp, StringComparison.OrdinalIgnoreCase))
             {
-                session.ResetBattleState();
-                _sessions.Save(context.SessionKey);
-                return false;
+                var consumedAp = Math.Max(0, session.ConsumedAp);
+                var completedRuns = Math.Max(0, session.CompletedRuns);
+                var stageApCost = Math.Max(0, session.StageApCost);
+                var effectiveConsumed = Math.Max(consumedAp, completedRuns * stageApCost);
+
+                if (ShouldStopConsumeAp(goalValue, effectiveConsumed, stageApCost))
+                {
+                    session.ResetBattleState();
+                    return false;
+                }
             }
-        }
 
-        var currentCount = session.Counter;
-        if (currentCount < target)
-        {
-            session.Counter = currentCount + 1;
-            _sessions.Save(context.SessionKey);
-            return true;
-        }
+            var currentCount = session.Counter;
+            if (currentCount < target)
+            {
+                session.Counter = currentCount + 1;
+                return true;
+            }
 
-        session.ResetBattleState();
-        _sessions.Save(context.SessionKey);
-        return false;
+            session.ResetBattleState();
+            return false;
+        });
     }
 
     public static bool ShouldStopConsumeAp(int targetAp, int consumedAp, int stageApCost)
