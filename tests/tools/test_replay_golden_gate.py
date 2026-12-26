@@ -238,3 +238,107 @@ def test_discover_handlers_scans_recognizers_and_catalog(tmp_path: Path) -> None
 
     discovered = gate.discover_registered_native_handlers(tmp_path)
     assert discovered == {"FirstAct", "SecondAct", "TraverseMatch", "DirectCatalogReco"}
+
+
+def test_gate_fails_closed_on_wave2a_clicked_boxes_drift(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    fixture_path = tmp_path / "tests" / "golden" / "wave2" / "go_back.v1.json"
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    data["cases"][1]["expected"]["clicked_boxes"] = [[99, 99, 80, 40]]
+    fixture_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    ok_refresh, _, refresh_errors = capture.capture_golden_manifest(
+        repo_root=tmp_path,
+        manifest_path=tmp_path / "tests" / "golden" / "manifest.json",
+        refresh_hashes_only=True,
+    )
+    assert ok_refresh, refresh_errors
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert not ok
+    assert any("wave2/GoBack" in err and "clicked_boxes" in err for err in errors)
+
+
+def test_gate_fails_closed_on_wave2a_session_and_weekly_missions_drift(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    quest_path = tmp_path / "tests" / "golden" / "wave2" / "quest_select.v1.json"
+    q_data = json.loads(quest_path.read_text(encoding="utf-8"))
+    q_data["cases"][0]["expected"]["session"]["stage_ap_cost"] = 999
+    quest_path.write_text(json.dumps(q_data, indent=2) + "\n", encoding="utf-8")
+
+    wm_path = tmp_path / "tests" / "golden" / "wave2" / "weekly_mission.v1.json"
+    w_data = json.loads(wm_path.read_text(encoding="utf-8"))
+    w_data["cases"][0]["expected"]["weekly_missions"]["完成攻略3次地城"]["current"] = 99
+    wm_path.write_text(json.dumps(w_data, indent=2) + "\n", encoding="utf-8")
+
+    ok_refresh, _, refresh_errors = capture.capture_golden_manifest(
+        repo_root=tmp_path,
+        manifest_path=tmp_path / "tests" / "golden" / "manifest.json",
+        refresh_hashes_only=True,
+    )
+    assert ok_refresh, refresh_errors
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert not ok
+    assert any("wave2/QuestSelect" in err and "session.stage_ap_cost" in err for err in errors)
+    assert any("wave2/WeeklyMission" in err and "weekly_missions" in err for err in errors)
+
+
+def test_gate_fails_closed_on_wave2b_detail_and_box_drift(tmp_path: Path) -> None:
+    _copy_golden_and_native_agent(tmp_path)
+    tm_path = tmp_path / "tests" / "golden" / "wave2b" / "traverse_match.v1.json"
+    tm_data = json.loads(tm_path.read_text(encoding="utf-8"))
+    tm_data["cases"][1]["expected"]["detail"]["res_0"]["count"] = 999
+    tm_path.write_text(json.dumps(tm_data, indent=2) + "\n", encoding="utf-8")
+
+    gai_path = tmp_path / "tests" / "golden" / "wave2b" / "group_avatar_info.v1.json"
+    gai_data = json.loads(gai_path.read_text(encoding="utf-8"))
+    gai_data["cases"][0]["expected"]["box"] = [1, 2, 3, 4]
+    gai_path.write_text(json.dumps(gai_data, indent=2) + "\n", encoding="utf-8")
+
+    ok_refresh, _, refresh_errors = capture.capture_golden_manifest(
+        repo_root=tmp_path,
+        manifest_path=tmp_path / "tests" / "golden" / "manifest.json",
+        refresh_hashes_only=True,
+    )
+    assert ok_refresh, refresh_errors
+
+    ok, _, errors = gate.run_replay_gate(tmp_path)
+    assert not ok
+    assert any("wave2b/TraverseMatch" in err and "detail.res_0.count" in err for err in errors)
+    assert any("wave2b/GroupAvatarInfo" in err and "box expected" in err for err in errors)
+
+
+def test_gate_fails_closed_on_unregistered_wave2_handler() -> None:
+    act_errors = gate._verify_wave2_action_fixture("UnregisteredWave2Action", {"cases": []})
+    assert any("no registered Python reference model" in err for err in act_errors)
+
+    reco_errors = gate._verify_wave2b_recognizer_fixture("UnregisteredWave2BReco", {"cases": []})
+    assert any("no registered Python reference model" in err for err in reco_errors)
+
+
+def test_wave2b_recognizers_do_not_default_missing_name_or_id() -> None:
+    env = gate.RefWave2BEnv(
+        recognition_responses=[
+            gate.RefScriptedRecognitionEntry(
+                entry="TraverseMatch",
+                hit=True,
+                box=[490, 120, 96, 96],
+                raw_detail_json='{"best":{"box":[490,120,96,96],"detail":{"path":"character/kyouma/02/default/icon.png"}}}',
+            )
+        ]
+    )
+    for param in ('{"AR":{"name":"ar_7th"}}', '{"name":"kyouma"}', "invalid-json"):
+        matched, _, _ = gate._dispatch_ref_wave2b_recognizer("GroupAvatarInfo", env, param)
+        assert matched is False
+
+    tm_matched, _, _ = gate._dispatch_ref_wave2b_recognizer("TraverseMatch", gate.RefWave2BEnv(), "{}")
+    assert tm_matched is False
+
+
+def test_cli_summary_reports_wave2a_and_wave2b_verification(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = gate.main(["--repo-root", str(REPO_ROOT)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "wave1 + wave2a + wave2b verified" in out
+
