@@ -340,6 +340,20 @@ internal static partial class Wave2ActionHelpers
         return "en";
     }
 
+    public static bool TryCaptureScreenOrCachedPooled(IMaaActionContext context, out PooledFrameLease lease)
+    {
+        if (context.TryCaptureScreenPooled(out lease))
+            return true;
+        return context.TryGetCachedImagePooled(out lease);
+    }
+
+    public static bool TryGetCachedOrCaptureScreenPooled(IMaaActionContext context, out PooledFrameLease lease)
+    {
+        if (context.TryGetCachedImagePooled(out lease))
+            return true;
+        return context.TryCaptureScreenPooled(out lease);
+    }
+
     public static string DetectLanguage(
         IMaaActionContext context,
         MaaRect roi,
@@ -357,21 +371,27 @@ internal static partial class Wave2ActionHelpers
             if (context.IsStopping)
                 break;
 
-            var frame = context.CaptureScreen() ?? context.GetCachedImage();
-            if (frame is not null)
+            if (TryCaptureScreenOrCachedPooled(context, out var frameLease))
             {
-                var res = context.RunRecognition("UtilsOCR", frame, BuildUtilsOcrOverride(roi, [""]));
-                if (res is not null)
+                using (frameLease)
                 {
-                    ocrTexts.Clear();
-                    var source = res.FilteredResults.Count > 0 ? res.FilteredResults : res.AllResults;
-                    foreach (var item in source)
+                    var frame = frameLease.Frame;
+                    if (frame is not null)
                     {
-                        if (!string.IsNullOrWhiteSpace(item.Text))
-                            ocrTexts.Add(item.Text);
+                        var res = context.RunRecognition("UtilsOCR", frame, BuildUtilsOcrOverride(roi, [""]));
+                        if (res is not null)
+                        {
+                            ocrTexts.Clear();
+                            var source = res.FilteredResults.Count > 0 ? res.FilteredResults : res.AllResults;
+                            foreach (var item in source)
+                            {
+                                if (!string.IsNullOrWhiteSpace(item.Text))
+                                    ocrTexts.Add(item.Text);
+                            }
+                            if (ocrTexts.Count > 0)
+                                break;
+                        }
                     }
-                    if (ocrTexts.Count > 0)
-                        break;
                 }
             }
 

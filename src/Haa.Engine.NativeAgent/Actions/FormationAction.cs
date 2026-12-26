@@ -489,7 +489,8 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
 
     private bool RunImpl(IMaaActionContext context, MaaActionParam param)
     {
-        _ = context.CaptureScreen();
+        if (context.TryCaptureScreenPooled(out var initLease))
+            initLease.Dispose();
         var targetName = NormalizeParam(param.CustomActionParam);
         if (string.IsNullOrEmpty(targetName))
         {
@@ -564,11 +565,18 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
             return false;
         }
 
-        var titleFrame = context.CaptureScreen() ?? context.GetCachedImage();
-        if (titleFrame is null)
+        if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var titleLease))
             return false;
 
-        var rawTitle = context.RunRecognition("UtilsOCR", titleFrame, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
+        MaaRecognitionDetail? rawTitle;
+        using (titleLease)
+        {
+            var titleFrame = titleLease.Frame;
+            if (titleFrame is null)
+                return false;
+
+            rawTitle = context.RunRecognition("UtilsOCR", titleFrame, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
+        }
         if (rawTitle is null)
         {
             _log?.Invoke("[Formation] failed to recognize formation slot titles.");
@@ -649,14 +657,21 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                 if (context.IsStopping || _timeoutGuard.CheckTimeout(param.NodeName))
                     return false;
 
-                var gridFrame = context.CaptureScreen() ?? context.GetCachedImage();
-                if (gridFrame is null)
+                if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var gridLease))
                     break;
 
-                var reco = context.RunRecognition(
-                    "TraverseMatch",
-                    gridFrame,
-                    BuildTraverseCharOverride(charName, charId, lowstarElement, CharacterGridRoi, singleTarget: true));
+                MaaRecognitionDetail? reco;
+                using (gridLease)
+                {
+                    var gridFrame = gridLease.Frame;
+                    if (gridFrame is null)
+                        break;
+
+                    reco = context.RunRecognition(
+                        "TraverseMatch",
+                        gridFrame,
+                        BuildTraverseCharOverride(charName, charId, lowstarElement, CharacterGridRoi, singleTarget: true));
+                }
 
                 if (TryExtractSingleValidBox(reco, out var foundBox))
                 {
@@ -709,11 +724,18 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         }
 
         // Reposition SUPPORT slot if needed
-        var postFrame = context.CaptureScreen() ?? context.GetCachedImage();
-        if (postFrame is null)
+        if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var postLease))
             return false;
 
-        var supportTitle = context.RunRecognition("UtilsOCR", postFrame, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
+        MaaRecognitionDetail? supportTitle;
+        using (postLease)
+        {
+            var postFrame = postLease.Frame;
+            if (postFrame is null)
+                return false;
+
+            supportTitle = context.RunRecognition("UtilsOCR", postFrame, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
+        }
         var postItems = supportTitle is null
             ? []
             : (supportTitle.FilteredResults.Count > 0 ? supportTitle.FilteredResults : supportTitle.AllResults);
@@ -780,8 +802,12 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         if (preCost.HasValue && preCost.Value.Current == 0)
             return false;
 
-        var currentImage = context.GetCachedImage();
-        if (!IsRealNonBlankImage(currentImage))
+        if (!context.TryGetCachedImagePooled(out var currentLease))
+            return false;
+        bool isRealCurrent;
+        using (currentLease)
+            isRealCurrent = IsRealNonBlankImage(currentLease.Frame);
+        if (!isRealCurrent)
             return false;
 
         var supportTargetPos = GetSupportTargetPos(teamData);
@@ -817,54 +843,63 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         try
         {
             MaaRect? activeBtnBox = null;
-            MaaBgrFrame? modalImage = null;
-            const int maxPages = 4;
-            for (var pageIdx = 0; pageIdx < maxPages; pageIdx++)
+            PooledFrameLease modalLease = default;
+            try
             {
-                if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
-                    return false;
-
-                modalImage = context.CaptureScreen();
-                if (!IsRealNonBlankImage(modalImage))
-                    return false;
-
-                activeBtnBox = FindActiveModalRowBox(context, modalImage!, lang);
-                if (activeBtnBox.HasValue)
-                    break;
-
-                if (pageIdx + 1 < maxPages)
+                const int maxPages = 4;
+                for (var pageIdx = 0; pageIdx < maxPages; pageIdx++)
                 {
-                    context.RunAction(
-                        "UtilsSwipe",
-                        TeamModalStatusRoi,
-                        "",
-                        Wave2ActionHelpers.BuildUtilsSwipeOverride(new MaaRect(450, 560, 10, 10), new MaaRect(450, 220, 10, 10), includeActionType: true));
-                    if (!Wave2ActionHelpers.SleepProbe(context, 0, FastWaitScheduleMs))
+                    if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
+                        return false;
+
+                    modalLease.Dispose();
+                    if (!context.TryCaptureScreenPooled(out modalLease) || !IsRealNonBlankImage(modalLease.Frame))
+                        return false;
+
+                    activeBtnBox = FindActiveModalRowBox(context, modalLease.Frame!, lang);
+                    if (activeBtnBox.HasValue)
+                        break;
+
+                    modalLease.Dispose();
+                    if (pageIdx + 1 < maxPages)
+                    {
+                        context.RunAction(
+                            "UtilsSwipe",
+                            TeamModalStatusRoi,
+                            "",
+                            Wave2ActionHelpers.BuildUtilsSwipeOverride(new MaaRect(450, 560, 10, 10), new MaaRect(450, 220, 10, 10), includeActionType: true));
+                        if (!Wave2ActionHelpers.SleepProbe(context, 0, FastWaitScheduleMs))
+                            return false;
+                    }
+                }
+
+                var modalImage = modalLease.Frame;
+                if (!activeBtnBox.HasValue || modalImage is null)
+                    return false;
+
+                var rowCy = activeBtnBox.Value.Y + activeBtnBox.Value.Height / 2;
+                var rowY0 = Math.Clamp(rowCy - 44, 0, Math.Max(0, modalImage.Height - TeamModalSlotH));
+
+                for (var i = 0; i < expectedChars.Count; i++)
+                {
+                    var x0 = TeamModalSlotX[i];
+                    if (!VerifyModalSlotCharacter(context, modalImage, x0, rowY0, expectedChars[i].CharObj))
                         return false;
                 }
+
+                for (var extraIdx = expectedChars.Count; extraIdx < TeamModalSlotX.Length; extraIdx++)
+                {
+                    var x0 = TeamModalSlotX[extraIdx];
+                    if (CheckModalSlotHasExtraMember(modalImage, x0, rowY0))
+                        return false;
+                }
+
+                modalMatched = true;
             }
-
-            if (!activeBtnBox.HasValue || modalImage is null)
-                return false;
-
-            var rowCy = activeBtnBox.Value.Y + activeBtnBox.Value.Height / 2;
-            var rowY0 = Math.Clamp(rowCy - 44, 0, Math.Max(0, modalImage.Height - TeamModalSlotH));
-
-            for (var i = 0; i < expectedChars.Count; i++)
+            finally
             {
-                var x0 = TeamModalSlotX[i];
-                if (!VerifyModalSlotCharacter(context, modalImage, x0, rowY0, expectedChars[i].CharObj))
-                    return false;
+                modalLease.Dispose();
             }
-
-            for (var extraIdx = expectedChars.Count; extraIdx < TeamModalSlotX.Length; extraIdx++)
-            {
-                var x0 = TeamModalSlotX[extraIdx];
-                if (CheckModalSlotHasExtraMember(modalImage, x0, rowY0))
-                    return false;
-            }
-
-            modalMatched = true;
         }
         finally
         {
@@ -883,55 +918,61 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                 arSlots.Add((pos, arName));
         }
 
-        var formImage = context.CaptureScreen();
-        if (!IsRealNonBlankImage(formImage) || formImage is null)
+        if (!context.TryCaptureScreenPooled(out var formLease))
             return false;
 
-        if (!string.IsNullOrEmpty(teamCommunity))
+        using (formLease)
         {
-            var commPath = ResolveCommunityTemplate(metadata, teamCommunity);
-            var commRes = context.RunRecognition(
-                "UtilsFeatureMatch",
-                formImage,
-                BuildFeatureMatchOverride(commPath, CommunitySlotRoi));
-            if (!Wave2ActionHelpers.IsRecognitionHit(commRes))
+            var formImage = formLease.Frame;
+            if (!IsRealNonBlankImage(formImage) || formImage is null)
                 return false;
-        }
 
-        var rawTitle = context.RunRecognition("UtilsOCR", formImage, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
-        var rawItems = rawTitle is null
-            ? []
-            : (rawTitle.FilteredResults.Count > 0 ? rawTitle.FilteredResults : rawTitle.AllResults);
-        var titleResults = NormalizeTitleBoxes(rawItems, minSlots: 6);
-        if (titleResults.Count < 6)
-            return false;
-
-        int? supPos = null;
-        for (var i = 0; i < titleResults.Count; i++)
-        {
-            if (FuzzyContainsToken(titleResults[i].Text, "SUPPORT"))
+            if (!string.IsNullOrEmpty(teamCommunity))
             {
-                supPos = i + 1;
-                break;
-            }
-        }
-        if (supPos != supportTargetPos)
-            return false;
-
-        if (arSlots.Count > 0)
-        {
-            foreach (var (pos, arName) in arSlots)
-            {
-                var title = titleResults[pos - 1];
-                var cx = title.Box.X + title.Box.Width / 2;
-                var colX = Math.Max(0, cx - 82);
-                var colW = Math.Min(formImage.Width - colX, 164);
-                if (!VerifySlotAr(context, formImage, colX, colW, arName, metadata))
+                var commPath = ResolveCommunityTemplate(metadata, teamCommunity);
+                var commRes = context.RunRecognition(
+                    "UtilsFeatureMatch",
+                    formImage,
+                    BuildFeatureMatchOverride(commPath, CommunitySlotRoi));
+                if (!Wave2ActionHelpers.IsRecognitionHit(commRes))
                     return false;
             }
-        }
 
-        return true;
+            var rawTitle = context.RunRecognition("UtilsOCR", formImage, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
+            var rawItems = rawTitle is null
+                ? []
+                : (rawTitle.FilteredResults.Count > 0 ? rawTitle.FilteredResults : rawTitle.AllResults);
+            var titleResults = NormalizeTitleBoxes(rawItems, minSlots: 6);
+            if (titleResults.Count < 6)
+                return false;
+
+            int? supPos = null;
+            for (var i = 0; i < titleResults.Count; i++)
+            {
+                if (FuzzyContainsToken(titleResults[i].Text, "SUPPORT"))
+                {
+                    supPos = i + 1;
+                    break;
+                }
+            }
+            if (supPos != supportTargetPos)
+                return false;
+
+            if (arSlots.Count > 0)
+            {
+                foreach (var (pos, arName) in arSlots)
+                {
+                    var title = titleResults[pos - 1];
+                    var cx = title.Box.X + title.Box.Width / 2;
+                    var colX = Math.Max(0, cx - 82);
+                    var colW = Math.Min(formImage.Width - colX, 164);
+                    if (!VerifySlotAr(context, formImage, colX, colW, arName, metadata))
+                        return false;
+                }
+            }
+
+            return true;
+        }
     }
 
     private bool VerifyModalSlotCharacter(
@@ -1124,28 +1165,34 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
     private static bool IsTeamModalOpen(IMaaActionContext context, out MaaRect closeBox)
     {
         closeBox = default;
-        var image = context.CaptureScreen();
-        if (image is null)
+        if (!context.TryCaptureScreenPooled(out var imageLease))
             return false;
 
-        var closeRes = context.RunRecognition("Global.TeamSelectClose", image);
-        if (Wave2ActionHelpers.IsRecognitionHit(closeRes))
+        using (imageLease)
         {
-            closeBox = Wave2ActionHelpers.ExtractHitBox(closeRes);
-            return true;
-        }
+            var image = imageLease.Frame;
+            if (image is null)
+                return false;
 
-        var xRes = context.RunRecognition(
-            "UtilsTemplateMatch",
-            image,
-            Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/team_exist.png", 0.8, TeamCloseRoi));
-        if (Wave2ActionHelpers.IsRecognitionHit(xRes))
-        {
-            closeBox = Wave2ActionHelpers.ExtractHitBox(xRes);
-            return true;
-        }
+            var closeRes = context.RunRecognition("Global.TeamSelectClose", image);
+            if (Wave2ActionHelpers.IsRecognitionHit(closeRes))
+            {
+                closeBox = Wave2ActionHelpers.ExtractHitBox(closeRes);
+                return true;
+            }
 
-        return false;
+            var xRes = context.RunRecognition(
+                "UtilsTemplateMatch",
+                image,
+                Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/team_exist.png", 0.8, TeamCloseRoi));
+            if (Wave2ActionHelpers.IsRecognitionHit(xRes))
+            {
+                closeBox = Wave2ActionHelpers.ExtractHitBox(xRes);
+                return true;
+            }
+
+            return false;
+        }
     }
 
     private (bool Ready, (int Current, int Max)? PreCost) WaitForFormationReady(IMaaActionContext context, string nodeName)
@@ -1160,12 +1207,32 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
             if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
                 return (false, null);
 
-            var frame = context.CaptureScreen();
-            if (frame is null)
+            if (!context.TryCaptureScreenPooled(out var frameLease))
                 return (false, null);
 
-            var loadRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, ["LOADING"]));
-            if (Wave2ActionHelpers.IsRecognitionHit(loadRes))
+            bool isLoading;
+            bool hasTitle = false;
+            bool isSupportRank = false;
+            using (frameLease)
+            {
+                var frame = frameLease.Frame;
+                if (frame is null)
+                    return (false, null);
+
+                var loadRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, ["LOADING"]));
+                isLoading = Wave2ActionHelpers.IsRecognitionHit(loadRes);
+                if (!isLoading)
+                {
+                    hasTitle = HasFormationTitle(context, frame);
+                    if (!hasTitle)
+                    {
+                        var rankRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(SupportRankRoi, ["RANK", "Rank"]));
+                        isSupportRank = Wave2ActionHelpers.IsRecognitionHit(rankRes);
+                    }
+                }
+            }
+
+            if (isLoading)
             {
                 if (!Wave2ActionHelpers.SleepProbe(context, probe))
                     return (false, null);
@@ -1175,11 +1242,10 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                 continue;
             }
 
-            if (HasFormationTitle(context, frame))
+            if (hasTitle)
                 return (true, null);
 
-            var rankRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(SupportRankRoi, ["RANK", "Rank"]));
-            if (Wave2ActionHelpers.IsRecognitionHit(rankRes))
+            if (isSupportRank)
             {
                 supportSeen++;
                 if (supportSeen >= 2)
@@ -1232,26 +1298,32 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
     {
         for (var attempt = 1; attempt <= retries; attempt++)
         {
-            var frame = context.CaptureScreen();
-            if (frame is null)
+            if (!context.TryCaptureScreenPooled(out var frameLease))
                 return null;
 
-            if (frame.IsStandard720pBgr)
+            using (frameLease)
             {
-                var tinyCost = TryReadTeamCostTiny(frame, _tinyOcrProvider?.Invoke());
-                if (tinyCost.HasValue)
-                    return tinyCost;
-            }
+                var frame = frameLease.Frame;
+                if (frame is null)
+                    return null;
 
-            var res = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(TeamCostRoi, [""]));
-            if (res is not null)
-            {
-                var candidates = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
-                foreach (var c in candidates)
+                if (frame.IsStandard720pBgr)
                 {
-                    var parsed = ParseTeamCostText(c.Text);
-                    if (parsed.HasValue)
-                        return parsed;
+                    var tinyCost = TryReadTeamCostTiny(frame, _tinyOcrProvider?.Invoke());
+                    if (tinyCost.HasValue)
+                        return tinyCost;
+                }
+
+                var res = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(TeamCostRoi, [""]));
+                if (res is not null)
+                {
+                    var candidates = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
+                    foreach (var c in candidates)
+                    {
+                        var parsed = ParseTeamCostText(c.Text);
+                        if (parsed.HasValue)
+                            return parsed;
+                    }
                 }
             }
 
@@ -1263,45 +1335,51 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
 
     private bool DismissCostError(IMaaActionContext context)
     {
-        var frame = context.CaptureScreen();
-        if (frame is null)
+        if (!context.TryCaptureScreenPooled(out var frameLease))
             return false;
 
-        var msgRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(CostErrorRoi, [""]));
-        if (msgRes is null)
-            return false;
-
-        var msgItems = msgRes.AllResults.Count > 0 ? msgRes.AllResults : msgRes.FilteredResults;
-        var sb = new StringBuilder();
-        foreach (var item in msgItems)
+        using (frameLease)
         {
-            if (!string.IsNullOrWhiteSpace(item.Text))
-            {
-                if (sb.Length > 0) sb.Append(' ');
-                sb.Append(item.Text);
-            }
-        }
+            var frame = frameLease.Frame;
+            if (frame is null)
+                return false;
 
-        if (!IsCostErrorText(sb.ToString()))
-            return false;
+            var msgRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(CostErrorRoi, [""]));
+            if (msgRes is null)
+                return false;
 
-        var confirmRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(CostConfirmRoi, [""]));
-        if (confirmRes is not null)
-        {
-            var confirmItems = confirmRes.AllResults.Count > 0 ? confirmRes.AllResults : confirmRes.FilteredResults;
-            foreach (var item in confirmItems)
+            var msgItems = msgRes.AllResults.Count > 0 ? msgRes.AllResults : msgRes.FilteredResults;
+            var sb = new StringBuilder();
+            foreach (var item in msgItems)
             {
-                if (IsConfirmText(item.Text) && Wave2ActionHelpers.IsPositiveRect(item.Box))
+                if (!string.IsNullOrWhiteSpace(item.Text))
                 {
-                    Wave2ActionHelpers.ClickBox(context, item.Box);
-                    _log?.Invoke("[Formation] dismissed TOTAL COST overload dialog.");
-                    return true;
+                    if (sb.Length > 0) sb.Append(' ');
+                    sb.Append(item.Text);
                 }
             }
-        }
 
-        _log?.Invoke("[Formation] detected TOTAL COST overload dialog without confirm button.");
-        return true;
+            if (!IsCostErrorText(sb.ToString()))
+                return false;
+
+            var confirmRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(CostConfirmRoi, [""]));
+            if (confirmRes is not null)
+            {
+                var confirmItems = confirmRes.AllResults.Count > 0 ? confirmRes.AllResults : confirmRes.FilteredResults;
+                foreach (var item in confirmItems)
+                {
+                    if (IsConfirmText(item.Text) && Wave2ActionHelpers.IsPositiveRect(item.Box))
+                    {
+                        Wave2ActionHelpers.ClickBox(context, item.Box);
+                        _log?.Invoke("[Formation] dismissed TOTAL COST overload dialog.");
+                        return true;
+                    }
+                }
+            }
+
+            _log?.Invoke("[Formation] detected TOTAL COST overload dialog without confirm button.");
+            return true;
+        }
     }
 
     private bool DisbandCurrentTeam(
@@ -1455,11 +1533,18 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         TraverseMetadataCatalog metadata,
         List<(int SlotX, int FinalPos, string ArName)> arList)
     {
-        var frame = context.CaptureScreen() ?? context.GetCachedImage();
-        if (frame is null)
+        if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var frameLease))
             return false;
 
-        var arSelect = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(ArBarRoi, ["AR"]));
+        MaaRecognitionDetail? arSelect;
+        using (frameLease)
+        {
+            var frame = frameLease.Frame;
+            if (frame is null)
+                return false;
+
+            arSelect = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(ArBarRoi, ["AR"]));
+        }
         var arResults = arSelect is null
             ? []
             : (arSelect.FilteredResults.Count > 0 ? arSelect.FilteredResults : arSelect.AllResults);
@@ -1503,11 +1588,18 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                 if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
                     return false;
 
-                var arFrame = context.CaptureScreen() ?? context.GetCachedImage();
-                if (arFrame is null)
+                if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var arLease))
                     return false;
 
-                var arReco = context.RunRecognition("UtilsFeatureMatch", arFrame, BuildFeatureMatchOverride(arPath, ArGridRoi));
+                MaaRecognitionDetail? arReco;
+                using (arLease)
+                {
+                    var arFrame = arLease.Frame;
+                    if (arFrame is null)
+                        return false;
+
+                    arReco = context.RunRecognition("UtilsFeatureMatch", arFrame, BuildFeatureMatchOverride(arPath, ArGridRoi));
+                }
                 if (Wave2ActionHelpers.IsRecognitionHit(arReco))
                 {
                     var box = Wave2ActionHelpers.ExtractHitBox(arReco);
@@ -1542,15 +1634,21 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
 
     private void EnsureAutoCombatDisabled(IMaaActionContext context)
     {
-        var frame = context.CaptureScreen() ?? context.GetCachedImage();
-        if (frame is not null)
+        if (Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var frameLease))
         {
-            var autoRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(AutoCombatToggleRoi, ["ON"]));
-            if (Wave2ActionHelpers.IsRecognitionHit(autoRes))
+            using (frameLease)
             {
-                var box = Wave2ActionHelpers.ExtractHitBox(autoRes);
-                if (Wave2ActionHelpers.IsPositiveRect(box))
-                    Wave2ActionHelpers.ClickBox(context, box);
+                var frame = frameLease.Frame;
+                if (frame is not null)
+                {
+                    var autoRes = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(AutoCombatToggleRoi, ["ON"]));
+                    if (Wave2ActionHelpers.IsRecognitionHit(autoRes))
+                    {
+                        var box = Wave2ActionHelpers.ExtractHitBox(autoRes);
+                        if (Wave2ActionHelpers.IsPositiveRect(box))
+                            Wave2ActionHelpers.ClickBox(context, box);
+                    }
+                }
             }
         }
         _sessions.Update(context.SessionKey, s => s.AutoCombatMode = false);

@@ -81,21 +81,27 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
 
             if (metric is "Stone" or "RF" or "AP" or "Coin" or "Batch" or "All")
             {
-                var cachedFrame = context.GetCachedImage();
-                if (cachedFrame is not null && cachedFrame.IsStandard720pBgr)
+                if (context.TryGetCachedImagePooled(out var cachedLease))
                 {
-                    var tinyOcr = _tinyOcrProvider?.Invoke();
-                    if (tinyOcr is { IsAvailable: true })
+                    using (cachedLease)
                     {
-                        var parsed = ReadHomepageWithTinyOcr(cachedFrame, tinyOcr, HomepageMinConfidence);
-                        if (parsed.Stone.HasValue) { stone = parsed.Stone; tinyHits.Add("Stone"); }
-                        if (parsed.Rf.HasValue) { rf = parsed.Rf; tinyHits.Add("RF"); }
-                        if (parsed.Coin.HasValue) { coin = parsed.Coin; tinyHits.Add("Coin"); }
-                        if (parsed.ApValue.HasValue && parsed.ApUpperLimit.HasValue)
+                        var cachedFrame = cachedLease.Frame;
+                        if (cachedFrame is not null && cachedFrame.IsStandard720pBgr)
                         {
-                            apVal = parsed.ApValue;
-                            apUpper = parsed.ApUpperLimit;
-                            tinyHits.Add("AP");
+                            var tinyOcr = _tinyOcrProvider?.Invoke();
+                            if (tinyOcr is { IsAvailable: true })
+                            {
+                                var parsed = ReadHomepageWithTinyOcr(cachedFrame, tinyOcr, HomepageMinConfidence);
+                                if (parsed.Stone.HasValue) { stone = parsed.Stone; tinyHits.Add("Stone"); }
+                                if (parsed.Rf.HasValue) { rf = parsed.Rf; tinyHits.Add("RF"); }
+                                if (parsed.Coin.HasValue) { coin = parsed.Coin; tinyHits.Add("Coin"); }
+                                if (parsed.ApValue.HasValue && parsed.ApUpperLimit.HasValue)
+                                {
+                                    apVal = parsed.ApValue;
+                                    apUpper = parsed.ApUpperLimit;
+                                    tinyHits.Add("AP");
+                                }
+                            }
                         }
                     }
                 }

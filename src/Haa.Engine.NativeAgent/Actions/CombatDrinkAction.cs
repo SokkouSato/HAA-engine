@@ -931,34 +931,40 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         }
         else
         {
-            var image = context.CaptureScreen() ?? context.GetCachedImage();
-            if (image is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
                 return false;
 
-            MaaRecognitionDetail? itemIn;
-            if (item == ItemRanpoil)
+            using (imageLease)
             {
-                itemIn = RunOcr(context, image, DpPromptRoi, ["DP"]);
-                if (itemIn is not null && Wave2ActionHelpers.GetBestResult(itemIn) is not null && IsRanpoilEmptyOcr(itemIn))
+                var image = imageLease.Frame;
+                if (image is null)
+                    return false;
+
+                MaaRecognitionDetail? itemIn;
+                if (item == ItemRanpoil)
                 {
-                    _log?.Invoke("[CombatDrink] Ranpoil (DP) inventory is 0; refusing.");
-                    return false;
+                    itemIn = RunOcr(context, image, DpPromptRoi, ["DP"]);
+                    if (itemIn is not null && Wave2ActionHelpers.GetBestResult(itemIn) is not null && IsRanpoilEmptyOcr(itemIn))
+                    {
+                        _log?.Invoke("[CombatDrink] Ranpoil (DP) inventory is 0; refusing.");
+                        return false;
+                    }
                 }
-            }
-            else
-            {
-                if (!DrinkTemplates.TryGetValue(item, out var tpl))
-                    return false;
-                itemIn = context.RunRecognition(
-                    "UtilsTemplateMatch",
-                    image,
-                    BuildTemplateMatchWithOrderOverride(tpl, 0.8, RecoveryTemplateRoi, "Score"));
-            }
+                else
+                {
+                    if (!DrinkTemplates.TryGetValue(item, out var tpl))
+                        return false;
+                    itemIn = context.RunRecognition(
+                        "UtilsTemplateMatch",
+                        image,
+                        BuildTemplateMatchWithOrderOverride(tpl, 0.8, RecoveryTemplateRoi, "Score"));
+                }
 
-            var best = Wave2ActionHelpers.GetBestResult(itemIn);
-            if (best is null || !Wave2ActionHelpers.IsPositiveRect(best.Box))
-                return false;
-            clickBox = best.Box;
+                var best = Wave2ActionHelpers.GetBestResult(itemIn);
+                if (best is null || !Wave2ActionHelpers.IsPositiveRect(best.Box))
+                    return false;
+                clickBox = best.Box;
+            }
         }
 
         if (!Wave2ActionHelpers.ClickBox(context, clickBox))
@@ -979,12 +985,28 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
                 return false;
             }
 
-            var image = context.CaptureScreen() ?? context.GetCachedImage();
-            if (image is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
                 return false;
 
-            var confirm = RunOcr(context, image, ConfirmDialogRoi, [markers.Confirm]);
-            var bestConfirm = Wave2ActionHelpers.GetBestResult(confirm);
+            MaaOcrItem? bestConfirm;
+            var dpTransitioned = false;
+            using (imageLease)
+            {
+                var image = imageLease.Frame;
+                if (image is null)
+                    return false;
+
+                var confirm = RunOcr(context, image, ConfirmDialogRoi, [markers.Confirm]);
+                bestConfirm = Wave2ActionHelpers.GetBestResult(confirm);
+                if ((bestConfirm is null ||
+                     !Wave2ActionHelpers.IsPositiveRect(bestConfirm.Box) ||
+                     !string.Equals(bestConfirm.Text, markers.Confirm, StringComparison.Ordinal)) &&
+                    item == ItemRanpoil)
+                {
+                    dpTransitioned = IsDpTransitionSeen(context, image);
+                }
+            }
+
             if (bestConfirm is not null &&
                 Wave2ActionHelpers.IsPositiveRect(bestConfirm.Box) &&
                 string.Equals(bestConfirm.Text, markers.Confirm, StringComparison.Ordinal))
@@ -1009,7 +1031,7 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
 
             if (item == ItemRanpoil)
             {
-                transitionHits = IsDpTransitionSeen(context, image) ? transitionHits + 1 : 0;
+                transitionHits = dpTransitioned ? transitionHits + 1 : 0;
                 if (transitionHits >= 2)
                     return true;
             }
@@ -1026,22 +1048,28 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         string lang,
         int? knownMaxAp)
     {
-        var image = context.CaptureScreen() ?? context.GetCachedImage();
-        if (image is null)
+        if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
             return ParseStaminaDialog([], knownMaxAp);
 
-        if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) && image.IsStandard720pBgr)
+        using (imageLease)
         {
-            var tiny = TryScanStaminaDialogTiny(image, lang, _tinyOcrProvider?.Invoke(), knownMaxAp);
-            if (tiny is not null)
-                return tiny;
-        }
+            var image = imageLease.Frame;
+            if (image is null)
+                return ParseStaminaDialog([], knownMaxAp);
 
-        var ocrRes = RunOcr(context, image, DialogOcrRoi, [""]);
-        var results = ocrRes is null
-            ? []
-            : (ocrRes.FilteredResults.Count > 0 ? ocrRes.FilteredResults : ocrRes.AllResults);
-        return ParseStaminaDialog(results, knownMaxAp);
+            if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) && image.IsStandard720pBgr)
+            {
+                var tiny = TryScanStaminaDialogTiny(image, lang, _tinyOcrProvider?.Invoke(), knownMaxAp);
+                if (tiny is not null)
+                    return tiny;
+            }
+
+            var ocrRes = RunOcr(context, image, DialogOcrRoi, [""]);
+            var results = ocrRes is null
+                ? []
+                : (ocrRes.FilteredResults.Count > 0 ? ocrRes.FilteredResults : ocrRes.AllResults);
+            return ParseStaminaDialog(results, knownMaxAp);
+        }
     }
 
     private int ResolveStageApCost(IMaaActionContext context, JsonObject paramObj, string lang)
@@ -1057,37 +1085,43 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         if (cached is >= 1 and <= MaxPlausibleStageApCost)
             return cached;
 
-        var frame = context.GetCachedImage();
-        if (frame is null)
+        if (!context.TryGetCachedImagePooled(out var frameLease))
             return 0;
 
-        if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) && frame.IsStandard720pBgr)
+        using (frameLease)
         {
-            var tinyCost = TryDetectStageApCostTiny(frame, lang, _tinyOcrProvider?.Invoke());
-            if (tinyCost.HasValue)
-            {
-                _sessions.Update(context.SessionKey, s => s.StageApCost = tinyCost.Value);
-                return tinyCost.Value;
-            }
-        }
+            var frame = frameLease.Frame;
+            if (frame is null)
+                return 0;
 
-        if (!context.IsStopping && ReadBool(paramObj["probe_stage_ap_ocr"], defaultValue: false))
-        {
-            var ocrRes = RunOcr(context, frame, QuestApCostRoi, [""]);
-            var items = ocrRes is null
-                ? []
-                : (ocrRes.FilteredResults.Count > 0 ? ocrRes.FilteredResults : ocrRes.AllResults);
-            int? lastCost = null;
-            foreach (var row in GroupOcrRows(items))
+            if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) && frame.IsStandard720pBgr)
             {
-                var c = Wave2ActionHelpers.ParseStageApCost(row.Text);
-                if (c.HasValue)
-                    lastCost = c.Value;
+                var tinyCost = TryDetectStageApCostTiny(frame, lang, _tinyOcrProvider?.Invoke());
+                if (tinyCost.HasValue)
+                {
+                    _sessions.Update(context.SessionKey, s => s.StageApCost = tinyCost.Value);
+                    return tinyCost.Value;
+                }
             }
-            if (lastCost.HasValue)
+
+            if (!context.IsStopping && ReadBool(paramObj["probe_stage_ap_ocr"], defaultValue: false))
             {
-                _sessions.Update(context.SessionKey, s => s.StageApCost = lastCost.Value);
-                return lastCost.Value;
+                var ocrRes = RunOcr(context, frame, QuestApCostRoi, [""]);
+                var items = ocrRes is null
+                    ? []
+                    : (ocrRes.FilteredResults.Count > 0 ? ocrRes.FilteredResults : ocrRes.AllResults);
+                int? lastCost = null;
+                foreach (var row in GroupOcrRows(items))
+                {
+                    var c = Wave2ActionHelpers.ParseStageApCost(row.Text);
+                    if (c.HasValue)
+                        lastCost = c.Value;
+                }
+                if (lastCost.HasValue)
+                {
+                    _sessions.Update(context.SessionKey, s => s.StageApCost = lastCost.Value);
+                    return lastCost.Value;
+                }
             }
         }
 

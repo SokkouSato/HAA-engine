@@ -70,33 +70,6 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             ["infinity"] = 874
         };
 
-    private static readonly Dictionary<string, string[]> ElementTabLabels =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            ["default"] = ["free"],
-            ["god"] = ["free"],
-            ["fire"] = ["火", "fire"],
-            ["water"] = ["水", "water"],
-            ["wood"] = ["木", "wood"],
-            ["light"] = ["天", "光", "light", "aether"],
-            ["dark"] = ["冥", "暗", "闇", "dark", "nether"],
-            ["evil"] = ["魔", "valiant", "infernal"],
-            ["hero"] = ["英雄", "hero"],
-            ["world"] = ["世界", "world"],
-            ["all"] = ["全", "all", "omnipotent"],
-            ["zero"] = ["零", "zero"],
-            ["infinity"] = ["无限", "無限", "infinity"]
-        };
-
-    private static readonly (string[] Tokens, string CounterElement)[] QuestCounterElements =
-    [
-        (["火", "fire", "炎"], "water"),
-        (["水", "water", "氷", "冰"], "wood"),
-        (["木", "wood", "草", "森"], "fire"),
-        (["天", "光", "light", "aether"], "dark"),
-        (["冥", "暗", "闇", "dark", "nether"], "light")
-    ];
-
     private static readonly string[] MetricKeys =
         ["Level", "Skill", "S.A.Lv", "ATK", "HP", "SLevel", "SSkill", "SATK", "SHP"];
 
@@ -145,24 +118,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
     }
 
     public static string? NormalizeSupportTab(string? rawElement)
-    {
-        var raw = (rawElement ?? "").Trim().ToLowerInvariant();
-        if (string.IsNullOrEmpty(raw) || raw is "any" or "none" or "任意" or "不限")
-            return null;
-        if (raw is "free" or "default" or "god")
-            return "default";
-        if (ElementTabX.ContainsKey(raw))
-            return raw;
-        foreach (var (tabKey, labels) in ElementTabLabels)
-        {
-            foreach (var lbl in labels)
-            {
-                if (string.Equals(raw, lbl, StringComparison.OrdinalIgnoreCase))
-                    return tabKey == "god" ? "default" : tabKey;
-            }
-        }
-        return null;
-    }
+        => SupportRuleVocabulary.NormalizeTabKey(rawElement);
 
     public static bool IfBottom(IReadOnlyList<string> lastFingerprint, IReadOnlyList<string> currentFingerprint)
     {
@@ -656,176 +612,190 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
                     return false;
 
-                MaaBgrFrame? currentImage;
+                PooledFrameLease currentLease = default;
                 List<SupportCandidateCard> cards;
                 List<string> curFp;
 
-                if (dualView)
+                try
                 {
-                    currentImage = context.CaptureScreen();
-                    if (!IsRealImage(currentImage) || currentImage is null)
-                        break;
-
-                    if (verifiedMode is not (1 or 2))
+                    if (dualView)
                     {
-                        var (detMode, detBox) = DetectInfoViewOnFrame(context, currentImage);
-                        if (detBox.HasValue) toggleBox = detBox;
-                        if (detMode is 1 or 2)
-                        {
-                            verifiedMode = detMode;
-                        }
-                        else
-                        {
-                            (verifiedMode, currentImage, detBox) = EnsureInfoViewWithFrame(context, 2);
-                            if (detBox.HasValue) toggleBox = detBox;
-                            if (!IsRealImage(currentImage) || currentImage is null)
-                                break;
-                        }
-                    }
+                        if (!context.TryCaptureScreenPooled(out currentLease) || !IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                            break;
 
-                    var firstMode = verifiedMode is 1 or 2 ? verifiedMode : 2;
-                    if (firstMode == 2)
-                    {
-                        (cards, curFp) = ScanLivePageCards(context, currentImage, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
-                        if (pageIdx == 0 && curFp.Count == 0)
+                        if (verifiedMode is not (1 or 2))
                         {
-                            WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
-                            currentImage = context.CaptureScreen();
-                            if (!IsRealImage(currentImage) || currentImage is null)
-                                break;
-                            (cards, curFp) = ScanLivePageCards(context, currentImage, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
-                        }
-                        if (cards.Count > 0)
-                        {
-                            var (nextMode, info1Img, detBox) = ToggleInfoViewWithFrame(context, 1, toggleBox);
+                            var (detMode, detBox) = DetectInfoViewOnFrame(context, currentLease.Frame);
                             if (detBox.HasValue) toggleBox = detBox;
-                            verifiedMode = nextMode;
-                            if (nextMode == 1 && IsRealImage(info1Img) && info1Img is not null)
+                            if (detMode is 1 or 2)
                             {
-                                var (info1Cards, _) = ScanInfo1Fields(context, info1Img, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
-                                MergeInfo1OntoInfo2(cards, info1Cards);
+                                verifiedMode = detMode;
+                            }
+                            else
+                            {
+                                currentLease.Dispose();
+                                (verifiedMode, currentLease, detBox) = EnsureInfoViewWithFrame(context, 2);
+                                if (detBox.HasValue) toggleBox = detBox;
+                                if (!IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                                    break;
                             }
                         }
-                    }
-                    else
-                    {
-                        var (info1Cards, info1Fp) = ScanInfo1Fields(context, currentImage, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
-                        if (pageIdx == 0 && info1Fp.Count == 0)
+
+                        var firstMode = verifiedMode is 1 or 2 ? verifiedMode : 2;
+                        if (firstMode == 2)
                         {
-                            WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
-                            currentImage = context.CaptureScreen();
-                            if (!IsRealImage(currentImage) || currentImage is null)
-                                break;
-                            (info1Cards, info1Fp) = ScanInfo1Fields(context, currentImage, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
-                        }
-                        if (info1Cards.Count == 0)
-                        {
-                            cards = [];
-                            curFp = [];
+                            (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                            if (pageIdx == 0 && curFp.Count == 0)
+                            {
+                                currentLease.Dispose();
+                                WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
+                                if (!context.TryCaptureScreenPooled(out currentLease) || !IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                                    break;
+                                (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                            }
+                            if (cards.Count > 0)
+                            {
+                                var (nextMode, info1Lease, detBox) = ToggleInfoViewWithFrame(context, 1, toggleBox);
+                                using (info1Lease)
+                                {
+                                    if (detBox.HasValue) toggleBox = detBox;
+                                    verifiedMode = nextMode;
+                                    if (nextMode == 1 && IsRealImage(info1Lease.Frame) && info1Lease.Frame is not null)
+                                    {
+                                        var (info1Cards, _) = ScanInfo1Fields(context, info1Lease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
+                                        MergeInfo1OntoInfo2(cards, info1Cards);
+                                    }
+                                }
+                            }
                         }
                         else
                         {
-                            var (nextMode, info2Img, detBox) = ToggleInfoViewWithFrame(context, 2, toggleBox);
-                            if (detBox.HasValue) toggleBox = detBox;
-                            verifiedMode = nextMode;
-                            if (nextMode != 2 || !IsRealImage(info2Img) || info2Img is null)
+                            var (info1Cards, info1Fp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
+                            if (pageIdx == 0 && info1Fp.Count == 0)
+                            {
+                                currentLease.Dispose();
+                                WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
+                                if (!context.TryCaptureScreenPooled(out currentLease) || !IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                                    break;
+                                (info1Cards, info1Fp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
+                            }
+                            if (info1Cards.Count == 0)
                             {
                                 cards = [];
                                 curFp = [];
                             }
                             else
                             {
-                                currentImage = info2Img;
-                                (cards, curFp) = ScanLivePageCards(context, currentImage, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
-                                if (cards.Count > 0)
-                                    MergeInfo1OntoInfo2(cards, info1Cards);
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    var targetView = needsInfo2 ? 2 : (needsInfo1 ? 1 : 0);
-                    if (targetView is 1 or 2 && verifiedMode != targetView)
-                    {
-                        (verifiedMode, currentImage, var detBox) = EnsureInfoViewWithFrame(context, targetView);
-                        if (detBox.HasValue) toggleBox = detBox;
-                    }
-                    else
-                    {
-                        currentImage = context.CaptureScreen();
-                    }
-
-                    if (!IsRealImage(currentImage) || currentImage is null)
-                        break;
-
-                    if (needsInfo2)
-                    {
-                        (cards, curFp) = ScanLivePageCards(context, currentImage, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
-                        if (pageIdx == 0 && curFp.Count == 0)
-                        {
-                            WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
-                            (verifiedMode, currentImage, var detBox) = EnsureInfoViewWithFrame(context, 2);
-                            if (detBox.HasValue) toggleBox = detBox;
-                            if (!IsRealImage(currentImage) || currentImage is null)
-                                break;
-                            (cards, curFp) = ScanLivePageCards(context, currentImage, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
-                        }
-                    }
-                    else
-                    {
-                        (cards, curFp) = ScanInfo1Fields(context, currentImage, tab, pageIdx * 3, allCandidates.Count, requireOcr: needsFullOcr, readLevel: true);
-                        if (pageIdx == 0 && curFp.Count == 0)
-                        {
-                            WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
-                            if (targetView == 1)
-                            {
-                                (verifiedMode, currentImage, var detBox) = EnsureInfoViewWithFrame(context, 1);
+                                currentLease.Dispose();
+                                var (nextMode, info2Lease, detBox) = ToggleInfoViewWithFrame(context, 2, toggleBox);
                                 if (detBox.HasValue) toggleBox = detBox;
+                                verifiedMode = nextMode;
+                                if (nextMode != 2 || !IsRealImage(info2Lease.Frame) || info2Lease.Frame is null)
+                                {
+                                    info2Lease.Dispose();
+                                    cards = [];
+                                    curFp = [];
+                                }
+                                else
+                                {
+                                    currentLease = info2Lease;
+                                    (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                                    if (cards.Count > 0)
+                                        MergeInfo1OntoInfo2(cards, info1Cards);
+                                }
                             }
-                            else
-                            {
-                                currentImage = context.CaptureScreen();
-                            }
-                            if (!IsRealImage(currentImage) || currentImage is null)
-                                break;
-                            (cards, curFp) = ScanInfo1Fields(context, currentImage, tab, pageIdx * 3, allCandidates.Count, requireOcr: needsFullOcr, readLevel: true);
                         }
                     }
-                }
-
-                if (!IfBottom(lastFingerprint, curFp))
-                {
-                    if (lastSwipeDir == true)
-                        scrollDepth = Math.Max(0, scrollDepth - 1);
-                    else if (lastSwipeDir == false)
-                        scrollDepth = 0;
-                    break;
-                }
-
-                for (var ci = 0; ci < cards.Count; ci++)
-                {
-                    var c = cards[ci];
-                    c.Tab = tab;
-                    c.ScanPage = scrollDepth;
-                    c.SlotIndex = ci;
-                    if (c.BandY1 <= c.BandY0 && Wave2ActionHelpers.IsPositiveRect(c.Box))
+                    else
                     {
-                        c.BandY0 = Math.Max(165, c.Box.Y - 22);
-                        c.BandY1 = Math.Min(715, c.Box.Y + c.Box.Height + 15);
-                    }
-                }
+                        var targetView = needsInfo2 ? 2 : (needsInfo1 ? 1 : 0);
+                        if (targetView is 1 or 2 && verifiedMode != targetView)
+                        {
+                            (verifiedMode, currentLease, var detBox) = EnsureInfoViewWithFrame(context, targetView);
+                            if (detBox.HasValue) toggleBox = detBox;
+                        }
+                        else
+                        {
+                            context.TryCaptureScreenPooled(out currentLease);
+                        }
 
-                EnrichCardsWithCharacterAndAr(
-                    context,
-                    currentImage!,
-                    cards,
-                    targetChars,
-                    targetArNames,
-                    matchLogic,
-                    metadata,
-                    needsElement,
-                    identifyChars);
+                        if (!IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                            break;
+
+                        if (needsInfo2)
+                        {
+                            (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                            if (pageIdx == 0 && curFp.Count == 0)
+                            {
+                                currentLease.Dispose();
+                                WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
+                                (verifiedMode, currentLease, var detBox) = EnsureInfoViewWithFrame(context, 2);
+                                if (detBox.HasValue) toggleBox = detBox;
+                                if (!IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                                    break;
+                                (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                            }
+                        }
+                        else
+                        {
+                            (cards, curFp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, allCandidates.Count, requireOcr: needsFullOcr, readLevel: true);
+                            if (pageIdx == 0 && curFp.Count == 0)
+                            {
+                                currentLease.Dispose();
+                                WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
+                                if (targetView == 1)
+                                {
+                                    (verifiedMode, currentLease, var detBox) = EnsureInfoViewWithFrame(context, 1);
+                                    if (detBox.HasValue) toggleBox = detBox;
+                                }
+                                else
+                                {
+                                    context.TryCaptureScreenPooled(out currentLease);
+                                }
+                                if (!IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                                    break;
+                                (cards, curFp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, allCandidates.Count, requireOcr: needsFullOcr, readLevel: true);
+                            }
+                        }
+                    }
+
+                    if (!IfBottom(lastFingerprint, curFp))
+                    {
+                        if (lastSwipeDir == true)
+                            scrollDepth = Math.Max(0, scrollDepth - 1);
+                        else if (lastSwipeDir == false)
+                            scrollDepth = 0;
+                        break;
+                    }
+
+                    for (var ci = 0; ci < cards.Count; ci++)
+                    {
+                        var c = cards[ci];
+                        c.Tab = tab;
+                        c.ScanPage = scrollDepth;
+                        c.SlotIndex = ci;
+                        if (c.BandY1 <= c.BandY0 && Wave2ActionHelpers.IsPositiveRect(c.Box))
+                        {
+                            c.BandY0 = Math.Max(165, c.Box.Y - 22);
+                            c.BandY1 = Math.Min(715, c.Box.Y + c.Box.Height + 15);
+                        }
+                    }
+
+                    EnrichCardsWithCharacterAndAr(
+                        context,
+                        currentLease.Frame!,
+                        cards,
+                        targetChars,
+                        targetArNames,
+                        matchLogic,
+                        metadata,
+                        needsElement,
+                        identifyChars);
+                }
+                finally
+                {
+                    currentLease.Dispose();
+                }
 
                 allCandidates.AddRange(cards);
                 lastFingerprint = curFp;
@@ -902,7 +872,8 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
             if (verifiedMode != relocView)
             {
-                (verifiedMode, _, var detBox) = ToggleInfoViewWithFrame(context, relocView, toggleBox);
+                (verifiedMode, var relocLease, var detBox) = ToggleInfoViewWithFrame(context, relocView, toggleBox);
+                relocLease.Dispose();
                 if (detBox.HasValue) toggleBox = detBox;
             }
 
@@ -924,7 +895,8 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 ScrollSupportToTop(context, Math.Max(3, winnerPage + 2), verifiedMode != 0 ? verifiedMode : relocView);
                 if (verifiedMode != relocView)
                 {
-                    (verifiedMode, _, var detBox) = ToggleInfoViewWithFrame(context, relocView, toggleBox);
+                    (verifiedMode, var relocLease, var detBox) = ToggleInfoViewWithFrame(context, relocView, toggleBox);
+                    relocLease.Dispose();
                     if (detBox.HasValue) toggleBox = detBox;
                 }
                 relocated = RelocateSelectedBox(context, best, relocView);
@@ -1043,39 +1015,47 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
                     return false;
 
-                var frame = context.CaptureScreen();
-                if (!IsRealImage(frame) || frame is null)
+                if (!context.TryCaptureScreenPooled(out var frameLease))
                     break;
 
-                var (cards, fp) = ScanLivePageCards(context, frame, useSeed, false, string.IsNullOrEmpty(arName) ? null : arName, tab, p * 3, tabCandidates.Count);
-                if (!IfBottom(lastFp, fp))
+                List<SupportCandidateCard> cards;
+                List<string> fp;
+                using (frameLease)
                 {
-                    if (p > 0) finalScrollDepth = Math.Max(0, finalScrollDepth - 1);
-                    break;
-                }
+                    var frame = frameLease.Frame;
+                    if (!IsRealImage(frame) || frame is null)
+                        break;
 
-                for (var ci = 0; ci < cards.Count; ci++)
-                {
-                    cards[ci].Tab = tab;
-                    cards[ci].ScanPage = p;
-                    cards[ci].SlotIndex = ci;
-                }
-
-                if (hasCharFilter)
-                {
-                    var targets = new List<SupportTargetCharacter> { new(charName, charId, []) };
-                    var ars = string.IsNullOrEmpty(arName) ? new HashSet<string>() : new HashSet<string> { arName };
-                    EnrichCardsWithCharacterAndAr(context, frame, cards, targets, ars, "AND", metadata, false);
-                    var filtered = new List<SupportCandidateCard>(cards.Count);
-                    foreach (var card in cards)
+                    (cards, fp) = ScanLivePageCards(context, frame, useSeed, false, string.IsNullOrEmpty(arName) ? null : arName, tab, p * 3, tabCandidates.Count);
+                    if (!IfBottom(lastFp, fp))
                     {
-                        if (string.Equals(card.CharacterName, charName, StringComparison.OrdinalIgnoreCase) &&
-                            (charId == 0 || card.CharacterId == 0 || card.CharacterId == charId))
-                        {
-                            filtered.Add(card);
-                        }
+                        if (p > 0) finalScrollDepth = Math.Max(0, finalScrollDepth - 1);
+                        break;
                     }
-                    cards = filtered;
+
+                    for (var ci = 0; ci < cards.Count; ci++)
+                    {
+                        cards[ci].Tab = tab;
+                        cards[ci].ScanPage = p;
+                        cards[ci].SlotIndex = ci;
+                    }
+
+                    if (hasCharFilter)
+                    {
+                        var targets = new List<SupportTargetCharacter> { new(charName, charId, []) };
+                        var ars = string.IsNullOrEmpty(arName) ? new HashSet<string>() : new HashSet<string> { arName };
+                        EnrichCardsWithCharacterAndAr(context, frame, cards, targets, ars, "AND", metadata, false);
+                        var filtered = new List<SupportCandidateCard>(cards.Count);
+                        foreach (var card in cards)
+                        {
+                            if (string.Equals(card.CharacterName, charName, StringComparison.OrdinalIgnoreCase) &&
+                                (charId == 0 || card.CharacterId == 0 || card.CharacterId == charId))
+                            {
+                                filtered.Add(card);
+                            }
+                        }
+                        cards = filtered;
+                    }
                 }
 
                 tabCandidates.AddRange(cards);
@@ -1274,22 +1254,28 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         var questText = _sessions.Read(context.SessionKey, s => (s.CurrentQuestName ?? "").ToLowerInvariant());
         if (string.IsNullOrEmpty(questText))
         {
-            var img = context.GetCachedImage();
-            if (IsRealImage(img) && img is not null)
+            if (context.TryGetCachedImagePooled(out var imgLease))
             {
-                var ocr = context.RunRecognition("UtilsOCR", img, Wave2ActionHelpers.BuildUtilsOcrOverride(QuestTitleRoi, [""]));
-                if (ocr is not null)
+                using (imgLease)
                 {
-                    var items = ocr.AllResults.Count > 0 ? ocr.AllResults : ocr.FilteredResults;
-                    var sb = new StringBuilder();
-                    foreach (var it in items)
-                        sb.Append(it.Text).Append(' ');
-                    questText = sb.ToString().ToLowerInvariant();
+                    var img = imgLease.Frame;
+                    if (IsRealImage(img) && img is not null)
+                    {
+                        var ocr = context.RunRecognition("UtilsOCR", img, Wave2ActionHelpers.BuildUtilsOcrOverride(QuestTitleRoi, [""]));
+                        if (ocr is not null)
+                        {
+                            var items = ocr.AllResults.Count > 0 ? ocr.AllResults : ocr.FilteredResults;
+                            var sb = new StringBuilder();
+                            foreach (var it in items)
+                                sb.Append(it.Text).Append(' ');
+                            questText = sb.ToString().ToLowerInvariant();
+                        }
+                    }
                 }
             }
         }
 
-        foreach (var (tokens, counter) in QuestCounterElements)
+        foreach (var (tokens, counter) in SupportRuleVocabulary.QuestCounterElements)
         {
             foreach (var tok in tokens)
             {
@@ -1302,20 +1288,33 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
     private bool ClickSupportTab(IMaaActionContext context, TraverseMetadataCatalog metadata, string tab)
     {
-        var tabKey = tab == "god" ? "default" : tab.Trim().ToLowerInvariant();
-        var curImg = context.CaptureScreen() ?? context.GetCachedImage();
-        if (IsRealImage(curImg) && curImg is not null && ElementTabX.TryGetValue(tabKey, out var tx))
+        var tabKey = SupportRuleVocabulary.NormalizeTabKey(tab) ?? tab.Trim().ToLowerInvariant();
+        if (ElementTabX.TryGetValue(tabKey, out var tx) &&
+            Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var curLease))
         {
-            var curLabel = ReadActiveTabLabel(context, curImg);
-            if (ElementTabLabels.TryGetValue(tabKey, out var wanted) &&
-                wanted.Any(tok => curLabel.Contains(tok, StringComparison.Ordinal)))
+            bool isReal;
+            bool alreadyActive = false;
+            using (curLease)
             {
-                return true;
+                var curImg = curLease.Frame;
+                isReal = IsRealImage(curImg) && curImg is not null;
+                if (isReal)
+                {
+                    var curLabel = ReadActiveTabLabel(context, curImg!);
+                    alreadyActive = SupportRuleVocabulary.ElementTabLabels.TryGetValue(tabKey, out var wanted) &&
+                                    wanted.Any(tok => curLabel.Contains(tok, StringComparison.Ordinal));
+                }
             }
-            if (context.Click(tx, ElementTabY))
+
+            if (isReal)
             {
-                WaitSupportReady(context, minDelayMs: 450, maxWaitMs: 3000);
-                return true;
+                if (alreadyActive)
+                    return true;
+                if (context.Click(tx, ElementTabY))
+                {
+                    WaitSupportReady(context, minDelayMs: 450, maxWaitMs: 3000);
+                    return true;
+                }
             }
         }
 
@@ -1345,16 +1344,22 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
     private bool VerifySupportTabActive(IMaaActionContext context, string targetTab)
     {
-        var tabKey = targetTab == "god" ? "default" : targetTab.Trim().ToLowerInvariant();
+        var tabKey = SupportRuleVocabulary.NormalizeTabKey(targetTab) ?? targetTab.Trim().ToLowerInvariant();
         if (!ElementTabX.ContainsKey(tabKey))
             return true;
-        var curImg = context.CaptureScreen();
-        if (!IsRealImage(curImg) || curImg is null)
+        if (!context.TryCaptureScreenPooled(out var curLease))
             return true;
-        var curLabel = ReadActiveTabLabel(context, curImg);
+        string curLabel;
+        using (curLease)
+        {
+            var curImg = curLease.Frame;
+            if (!IsRealImage(curImg) || curImg is null)
+                return true;
+            curLabel = ReadActiveTabLabel(context, curImg);
+        }
         if (string.IsNullOrWhiteSpace(curLabel))
             return true;
-        if (ElementTabLabels.TryGetValue(tabKey, out var wanted) &&
+        if (SupportRuleVocabulary.ElementTabLabels.TryGetValue(tabKey, out var wanted) &&
             wanted.Any(tok => curLabel.Contains(tok, StringComparison.Ordinal)))
         {
             return true;
@@ -1365,7 +1370,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
     private bool SwitchAndVerifySupportTab(IMaaActionContext context, TraverseMetadataCatalog metadata, string targetTab)
     {
-        var tabKey = targetTab == "god" ? "default" : targetTab.Trim().ToLowerInvariant();
+        var tabKey = SupportRuleVocabulary.NormalizeTabKey(targetTab) ?? targetTab.Trim().ToLowerInvariant();
         if (!ClickSupportTab(context, metadata, tabKey))
             return false;
         if (VerifySupportTabActive(context, tabKey))
@@ -1400,12 +1405,12 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
     {
         var low = (curLabel ?? "").Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(low)) return null;
-        foreach (var (tabKey, tokens) in ElementTabLabels)
+        foreach (var (tabKey, tokens) in SupportRuleVocabulary.ElementTabLabels)
         {
             foreach (var tok in tokens)
             {
                 if (low.Contains(tok, StringComparison.Ordinal))
-                    return tabKey == "god" ? "default" : tabKey;
+                    return tabKey;
             }
         }
         return null;
@@ -1418,20 +1423,25 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         var elapsed = 0;
         while (elapsed < maxWaitMs && !context.IsStopping)
         {
-            var img = context.CaptureScreen();
-            if (!IsRealImage(img) || img is null)
+            if (!context.TryCaptureScreenPooled(out var imgLease))
                 return;
-            var res = context.RunRecognition("UtilsOCR", img, Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, [""]));
             var loading = false;
-            if (res is not null)
+            using (imgLease)
             {
-                var items = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
-                foreach (var it in items)
+                var img = imgLease.Frame;
+                if (!IsRealImage(img) || img is null)
+                    return;
+                var res = context.RunRecognition("UtilsOCR", img, Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, [""]));
+                if (res is not null)
                 {
-                    if ((it.Text ?? "").Contains("loading", StringComparison.OrdinalIgnoreCase))
+                    var items = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
+                    foreach (var it in items)
                     {
-                        loading = true;
-                        break;
+                        if ((it.Text ?? "").Contains("loading", StringComparison.OrdinalIgnoreCase))
+                        {
+                            loading = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1460,46 +1470,53 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         return (0, null);
     }
 
-    private static (int VerifiedMode, MaaBgrFrame? Frame, MaaRect? ToggleBox) EnsureInfoViewWithFrame(
+    private static (int VerifiedMode, PooledFrameLease FrameLease, MaaRect? ToggleBox) EnsureInfoViewWithFrame(
         IMaaActionContext context,
         int targetMode)
     {
-        var img = context.CaptureScreen();
-        if (!IsRealImage(img) || img is null)
-            return (0, img, null);
+        if (!context.TryCaptureScreenPooled(out var imgLease))
+            return (0, default, null);
+        if (!IsRealImage(imgLease.Frame) || imgLease.Frame is null)
+        {
+            imgLease.Dispose();
+            return (0, default, null);
+        }
 
         var curMode = 0;
         MaaRect? btnBox = null;
         for (var i = 0; i < 2; i++)
         {
-            var (m, detected) = DetectInfoViewOnFrame(context, img);
+            var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
             curMode = m;
             if (detected.HasValue) btnBox = detected;
             if (curMode == targetMode)
-                return (curMode, img, btnBox);
+                return (curMode, imgLease, btnBox);
             if (btnBox.HasValue)
             {
+                imgLease.Dispose();
                 context.Click(btnBox.Value.X + btnBox.Value.Width / 2, btnBox.Value.Y + btnBox.Value.Height / 2);
                 context.SleepMs(350);
-                img = context.CaptureScreen();
-                if (!IsRealImage(img) || img is null)
-                    return (0, img, btnBox);
+                if (!context.TryCaptureScreenPooled(out imgLease) || !IsRealImage(imgLease.Frame) || imgLease.Frame is null)
+                {
+                    imgLease.Dispose();
+                    return (0, default, btnBox);
+                }
             }
             else
             {
                 break;
             }
         }
-        if (IsRealImage(img) && img is not null)
+        if (IsRealImage(imgLease.Frame) && imgLease.Frame is not null)
         {
-            var (m, detected) = DetectInfoViewOnFrame(context, img);
+            var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
             curMode = m;
             if (detected.HasValue) btnBox = detected;
         }
-        return (curMode, img, btnBox);
+        return (curMode, imgLease, btnBox);
     }
 
-    private static (int VerifiedMode, MaaBgrFrame? Frame, MaaRect? ToggleBox) ToggleInfoViewWithFrame(
+    private static (int VerifiedMode, PooledFrameLease FrameLease, MaaRect? ToggleBox) ToggleInfoViewWithFrame(
         IMaaActionContext context,
         int targetMode,
         MaaRect? toggleBox)
@@ -1509,23 +1526,29 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
         var box = toggleBox.Value;
         var curMode = 0;
-        MaaBgrFrame? img = null;
+        PooledFrameLease imgLease = default;
         for (var i = 0; i < 2; i++)
         {
+            imgLease.Dispose();
             context.Click(box.X + box.Width / 2, box.Y + box.Height / 2);
             context.SleepMs(350);
-            img = context.CaptureScreen();
-            if (!IsRealImage(img) || img is null)
-                return (0, img, box);
-            var (m, detected) = DetectInfoViewOnFrame(context, img);
+            if (!context.TryCaptureScreenPooled(out imgLease) || !IsRealImage(imgLease.Frame) || imgLease.Frame is null)
+            {
+                imgLease.Dispose();
+                return (0, default, box);
+            }
+            var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
             curMode = m;
             if (detected.HasValue) box = detected.Value;
             if (curMode == targetMode)
-                return (curMode, img, box);
+                return (curMode, imgLease, box);
             if (curMode == 0 && !detected.HasValue)
+            {
+                imgLease.Dispose();
                 return EnsureInfoViewWithFrame(context, targetMode);
+            }
         }
-        return (curMode, img, box);
+        return (curMode, imgLease, box);
     }
 
     private static void MergeInfo1OntoInfo2(List<SupportCandidateCard> info2Cards, List<SupportCandidateCard> info1Cards)
@@ -2193,10 +2216,6 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
     private MaaRect? RelocateSelectedBox(IMaaActionContext context, SupportCandidateCard target, int viewMode)
     {
-        var img = context.CaptureScreen();
-        if (!IsRealImage(img) || img is null)
-            return null;
-
         MaaRect? FindOnScreen(MaaBgrFrame curImg)
         {
             var (liveCards, _) = viewMode == 1
@@ -2210,7 +2229,16 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             return null;
         }
 
-        var box = FindOnScreen(img);
+        if (!context.TryCaptureScreenPooled(out var imgLease))
+            return null;
+        MaaRect? box;
+        using (imgLease)
+        {
+            var img = imgLease.Frame;
+            if (!IsRealImage(img) || img is null)
+                return null;
+            box = FindOnScreen(img);
+        }
         if (box.HasValue)
             return box;
 
@@ -2220,8 +2248,13 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             SwipeListBox,
             "",
             Wave2ActionHelpers.BuildUtilsSwipeOverride(new MaaRect(500, 480, 5, 5), new MaaRect(500, 220, 5, 5)));
-        var img2 = context.CaptureScreen();
-        return IsRealImage(img2) && img2 is not null ? FindOnScreen(img2) : null;
+        if (!context.TryCaptureScreenPooled(out var img2Lease))
+            return null;
+        using (img2Lease)
+        {
+            var img2 = img2Lease.Frame;
+            return IsRealImage(img2) && img2 is not null ? FindOnScreen(img2) : null;
+        }
     }
 
     private bool MatchesTargetIdentity(
@@ -2363,31 +2396,37 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         if (!needChar && !needAr)
             return;
 
-        var img = context.GetCachedImage() ?? context.CaptureScreen();
-        if (!IsRealImage(img) || img is null)
+        if (!Wave2ActionHelpers.TryGetCachedOrCaptureScreenPooled(context, out var imgLease))
             return;
 
-        var bandY0 = card.BandY1 > card.BandY0 ? card.BandY0 : Math.Max(165, rawBox.Y - 22);
-        var bandY1 = card.BandY1 > card.BandY0 ? card.BandY1 : Math.Min(715, rawBox.Y + rawBox.Height + 15);
-        if (bandY1 <= bandY0)
-            return;
-
-        if (needChar && avatarIndex.CharCount > 0)
+        using (imgLease)
         {
-            var hit = AvatarIdentifierV2.IdentifyAvatarRegion(img, new MaaRect(488, bandY0, 104, bandY1 - bandY0), avatarIndex);
-            if (hit.Matched && !string.IsNullOrEmpty(hit.CharacterName))
+            var img = imgLease.Frame;
+            if (!IsRealImage(img) || img is null)
+                return;
+
+            var bandY0 = card.BandY1 > card.BandY0 ? card.BandY0 : Math.Max(165, rawBox.Y - 22);
+            var bandY1 = card.BandY1 > card.BandY0 ? card.BandY1 : Math.Min(715, rawBox.Y + rawBox.Height + 15);
+            if (bandY1 <= bandY0)
+                return;
+
+            if (needChar && avatarIndex.CharCount > 0)
             {
-                card.CharacterName = hit.CharacterName.Trim().ToLowerInvariant();
-                card.CharacterId = hit.CharacterId;
+                var hit = AvatarIdentifierV2.IdentifyAvatarRegion(img, new MaaRect(488, bandY0, 104, bandY1 - bandY0), avatarIndex);
+                if (hit.Matched && !string.IsNullOrEmpty(hit.CharacterName))
+                {
+                    card.CharacterName = hit.CharacterName.Trim().ToLowerInvariant();
+                    card.CharacterId = hit.CharacterId;
+                }
             }
-        }
-        if (needAr && avatarIndex.ArCount > 0 && !IsEmptyArSlot(img, bandY0, bandY1))
-        {
-            var arHit = AvatarIdentifierV2.IdentifyArRegion(img, new MaaRect(611, bandY0, 104, bandY1 - bandY0), avatarIndex);
-            if (arHit.Matched && !string.IsNullOrEmpty(arHit.ArKey))
+            if (needAr && avatarIndex.ArCount > 0 && !IsEmptyArSlot(img, bandY0, bandY1))
             {
-                card.ArName = arHit.ArKey;
-                card.ArMatched = true;
+                var arHit = AvatarIdentifierV2.IdentifyArRegion(img, new MaaRect(611, bandY0, 104, bandY1 - bandY0), avatarIndex);
+                if (arHit.Matched && !string.IsNullOrEmpty(arHit.ArKey))
+                {
+                    card.ArName = arHit.ArKey;
+                    card.ArMatched = true;
+                }
             }
         }
     }
@@ -2403,12 +2442,18 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             SwipeSupportList(context, down: false);
             if (i >= 1 || steps <= 2)
             {
-                var img = context.CaptureScreen();
-                if (!IsRealImage(img) || img is null)
+                if (!context.TryCaptureScreenPooled(out var imgLease))
                     continue;
-                var (_, curFp) = viewMode == 1
-                    ? ScanInfo1Fields(context, img, null, 0, 0, requireOcr: false, readLevel: true)
-                    : ScanLivePageCards(context, img, false, false, null, null, 0, 0);
+                List<string> curFp;
+                using (imgLease)
+                {
+                    var img = imgLease.Frame;
+                    if (!IsRealImage(img) || img is null)
+                        continue;
+                    (_, curFp) = viewMode == 1
+                        ? ScanInfo1Fields(context, img, null, 0, 0, requireOcr: false, readLevel: true)
+                        : ScanLivePageCards(context, img, false, false, null, null, 0, 0);
+                }
                 if (curFp.Count > 0 && prevFp is not null && curFp.SequenceEqual(prevFp, StringComparer.Ordinal))
                     return;
                 prevFp = curFp;

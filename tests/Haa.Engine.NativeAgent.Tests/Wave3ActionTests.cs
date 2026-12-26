@@ -1050,6 +1050,155 @@ internal static class Wave3ActionTests
         };
         Assert.Equal(expectedWeighted - 1000.0, SupportRuleEngine.ScoreCandidate(nonFriendAliasCard, weightedAllRule));
 
+        // 7. Formula sort mode alias ("formula" -> "expression"): normalization, RequiredInfoViews, VM scoring, and SelectBestByRule
+        Assert.Equal("expression", SupportRuleEngine.NormalizeSortMode("formula"));
+        Assert.Equal("expression", SupportRuleVocabulary.NormalizeSortMode("FORMULA"));
+        Assert.Equal("expression", SupportRuleVocabulary.NormalizeSortMode("expression"));
+
+        var formulaRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "sort": {
+              "mode": "formula",
+              "formula": "0.4 * HP + 0.6 * ATK + 50 * AR_Lv + 100 * is_friend",
+              "descending": true
+            }
+          }
+        }
+        """)!.AsObject())!;
+        Assert.Equal("expression", formulaRule.Sort.Mode);
+        var (formulaNeedsInfo1, formulaNeedsInfo2, _) = SupportRuleEngine.RequiredInfoViews(formulaRule);
+        Assert.True(formulaNeedsInfo1);
+        Assert.True(formulaNeedsInfo2);
+
+        // Candidate A has higher Level/Skill (wins default composite), Candidate B has higher formula score
+        var candA = new SupportCandidateCard
+        {
+            CharacterName = "cand-a",
+            Level = 90,
+            Skill = 100,
+            SaLv = 100,
+            Hp = 5000,
+            Atk = 2000,
+            ArLv = 1,
+            IsFriend = false
+        };
+        var candB = new SupportCandidateCard
+        {
+            CharacterName = "cand-b",
+            Level = 50,
+            Skill = 10,
+            SaLv = 1,
+            Hp = 15000,
+            Atk = 8000,
+            ArLv = 80,
+            IsFriend = true
+        };
+        var expectedScoreA = 0.4 * 5000 + 0.6 * 2000 + 50 * 1 + 100 * 0;
+        var expectedScoreB = 0.4 * 15000 + 0.6 * 8000 + 50 * 80 + 100 * 1;
+        Assert.Equal(expectedScoreA, SupportRuleEngine.ScoreCandidate(candA, formulaRule));
+        Assert.Equal(expectedScoreB, SupportRuleEngine.ScoreCandidate(candB, formulaRule));
+        var formulaSel = SupportRuleEngine.SelectBestByRule([candA, candB], formulaRule);
+        Assert.NotNull(formulaSel.Best);
+        Assert.Equal("cand-b", formulaSel.Best!.CharacterName);
+
+        // 8. Shared element/tab alias parity across SupportRuleVocabulary, SupportRuleEngine, SupportRuleVm, and SelectSupportAction
+        (string Alias, string Canonical)[] aliasPairs =
+        [
+            ("aether", "light"),
+            ("shadow", "dark"),
+            ("nether", "dark"),
+            ("valiant", "evil"),
+            ("infernal", "evil"),
+            ("omnipotent", "all"),
+            ("god", "default"),
+            ("free", "default"),
+            ("天", "light"),
+            ("光", "light"),
+            ("冥", "dark"),
+            ("暗", "dark"),
+            ("闇", "dark"),
+            ("魔", "evil"),
+            ("全", "all")
+        ];
+        foreach (var (alias, canonical) in aliasPairs)
+        {
+            Assert.Equal(canonical, SupportRuleVocabulary.NormalizeTabKey(alias));
+            Assert.Equal(canonical, SelectSupportAction.NormalizeSupportTab(alias));
+        }
+
+        // search_elements & PlanSearchTabs normalize aliases
+        var aliasSearchRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "search_elements": ["aether", "shadow", "valiant", "omnipotent", "god"]
+          }
+        }
+        """)!.AsObject())!;
+        Assert.Equal(5, aliasSearchRule.SearchElements.Count);
+        Assert.Equal("light", aliasSearchRule.SearchElements[0]);
+        Assert.Equal("dark", aliasSearchRule.SearchElements[1]);
+        Assert.Equal("evil", aliasSearchRule.SearchElements[2]);
+        Assert.Equal("all", aliasSearchRule.SearchElements[3]);
+        Assert.Equal("default", aliasSearchRule.SearchElements[4]);
+
+        var aliasTargetRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "search_level": "preferred",
+            "custom_filter": true,
+            "filter_expression": "elem == 'shadow'",
+            "fallback": "fail"
+          }
+        }
+        """)!.AsObject())!;
+        Assert.Equal("dark", SupportRuleEngine.ExtractRuleTargetElement(aliasTargetRule));
+        var plannedDarkTabs = SupportRuleEngine.PlanSearchTabs(aliasTargetRule, preferredElement: "shadow");
+        Assert.Equal("dark", plannedDarkTabs[0]);
+
+        // SupportRuleVm + SupportRuleEngine.SelectBestByRule normalize both candidate element and filter literal
+        var darkCandCanonical = new SupportCandidateCard { Element = "dark" };
+        var darkCandAlias = new SupportCandidateCard { Element = "shadow" };
+        var darkCandNether = new SupportCandidateCard { Element = "nether" };
+        var lightCandAlias = new SupportCandidateCard { Element = "aether" };
+        var evilCandAlias = new SupportCandidateCard { Element = "infernal" };
+
+        Assert.Equal(1, SupportRuleEngine.SelectBestByRule([darkCandCanonical], aliasTargetRule).MatchedCount);
+        Assert.Equal(1, SupportRuleEngine.SelectBestByRule([darkCandAlias], aliasTargetRule).MatchedCount);
+        Assert.Equal(1, SupportRuleEngine.SelectBestByRule([darkCandNether], aliasTargetRule).MatchedCount);
+        Assert.Equal(0, SupportRuleEngine.SelectBestByRule([lightCandAlias], aliasTargetRule).MatchedCount);
+
+        var aetherExprRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "custom_filter": true,
+            "filter_expression": "elem == 'aether'",
+            "fallback": "fail"
+          }
+        }
+        """)!.AsObject())!;
+        Assert.Equal(1, SupportRuleEngine.SelectBestByRule([lightCandAlias], aetherExprRule).MatchedCount);
+        Assert.Equal(1, SupportRuleEngine.SelectBestByRule([new SupportCandidateCard { Element = "light" }], aetherExprRule).MatchedCount);
+        Assert.Equal(0, SupportRuleEngine.SelectBestByRule([darkCandCanonical], aetherExprRule).MatchedCount);
+
+        var valiantStructRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "search_level": "preferred",
+            "filters": [
+              { "field": "element", "op": "==", "value": "valiant" }
+            ],
+            "fallback": "fail"
+          }
+        }
+        """)!.AsObject())!;
+        Assert.Equal("evil", SupportRuleEngine.ExtractRuleTargetElement(valiantStructRule));
+        var plannedEvilTabs = SupportRuleEngine.PlanSearchTabs(valiantStructRule);
+        Assert.True(plannedEvilTabs.Contains("evil"));
+        Assert.Equal(1, SupportRuleEngine.SelectBestByRule([evilCandAlias], valiantStructRule).MatchedCount);
+        Assert.Equal(1, SupportRuleEngine.SelectBestByRule([new SupportCandidateCard { Element = "evil" }], valiantStructRule).MatchedCount);
+        Assert.Equal(0, SupportRuleEngine.SelectBestByRule([darkCandCanonical], valiantStructRule).MatchedCount);
+
         return Task.CompletedTask;
     }
 

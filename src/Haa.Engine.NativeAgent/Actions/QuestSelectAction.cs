@@ -468,52 +468,58 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         if (!boxY.HasValue)
             return 0;
 
-        var frame = context.GetCachedImage();
-        if (frame is null || !frame.IsStandard720pBgr)
+        if (!context.TryGetCachedImagePooled(out var frameLease))
             return 0;
 
-        var rowY = Math.Max(0, boxY.Value - 10);
-        var rowH = Math.Min(720 - rowY, Math.Max(85, boxH + 65));
-
-        if (string.Equals(lang, "cn", StringComparison.Ordinal))
+        using (frameLease)
         {
-            var tinyOcr = _tinyOcrProvider?.Invoke();
-            if (tinyOcr is { IsAvailable: true })
+            var frame = frameLease.Frame;
+            if (frame is null || !frame.IsStandard720pBgr)
+                return 0;
+
+            var rowY = Math.Max(0, boxY.Value - 10);
+            var rowH = Math.Min(720 - rowY, Math.Max(85, boxH + 65));
+
+            if (string.Equals(lang, "cn", StringComparison.Ordinal))
             {
-                try
+                var tinyOcr = _tinyOcrProvider?.Invoke();
+                if (tinyOcr is { IsAvailable: true })
                 {
-                    var crop = TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(720, rowY, 340, rowH));
-                    var batch = tinyOcr.RecognizeBatchBgr([crop], targetWidth: 256, digitOnly: false);
-                    if (batch.Count > 0 && batch[0].Confidence >= 0.70f)
+                    try
                     {
-                        var tinyCost = Wave2ActionHelpers.ParseStageApCost(batch[0].Text);
-                        if (tinyCost.HasValue)
-                            return tinyCost.Value;
+                        var crop = TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(720, rowY, 340, rowH));
+                        var batch = tinyOcr.RecognizeBatchBgr([crop], targetWidth: 256, digitOnly: false);
+                        if (batch.Count > 0 && batch[0].Confidence >= 0.70f)
+                        {
+                            var tinyCost = Wave2ActionHelpers.ParseStageApCost(batch[0].Text);
+                            if (tinyCost.HasValue)
+                                return tinyCost.Value;
+                        }
+                    }
+                    catch
+                    {
+                        // Fallback to pipeline row OCR.
                     }
                 }
-                catch
-                {
-                    // Fallback to pipeline row OCR.
-                }
             }
-        }
 
-        if (context.IsStopping)
-            return 0;
+            if (context.IsStopping)
+                return 0;
 
-        var rowOcr = context.RunRecognition(
-            "UtilsOCR",
-            frame,
-            Wave2ActionHelpers.BuildUtilsOcrOverride(new MaaRect(494, rowY, 779, rowH), [""]));
-        var rowItems = rowOcr is null
-            ? []
-            : (rowOcr.AllResults.Count > 0 ? rowOcr.AllResults : rowOcr.FilteredResults);
+            var rowOcr = context.RunRecognition(
+                "UtilsOCR",
+                frame,
+                Wave2ActionHelpers.BuildUtilsOcrOverride(new MaaRect(494, rowY, 779, rowH), [""]));
+            var rowItems = rowOcr is null
+                ? []
+                : (rowOcr.AllResults.Count > 0 ? rowOcr.AllResults : rowOcr.FilteredResults);
 
-        foreach (var item in rowItems)
-        {
-            var cost = Wave2ActionHelpers.ParseStageApCost(item.Text);
-            if (cost.HasValue)
-                return cost.Value;
+            foreach (var item in rowItems)
+            {
+                var cost = Wave2ActionHelpers.ParseStageApCost(item.Text);
+                if (cost.HasValue)
+                    return cost.Value;
+            }
         }
 
         return 0;
@@ -521,13 +527,18 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
 
     private static MaaRecognitionDetail? RecognizeQuests(IMaaActionContext context, IReadOnlyList<string> expected)
     {
-        var image = context.CaptureScreen() ?? context.GetCachedImage();
-        if (image is null)
+        if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
             return null;
-        return context.RunRecognition(
-            "UtilsOCR",
-            image,
-            Wave2ActionHelpers.BuildUtilsOcrOverride(QuestRoi, expected, orderBy: "Vertical"));
+        using (imageLease)
+        {
+            var image = imageLease.Frame;
+            if (image is null)
+                return null;
+            return context.RunRecognition(
+                "UtilsOCR",
+                image,
+                Wave2ActionHelpers.BuildUtilsOcrOverride(QuestRoi, expected, orderBy: "Vertical"));
+        }
     }
 
     private static bool SwipeList(IMaaActionContext context, MaaRect begin, MaaRect end, int? endHoldMs)

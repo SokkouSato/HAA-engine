@@ -63,13 +63,27 @@ public sealed class CloseTeamSelectAction : IMaaCustomAction, IMaaCustomHandlerD
                 return false;
             }
 
-            var image = context.CaptureScreen() ?? context.GetCachedImage();
-            if (image is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
                 return false;
 
-            var close = context.RunRecognition("Global.TeamSelectClose", image);
-            if (close is null)
-                return false;
+            MaaRecognitionDetail? close;
+            bool backHit = false;
+            using (imageLease)
+            {
+                var image = imageLease.Frame;
+                if (image is null)
+                    return false;
+
+                close = context.RunRecognition("Global.TeamSelectClose", image);
+                if (close is null)
+                    return false;
+
+                if (!close.Hit)
+                {
+                    var back = context.RunRecognition("Global.GoBackToHomePage", image);
+                    backHit = Wave2ActionHelpers.GetBestResult(back) is not null;
+                }
+            }
 
             if (close.Hit)
             {
@@ -80,11 +94,9 @@ public sealed class CloseTeamSelectAction : IMaaCustomAction, IMaaCustomHandlerD
                     return false;
                 clicks++;
             }
-            else
+            else if (backHit)
             {
-                var back = context.RunRecognition("Global.GoBackToHomePage", image);
-                if (Wave2ActionHelpers.GetBestResult(back) is not null)
-                    return true;
+                return true;
             }
 
             if (!Wave2ActionHelpers.SleepProbe(context, attempt, ClosePollScheduleMs))
@@ -212,17 +224,27 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
                 return false;
             }
 
-            var frame = context.CaptureScreen() ?? context.GetCachedImage();
-            if (frame is null)
+            if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var frameLease))
             {
                 SafeGoBackHome(context);
                 return false;
             }
 
-            var teamList = context.RunRecognition(
-                "UtilsOCR",
-                frame,
-                Wave2ActionHelpers.BuildUtilsOcrOverride(TeamListRoi, TeamRowExpected));
+            MaaRecognitionDetail? teamList;
+            using (frameLease)
+            {
+                var frame = frameLease.Frame;
+                if (frame is null)
+                {
+                    SafeGoBackHome(context);
+                    return false;
+                }
+
+                teamList = context.RunRecognition(
+                    "UtilsOCR",
+                    frame,
+                    Wave2ActionHelpers.BuildUtilsOcrOverride(TeamListRoi, TeamRowExpected));
+            }
 
             var visibleNums = new List<int>();
             MaaOcrItem? targetRow = null;
@@ -292,22 +314,28 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
         return false;
     }
 
-    private static (bool Open, MaaBgrFrame? Frame) IsTeamModalOpen(IMaaActionContext context)
+    private static (bool Open, PooledFrameLease FrameLease) IsTeamModalOpen(IMaaActionContext context)
     {
-        var image = context.CaptureScreen() ?? context.GetCachedImage();
+        if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
+            return (false, default);
+
+        var image = imageLease.Frame;
         if (image is null)
-            return (false, null);
+        {
+            imageLease.Dispose();
+            return (false, default);
+        }
 
         var closeRes = context.RunRecognition("Global.TeamSelectClose", image);
         if (closeRes is not null && closeRes.Hit)
-            return (true, image);
+            return (true, imageLease);
 
         var xRes = context.RunRecognition(
             "UtilsTemplateMatch",
             image,
             Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/team_exist.png", 0.8, TeamCloseRoi));
         if (Wave2ActionHelpers.IsRecognitionHit(xRes))
-            return (true, image);
+            return (true, imageLease);
 
         var rowRes = context.RunRecognition(
             "UtilsOCR",
@@ -318,11 +346,11 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
             foreach (var r in rowRes.FilteredResults)
             {
                 if (TeamNumberRegex().IsMatch(r.Text ?? ""))
-                    return (true, image);
+                    return (true, imageLease);
             }
         }
 
-        return (false, image);
+        return (false, imageLease);
     }
 
     private static bool OpenTeamModal(
@@ -338,34 +366,47 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
             return false;
         }
 
-        var (alreadyOpen, image) = IsTeamModalOpen(context);
-        if (alreadyOpen)
-            return true;
-
-        if (Wave2ActionHelpers.IsRealImage(image))
+        var (alreadyOpen, imageLease) = IsTeamModalOpen(context);
+        bool hadRealImage;
+        try
         {
-            for (var waitIdx = 0; waitIdx < 4; waitIdx++)
-            {
-                if (context.IsStopping)
-                    return false;
-                if (timeoutGuard.CheckTimeout(nodeName))
-                {
-                    timedOut = true;
-                    return false;
-                }
+            if (alreadyOpen)
+                return true;
 
-                var loadRes = context.RunRecognition(
-                    "UtilsOCR",
-                    image!,
-                    Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, ["LOADING"]));
-                if (Wave2ActionHelpers.GetBestResult(loadRes) is null)
-                    break;
-                if (!Wave2ActionHelpers.SleepProbe(context, waitIdx))
-                    return false;
-                (alreadyOpen, image) = IsTeamModalOpen(context);
-                if (alreadyOpen)
-                    return true;
+            hadRealImage = Wave2ActionHelpers.IsRealImage(imageLease.Frame);
+            if (hadRealImage)
+            {
+                for (var waitIdx = 0; waitIdx < 4; waitIdx++)
+                {
+                    if (context.IsStopping)
+                        return false;
+                    if (timeoutGuard.CheckTimeout(nodeName))
+                    {
+                        timedOut = true;
+                        return false;
+                    }
+
+                    var loadRes = context.RunRecognition(
+                        "UtilsOCR",
+                        imageLease.Frame!,
+                        Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, ["LOADING"]));
+                    if (Wave2ActionHelpers.GetBestResult(loadRes) is null)
+                        break;
+                    imageLease.Dispose();
+                    if (!Wave2ActionHelpers.SleepProbe(context, waitIdx))
+                        return false;
+                    (alreadyOpen, imageLease) = IsTeamModalOpen(context);
+                    hadRealImage = Wave2ActionHelpers.IsRealImage(imageLease.Frame);
+                    if (alreadyOpen)
+                        return true;
+                    if (!hadRealImage)
+                        break;
+                }
             }
+        }
+        finally
+        {
+            imageLease.Dispose();
         }
 
         for (var clickTry = 0; clickTry < 2; clickTry++)
@@ -384,17 +425,23 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
 
             if (!openedBtn)
             {
-                if (Wave2ActionHelpers.IsRealImage(image))
+                if (hadRealImage)
                 {
-                    var curImg = context.CaptureScreen() ?? context.GetCachedImage();
-                    if (curImg is not null)
+                    if (Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var curLease))
                     {
-                        var rankRes = context.RunRecognition(
-                            "UtilsOCR",
-                            curImg,
-                            Wave2ActionHelpers.BuildUtilsOcrOverride(SupportRankRoi, SupportRankExpected));
-                        if (Wave2ActionHelpers.GetBestResult(rankRes) is not null)
-                            return false;
+                        using (curLease)
+                        {
+                            var curImg = curLease.Frame;
+                            if (curImg is not null)
+                            {
+                                var rankRes = context.RunRecognition(
+                                    "UtilsOCR",
+                                    curImg,
+                                    Wave2ActionHelpers.BuildUtilsOcrOverride(SupportRankRoi, SupportRankExpected));
+                                if (Wave2ActionHelpers.GetBestResult(rankRes) is not null)
+                                    return false;
+                            }
+                        }
                     }
                 }
                 if (!Wave2ActionHelpers.SleepProbe(context, clickTry, OpenRetryScheduleMs))
@@ -413,7 +460,8 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
                 }
                 if (!Wave2ActionHelpers.SleepProbe(context, pollIdx, OpenPollScheduleMs))
                     return false;
-                var (opened, _) = IsTeamModalOpen(context);
+                var (opened, pollLease) = IsTeamModalOpen(context);
+                pollLease.Dispose();
                 if (opened)
                     return true;
             }

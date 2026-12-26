@@ -235,39 +235,12 @@ public static class SupportRuleEngine
         public List<FilterTreeNode> Children { get; } = [];
     }
 
-    private static readonly Dictionary<string, string> SortModeAliases = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["atk"] = "atk",
-        ["hp"] = "hp",
-        ["level"] = "level",
-        ["lv"] = "level",
-        ["skill"] = "skill",
-        ["skl"] = "skill",
-        ["sa_lv"] = "sa_lv",
-        ["s.a.lv"] = "sa_lv",
-        ["sa"] = "sa_lv",
-        ["sal"] = "sa_lv",
-        ["salv"] = "sa_lv",
-        ["s_a_lv"] = "sa_lv",
-        ["ar_lv"] = "ar_lv",
-        ["arlv"] = "ar_lv",
-        ["hp_plus_atk"] = "hp_plus_atk",
-        ["composite"] = "composite",
-        ["weighted"] = "weighted",
-        ["expression"] = "expression"
-    };
-
     private static bool IsNegatedOp(string? op)
         => string.Equals(op, "ne", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(op, "!=", StringComparison.Ordinal);
 
     public static string NormalizeSortMode(string? rawMode)
-    {
-        var text = (rawMode ?? "").Trim().ToLowerInvariant();
-        if (string.IsNullOrEmpty(text))
-            return "atk";
-        return SortModeAliases.TryGetValue(text, out var canonical) ? canonical : text;
-    }
+        => SupportRuleVocabulary.NormalizeSortMode(rawMode);
 
     public static string NormalizeFieldName(string? rawField)
     {
@@ -346,8 +319,8 @@ public static class SupportRuleEngine
         {
             foreach (var el in elemArr)
             {
-                var e = ReadString(el).ToLowerInvariant();
-                if (AllSupportTabSet.Contains(e))
+                var e = SupportRuleVocabulary.NormalizeTabKey(ReadString(el));
+                if (e is not null)
                     searchElements.Add(e);
             }
         }
@@ -1166,7 +1139,7 @@ public static class SupportRuleEngine
             filterRoots = BuildFilterTree(rule.Filters);
 
         CompiledScoreFormula? compiledScore = null;
-        if (rule.Sort.Mode == "expression" && !string.IsNullOrEmpty(rule.Sort.Expression))
+        if (NormalizeSortMode(rule.Sort.Mode) == "expression" && !string.IsNullOrEmpty(rule.Sort.Expression))
         {
             var sc = SupportRuleVm.CompileScoreFormula(rule.Sort.Expression);
             if (sc.IsValid)
@@ -1433,20 +1406,10 @@ public static class SupportRuleEngine
     private static double EffectiveLevel(SupportCandidateCard c) => c.Level != 0 ? c.Level : c.SLevel;
 
     private static string NormalizeElementValue(string? raw)
-    {
-        var s = (raw ?? "").Trim().ToLowerInvariant();
-        return s == "god" ? "default" : s;
-    }
+        => SupportRuleVocabulary.NormalizeElementValue(raw);
 
     private static string? NormalizeTabKey(string? raw)
-    {
-        var s = (raw ?? "").Trim().ToLowerInvariant();
-        if (string.IsNullOrEmpty(s))
-            return null;
-        if (s is "god" or "free")
-            s = "default";
-        return AllSupportTabSet.Contains(s) ? s : null;
-    }
+        => SupportRuleVocabulary.NormalizeTabKey(raw);
 
     private static string? FindCatalogArKey(IReadOnlyDictionary<string, TraverseArEntry>? entries, string key)
     {

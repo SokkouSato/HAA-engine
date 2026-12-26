@@ -238,10 +238,20 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
                 return null;
             }
 
-            var frame = context.CaptureScreen() ?? context.GetCachedImage();
-            var missionRes = frame is not null
-                ? context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(MissionRoi, expected: null, orderBy: "Vertical"))
-                : null;
+            MaaRecognitionDetail? missionRes = null;
+            if (Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var frameLease))
+            {
+                using (frameLease)
+                {
+                    if (frameLease.Frame is not null)
+                    {
+                        missionRes = context.RunRecognition(
+                            "UtilsOCR",
+                            frameLease.Frame,
+                            Wave2ActionHelpers.BuildUtilsOcrOverride(MissionRoi, expected: null, orderBy: "Vertical"));
+                    }
+                }
+            }
             var ocrResults = missionRes?.AllResults.Count > 0
                 ? missionRes.AllResults
                 : (missionRes?.FilteredResults ?? []);
