@@ -9,10 +9,15 @@ namespace Haa.Engine.NativeAgent.Actions;
 /// Wave 2A native parity for Python CloseTeamSelect (src/agent/custom/action/team_select.py).
 /// Closes the team selection modal safely and waits until the underlying back button is visible.
 /// </summary>
-public sealed class CloseTeamSelectAction : IMaaCustomAction
+public sealed class CloseTeamSelectAction : IMaaCustomAction, IMaaCustomHandlerDependencyProvider
 {
     public const string HandlerName = "CloseTeamSelect";
     public string Name => HandlerName;
+
+    public static readonly MaaHandlerDependencyMetadata HandlerDependencies = new(
+        RunRecognitionTargets: ["Global.TeamSelectClose", "Global.GoBackToHomePage"]);
+
+    public MaaHandlerDependencyMetadata Dependencies => HandlerDependencies;
 
     private static readonly int[] ClosePollScheduleMs = [500];
 
@@ -82,10 +87,16 @@ public sealed class CloseTeamSelectAction : IMaaCustomAction
 /// Wave 2A native parity for Python TeamSelect (src/agent/custom/action/team_select.py).
 /// Opens the team modal, scrolls smartly to locate Team N (1..15), selects it, and closes the modal.
 /// </summary>
-public sealed partial class TeamSelectAction : IMaaCustomAction
+public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandlerDependencyProvider
 {
     public const string HandlerName = "TeamSelect";
     public string Name => HandlerName;
+
+    public static readonly MaaHandlerDependencyMetadata HandlerDependencies = new(
+        RunTaskTargets: ["Global.GoBackToHomePage"],
+        RunRecognitionTargets: ["Global.TeamSelectClose"]);
+
+    public MaaHandlerDependencyMetadata Dependencies => HandlerDependencies;
 
     public static readonly MaaRect TeamListRoi = new(45, 185, 220, 480);
     public static readonly MaaRect TeamCloseRoi = new(998, 4, 277, 196);
@@ -152,113 +163,119 @@ public sealed partial class TeamSelectAction : IMaaCustomAction
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(param);
 
-        try
+        if (_timeoutGuard.CheckTimeout(param.NodeName))
         {
+            _timeoutGuard.StopMonitoring(param.NodeName);
+            SafeGoBackHome(context);
+            return false;
+        }
+
+        var teamNum = ParseTeamNumber(param.CustomActionParam);
+        if (teamNum <= 0 || teamNum > 15)
+        {
+            _timeoutGuard.StopMonitoring(param.NodeName);
+            return true;
+        }
+
+        if (!OpenTeamModal(context))
+        {
+            _log?.Invoke($"[TeamSelect] failed to open team modal for Team {teamNum}");
+            SafeGoBackHome(context);
+            return false;
+        }
+
+        const int maxAttempts = 10;
+        var seenWindows = new HashSet<string>(StringComparer.Ordinal);
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            if (context.IsStopping)
+                return false;
             if (_timeoutGuard.CheckTimeout(param.NodeName))
             {
+                _timeoutGuard.StopMonitoring(param.NodeName);
                 SafeGoBackHome(context);
                 return false;
             }
 
-            var teamNum = ParseTeamNumber(param.CustomActionParam);
-            if (teamNum <= 0 || teamNum > 15)
-                return true;
-
-            if (!OpenTeamModal(context))
+            var frame = context.CaptureScreen() ?? context.GetCachedImage();
+            if (frame is null)
             {
-                _log?.Invoke($"[TeamSelect] failed to open team modal for Team {teamNum}");
                 SafeGoBackHome(context);
                 return false;
             }
 
-            const int maxAttempts = 10;
-            var seenWindows = new HashSet<string>(StringComparer.Ordinal);
+            var teamList = context.RunRecognition(
+                "UtilsOCR",
+                frame,
+                Wave2ActionHelpers.BuildUtilsOcrOverride(TeamListRoi, TeamRowExpected));
 
-            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            var visibleNums = new List<int>();
+            MaaOcrItem? targetRow = null;
+
+            foreach (var row in teamList?.FilteredResults ?? [])
             {
-                if (context.IsStopping)
-                    return false;
+                var match = TeamNumberRegex().Match((row.Text ?? "").Trim());
+                if (!match.Success || !int.TryParse(match.Groups[1].Value, out var num))
+                    continue;
 
-                var frame = context.CaptureScreen() ?? context.GetCachedImage();
-                if (frame is null)
+                visibleNums.Add(num);
+                if (num == teamNum)
+                {
+                    targetRow = row;
+                    break;
+                }
+            }
+
+            if (targetRow is not null && Wave2ActionHelpers.IsPositiveRect(targetRow.Box))
+            {
+                var tx = Math.Min(1180, targetRow.Box.X + 1000);
+                var ty = targetRow.Box.Y + Math.Max(10, targetRow.Box.Height / 2);
+                var clickBox = new MaaRect(tx, ty, 60, 30);
+
+                if (!Wave2ActionHelpers.ClickBox(context, clickBox))
                 {
                     SafeGoBackHome(context);
                     return false;
                 }
 
-                var teamList = context.RunRecognition(
-                    "UtilsOCR",
-                    frame,
-                    Wave2ActionHelpers.BuildUtilsOcrOverride(TeamListRoi, TeamRowExpected));
-
-                var visibleNums = new List<int>();
-                MaaOcrItem? targetRow = null;
-
-                foreach (var row in teamList?.FilteredResults ?? [])
+                if (!CloseTeamSelectAction.ExecuteClose(context, param.NodeName, _timeoutGuard))
                 {
-                    var match = TeamNumberRegex().Match((row.Text ?? "").Trim());
-                    if (!match.Success || !int.TryParse(match.Groups[1].Value, out var num))
-                        continue;
-
-                    visibleNums.Add(num);
-                    if (num == teamNum)
-                    {
-                        targetRow = row;
-                        break;
-                    }
-                }
-
-                if (targetRow is not null && Wave2ActionHelpers.IsPositiveRect(targetRow.Box))
-                {
-                    var tx = Math.Min(1180, targetRow.Box.X + 1000);
-                    var ty = targetRow.Box.Y + Math.Max(10, targetRow.Box.Height / 2);
-                    var clickBox = new MaaRect(tx, ty, 60, 30);
-
-                    if (!Wave2ActionHelpers.ClickBox(context, clickBox))
-                    {
-                        SafeGoBackHome(context);
-                        return false;
-                    }
-
-                    if (!CloseTeamSelectAction.ExecuteClose(context, param.NodeName, _timeoutGuard))
-                    {
-                        SafeGoBackHome(context);
-                        return false;
-                    }
-
-                    return true;
-                }
-
-                var sortedUnique = visibleNums.Distinct().OrderBy(n => n).ToList();
-                var windowSig = string.Join(",", sortedUnique);
-                var scrollUp = sortedUnique.Count > 0 && sortedUnique[0] > teamNum;
-
-                if (!string.IsNullOrEmpty(windowSig) && seenWindows.Contains(windowSig) && seenWindows.Count >= 2)
-                    break;
-                if (!string.IsNullOrEmpty(windowSig))
-                    seenWindows.Add(windowSig);
-
-                var begin = scrollUp ? new MaaRect(450, 220, 10, 10) : new MaaRect(450, 560, 10, 10);
-                var end = scrollUp ? new MaaRect(450, 560, 10, 10) : new MaaRect(450, 220, 10, 10);
-
-                context.RunAction(
-                    "UtilsSwipe",
-                    TeamListRoi,
-                    "",
-                    Wave2ActionHelpers.BuildUtilsSwipeOverride(begin, end, includeActionType: true));
-
-                if (!Wave2ActionHelpers.SleepProbe(context, 0, SwipeSettleScheduleMs))
+                    if (_timeoutGuard.CheckTimeout(param.NodeName))
+                        _timeoutGuard.StopMonitoring(param.NodeName);
+                    SafeGoBackHome(context);
                     return false;
+                }
+
+                _timeoutGuard.StopMonitoring(param.NodeName);
+                return true;
             }
 
-            _log?.Invoke($"[TeamSelect] Team {teamNum} not found after {maxAttempts} attempts");
-            SafeGoBackHome(context);
-            return false;
+            var sortedUnique = visibleNums.Distinct().OrderBy(n => n).ToList();
+            var windowSig = string.Join(",", sortedUnique);
+            var scrollUp = sortedUnique.Count > 0 && sortedUnique[0] > teamNum;
+
+            if (!string.IsNullOrEmpty(windowSig) && seenWindows.Contains(windowSig) && seenWindows.Count >= 2)
+                break;
+            if (!string.IsNullOrEmpty(windowSig))
+                seenWindows.Add(windowSig);
+
+            var begin = scrollUp ? new MaaRect(450, 220, 10, 10) : new MaaRect(450, 560, 10, 10);
+            var end = scrollUp ? new MaaRect(450, 560, 10, 10) : new MaaRect(450, 220, 10, 10);
+
+            context.RunAction(
+                "UtilsSwipe",
+                TeamListRoi,
+                "",
+                Wave2ActionHelpers.BuildUtilsSwipeOverride(begin, end, includeActionType: true));
+
+            if (!Wave2ActionHelpers.SleepProbe(context, 0, SwipeSettleScheduleMs))
+                return false;
         }
-        finally
-        {
-            _timeoutGuard.StopMonitoring(param.NodeName);
-        }
+
+        _log?.Invoke($"[TeamSelect] Team {teamNum} not found after {maxAttempts} attempts");
+        SafeGoBackHome(context);
+        return false;
     }
 
     private static (bool Open, MaaBgrFrame? Frame) IsTeamModalOpen(IMaaActionContext context)

@@ -14,6 +14,9 @@ public sealed class Wave2BRecognizerModule : INativeHandlerModule
     public string ModuleId => Id;
     public string Wave => Id;
 
+    public static readonly MaaHandlerDependencyMetadata GroupAvatarInfoDependencies = new(
+        DirectRecognitionHandlers: [TraverseMatchRecognizer.HandlerName]);
+
     public IReadOnlyList<NativeHandlerDescriptor> Handlers { get; } =
     [
         new(GroupAvatarInfoRecognizer.HandlerName, NativeHandlerKind.Recognizer, Id),
@@ -29,21 +32,22 @@ public sealed class Wave2BRecognizerModule : INativeHandlerModule
         ArgumentNullException.ThrowIfNull(context);
 
         Func<AvatarIndexV2?> indexProvider = context.GetAvatarIndex;
-        IMaaCustomRecognizer? recognizer = handlerName switch
+        switch (handlerName)
         {
-            GroupAvatarInfoRecognizer.HandlerName => new GroupAvatarInfoRecognizer(
-                context.WorkspaceRoot,
-                indexProvider),
-            TraverseMatchRecognizer.HandlerName => new TraverseMatchRecognizer(
-                context.WorkspaceRoot,
-                avatarIndexProvider: indexProvider),
-            _ => null
-        };
-
-        if (recognizer is null)
-            return false;
-
-        registry.RegisterRecognition(recognizer);
-        return true;
+            case GroupAvatarInfoRecognizer.HandlerName:
+                registry.RegisterRecognition(
+                    new GroupAvatarInfoRecognizer(context.WorkspaceRoot, indexProvider),
+                    GroupAvatarInfoDependencies);
+                return true;
+            case TraverseMatchRecognizer.HandlerName:
+                registry.RegisterRecognition(
+                    new TraverseMatchRecognizer(
+                        context.WorkspaceRoot,
+                        avatarIndexProvider: indexProvider,
+                        metadataProvider: context.GetTraverseMetadata));
+                return true;
+            default:
+                return false;
+        }
     }
 }

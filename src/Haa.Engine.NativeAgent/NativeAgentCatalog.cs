@@ -1,6 +1,8 @@
 using Haa.Engine.Abstractions;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Recognizers;
+using Haa.Engine.NativeAgent.Rules;
 using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent;
@@ -25,7 +27,8 @@ public sealed class NativeHandlerRegistrationContext(
     Func<DateTimeOffset>? clock = null,
     Action<string>? log = null,
     AvatarIndexV2? avatarIndex = null,
-    string? avatarIndexPath = null)
+    string? avatarIndexPath = null,
+    TraverseMetadataCatalog? traverseMetadata = null)
 {
     private readonly Lazy<AvatarIndexV2?> _lazyAvatarIndex = avatarIndex is not null
         ? new Lazy<AvatarIndexV2?>(avatarIndex)
@@ -35,6 +38,10 @@ public sealed class NativeHandlerRegistrationContext(
             return resolved is not null ? AvatarIndexV2.TryLoad(resolved, out _) : null;
         });
 
+    private readonly Lazy<TraverseMetadataCatalog> _lazyTraverseMetadata = traverseMetadata is not null
+        ? new Lazy<TraverseMetadataCatalog>(traverseMetadata)
+        : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(workspaceRoot));
+
     public string WorkspaceRoot { get; } = workspaceRoot;
     public NativeSessionStore SessionStore { get; } = sessionStore ?? throw new ArgumentNullException(nameof(sessionStore));
     public AtomicStateStore StateStore { get; } = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
@@ -43,6 +50,14 @@ public sealed class NativeHandlerRegistrationContext(
     public Func<DateTimeOffset>? Clock { get; } = clock;
     public Action<string>? Log { get; } = log;
     public AvatarIndexV2? GetAvatarIndex() => _lazyAvatarIndex.Value;
+    public TraverseMetadataCatalog GetTraverseMetadata() => _lazyTraverseMetadata.Value;
+    public BudgetV1Document? GetBudget(string? sessionKey) => SessionStore.GetBudget(sessionKey);
+    public string? GetBudgetFilePath(string? sessionKey) => SessionStore.GetBudgetFilePath(sessionKey);
+    public ScoreCompileResult CompileScoreFormula(string? expression) => SupportRuleVm.CompileScoreFormula(expression);
+    public ScoreEvalResult EvaluateScore(string? expression, in SupportCardStats stats) => SupportRuleVm.EvaluateScore(expression, stats);
+    public FilterCompileResult CompileFilterExpression(string? expression) => SupportRuleVm.CompileFilterExpression(expression);
+    public (bool IsValid, bool Matched, string Error) EvaluateFilter(string? expression, in SupportCardCandidate candidate)
+        => SupportRuleVm.EvaluateFilter(expression, candidate);
 }
 
 /// <summary>
@@ -88,7 +103,7 @@ public sealed class Wave1NativeHandlerModule : INativeHandlerModule
             DungeonFailAction.HandlerName => new DungeonFailAction(),
             InfoShareAction.HandlerName => new InfoShareAction(context.SessionStore),
             MissionLogicAction.HandlerName => new MissionLogicAction(context.SessionStore, context.TimeoutGuard),
-            ResourceRecordAction.HandlerName => new ResourceRecordAction(context.StateStore, context.TinyOcrEngine, context.TimeoutGuard, context.Clock),
+            ResourceRecordAction.HandlerName => new ResourceRecordAction(context.StateStore, context.TinyOcrEngine, context.TimeoutGuard, context.Clock, context.SessionStore),
             _ => null
         };
 

@@ -39,17 +39,20 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
     private readonly ITinyOcrEngine? _tinyOcr;
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly NativeSessionStore? _sessions;
 
     public ResourceRecordAction(
         AtomicStateStore stateStore,
         ITinyOcrEngine? tinyOcr = null,
         NativeTimeoutGuard? timeoutGuard = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        NativeSessionStore? sessions = null)
     {
         _stateStore = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
         _tinyOcr = tinyOcr;
         _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _sessions = sessions;
     }
 
     public bool Run(IMaaActionContext context, MaaActionParam param)
@@ -57,12 +60,13 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(param);
 
-        try
+        if (_timeoutGuard.CheckTimeout(param.NodeName))
         {
-            if (_timeoutGuard.CheckTimeout(param.NodeName))
-                return false;
+            _timeoutGuard.StopMonitoring(param.NodeName);
+            return false;
+        }
 
-            var metric = ResolveMetric(param);
+        var metric = ResolveMetric(param);
             var now = _clock();
 
             int? stone = null;
@@ -147,12 +151,16 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
 
             var update = new HomepageResourceUpdate(stone, rf, coin, apVal, apUpper, dpVal);
             _stateStore.UpdateResources(update, now);
-            return true;
-        }
-        finally
-        {
+            if (apVal.HasValue && apUpper.HasValue && _sessions is not null)
+            {
+                _sessions.Update(context.SessionKey, session =>
+                {
+                    session.RemainingAp = apVal.Value;
+                    session.ApUpperLimit = apUpper.Value;
+                });
+            }
             _timeoutGuard.StopMonitoring(param.NodeName);
-        }
+            return true;
     }
 
     public static HomepageResourceUpdate ReadHomepageWithTinyOcr(

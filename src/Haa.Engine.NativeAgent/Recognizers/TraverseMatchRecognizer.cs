@@ -8,7 +8,16 @@ using Haa.Engine.NativeAgent.Vision;
 namespace Haa.Engine.NativeAgent.Recognizers;
 
 /// <summary>
-/// Read-only index catalog of character, low-star character, and AR template paths
+/// Typed AR metadata entry parsed from assets/index/ar.json preserving both template path
+/// and effect tags required by SupportRuleVm (areff) evaluation.
+/// </summary>
+public sealed record TraverseArEntry(
+    string Name,
+    string Path,
+    IReadOnlyList<string> Effects);
+
+/// <summary>
+/// Read-only index catalog of character, low-star character, and AR template paths + effects
 /// loaded lazily from assets/index/{characters,characters_lowstar,ar}.json.
 /// </summary>
 public sealed class TraverseMetadataCatalog
@@ -16,21 +25,40 @@ public sealed class TraverseMetadataCatalog
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> CharacterPaths { get; }
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> LowstarPaths { get; }
     public IReadOnlyDictionary<string, string> ArPaths { get; }
+    public IReadOnlyDictionary<string, TraverseArEntry> ArEntries { get; }
 
     public TraverseMetadataCatalog(
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> characterPaths,
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> lowstarPaths,
-        IReadOnlyDictionary<string, string> arPaths)
+        IReadOnlyDictionary<string, string> arPaths,
+        IReadOnlyDictionary<string, TraverseArEntry>? arEntries = null)
     {
         CharacterPaths = characterPaths;
         LowstarPaths = lowstarPaths;
         ArPaths = arPaths;
+        if (arEntries is not null)
+        {
+            ArEntries = arEntries;
+        }
+        else
+        {
+            var built = new Dictionary<string, TraverseArEntry>(arPaths.Count, StringComparer.Ordinal);
+            foreach (var (name, path) in arPaths)
+                built[name] = new TraverseArEntry(name, path, []);
+            ArEntries = built;
+        }
     }
+
+    public IReadOnlyList<string> GetArEffects(string? arName)
+        => !string.IsNullOrWhiteSpace(arName) && ArEntries.TryGetValue(arName.Trim(), out var entry)
+            ? entry.Effects
+            : [];
 
     public static TraverseMetadataCatalog Empty { get; } = new(
         new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal),
         new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal),
-        new Dictionary<string, string>(StringComparer.Ordinal));
+        new Dictionary<string, string>(StringComparer.Ordinal),
+        new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal));
 
     public static TraverseMetadataCatalog LoadFromWorkspace(string? workspaceRoot)
     {
@@ -40,8 +68,8 @@ public sealed class TraverseMetadataCatalog
 
         var chars = ParseNestedPathMap(Path.Combine(indexDir, "characters.json"));
         var lowstar = ParseNestedPathMap(Path.Combine(indexDir, "characters_lowstar.json"));
-        var ars = ParseFlatPathMap(Path.Combine(indexDir, "ar.json"));
-        return new TraverseMetadataCatalog(chars, lowstar, ars);
+        var (arPaths, arEntries) = ParseArIndex(Path.Combine(indexDir, "ar.json"));
+        return new TraverseMetadataCatalog(chars, lowstar, arPaths, arEntries);
     }
 
     public static string? ResolveIndexDirectory(string? workspaceRoot)
@@ -108,27 +136,35 @@ public sealed class TraverseMetadataCatalog
         return result;
     }
 
-    private static Dictionary<string, string> ParseFlatPathMap(string filePath)
+    private static (Dictionary<string, string> Paths, Dictionary<string, TraverseArEntry> Entries) ParseArIndex(string filePath)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var paths = new Dictionary<string, string>(StringComparer.Ordinal);
+        var entries = new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal);
         if (!File.Exists(filePath))
-            return result;
+            return (paths, entries);
 
         try
         {
             if (JsonNode.Parse(File.ReadAllText(filePath)) is not JsonObject root)
-                return result;
+                return (paths, entries);
 
             foreach (var (key, node) in root)
             {
-                if (node is JsonObject obj &&
-                    obj["path"] is JsonValue pv &&
-                    pv.GetValueKind() == JsonValueKind.String)
+                if (node is not JsonObject obj)
+                    continue;
+
+                var pathStr = "";
+                if (obj["path"] is JsonValue pv && pv.GetValueKind() == JsonValueKind.String)
                 {
-                    var pathStr = pv.GetValue<string>().Trim().Trim('"').Trim('\'');
-                    if (!string.IsNullOrEmpty(pathStr))
-                        result[key] = pathStr;
+                    pathStr = pv.GetValue<string>().Trim().Trim('"').Trim('\'');
                 }
+
+                var effects = ParseEffectList(obj["effect"]);
+                if (!string.IsNullOrEmpty(pathStr))
+                    paths[key] = pathStr;
+
+                if (!string.IsNullOrEmpty(pathStr) || effects.Count > 0)
+                    entries[key] = new TraverseArEntry(key, pathStr, effects);
             }
         }
         catch
@@ -136,7 +172,48 @@ public sealed class TraverseMetadataCatalog
             // Ignore malformed metadata JSON.
         }
 
-        return result;
+        return (paths, entries);
+    }
+
+    private static IReadOnlyList<string> ParseEffectList(JsonNode? node)
+    {
+        if (node is null)
+            return [];
+
+        if (node is JsonObject obj)
+        {
+            var list = new List<string>(obj.Count);
+            foreach (var (k, _) in obj)
+            {
+                var low = k.Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(low) && !list.Contains(low, StringComparer.Ordinal))
+                    list.Add(low);
+            }
+            return list;
+        }
+
+        if (node is JsonValue sv && sv.GetValueKind() == JsonValueKind.String)
+        {
+            var single = sv.GetValue<string>().Trim().ToLowerInvariant();
+            return string.IsNullOrEmpty(single) ? [] : [single];
+        }
+
+        if (node is JsonArray arr)
+        {
+            var list = new List<string>(arr.Count);
+            foreach (var item in arr)
+            {
+                if (item is JsonValue iv && iv.GetValueKind() == JsonValueKind.String)
+                {
+                    var text = iv.GetValue<string>().Trim().ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(text) && !list.Contains(text, StringComparer.Ordinal))
+                        list.Add(text);
+                }
+            }
+            return list;
+        }
+
+        return [];
     }
 }
 
@@ -186,13 +263,16 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
         Func<AvatarIndexV2?>? avatarIndexProvider = null,
         string? imageBaseDir = null,
         Func<string, IReadOnlyList<string>>? templateEnumerator = null,
-        Func<string, bool>? pathExistsOverride = null)
+        Func<string, bool>? pathExistsOverride = null,
+        Func<TraverseMetadataCatalog>? metadataProvider = null)
     {
         _workspaceRoot = workspaceRoot ?? "";
         _explicitImageBaseDir = imageBaseDir;
         _metadata = metadata is not null
             ? new Lazy<TraverseMetadataCatalog>(metadata)
-            : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(_workspaceRoot));
+            : metadataProvider is not null
+                ? new Lazy<TraverseMetadataCatalog>(metadataProvider)
+                : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(_workspaceRoot));
         _avatarIndex = avatarIndexProvider is not null
             ? new Lazy<AvatarIndexV2?>(avatarIndexProvider)
             : new Lazy<AvatarIndexV2?>(() =>

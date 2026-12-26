@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -66,6 +67,29 @@ public sealed class NativeSessionState
         CurrentQuestName = "";
         ShowSupport = false;
     }
+
+    public NativeSessionState Clone() => new()
+    {
+        IsFirstRun = IsFirstRun,
+        CombatSet = CombatSet,
+        SelectSupportFast = SelectSupportFast,
+        AutoCombatMode = AutoCombatMode,
+        CurrentLang = CurrentLang,
+        CurrentQuestName = CurrentQuestName,
+        ShowSupport = ShowSupport,
+        Counter = Counter,
+        CompletedRuns = CompletedRuns,
+        StageApCost = StageApCost,
+        ConsumedAp = ConsumedAp,
+        RemainingAp = RemainingAp,
+        ApUpperLimit = ApUpperLimit,
+        LastLootSummary = LastLootSummary,
+        LastLootRunIndex = LastLootRunIndex,
+        ChallengeGoalMode = ChallengeGoalMode,
+        ChallengeGoalValue = ChallengeGoalValue,
+        LeaderPos = [.. LeaderPos],
+        DrinkTimes = new Dictionary<string, int>(DrinkTimes, StringComparer.Ordinal)
+    };
 
     public JsonObject ToJsonObject()
     {
@@ -186,36 +210,122 @@ public sealed class NativeSessionState
 }
 
 /// <summary>
-/// Thread-safe session state store isolated by IMaaActionContext.SessionKey (run intentId)
-/// with optional run-scoped atomic JSON file backing for cross-process coexistence with Python AgentServer.
+/// Thread-safe, cross-process synchronized session state store isolated by IMaaActionContext.SessionKey
+/// (run intentId) with optional run-scoped atomic JSON file backing, exclusive per-session lock files,
+/// fail-closed JSON validation, transactional read/update operations, and run-scoped budget.v1 binding.
 /// </summary>
 public sealed class NativeSessionStore : IMaaRunSessionLifecycle
 {
-    private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
-    private const int MaxIoAttempts = 5;
-    private const int IoRetryDelayMs = 15;
+    public static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DefaultInitialRetryDelay = TimeSpan.FromMilliseconds(10);
+    public static readonly TimeSpan DefaultMaxRetryDelay = TimeSpan.FromMilliseconds(100);
+    public const int DefaultMaxIoRetries = 6;
 
-    private readonly object _fileIoLock = new();
+    private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly TimeSpan _lockTimeout;
+    private readonly int _maxIoRetries;
+    private readonly TimeSpan _initialRetryDelay;
+    private readonly TimeSpan _maxRetryDelay;
+    private readonly Action<string>? _log;
+
+    private readonly object _singleSessionLock = new();
+    private readonly ConcurrentDictionary<string, object> _sessionLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, NativeSessionState> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionFilePaths = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, BudgetV1Document> _sessionBudgets = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _sessionBudgetFilePaths = new(StringComparer.Ordinal);
     private readonly NativeSessionState _singleSession = new();
+    private BudgetV1Document? _singleBudget;
+    private string? _singleBudgetFilePath;
+
+    public NativeSessionStore()
+        : this(DefaultLockTimeout, DefaultMaxIoRetries, DefaultInitialRetryDelay, log: null)
+    {
+    }
+
+    public NativeSessionStore(
+        TimeSpan lockTimeout,
+        int maxIoRetries = DefaultMaxIoRetries,
+        TimeSpan? initialRetryDelay = null,
+        Action<string>? log = null)
+    {
+        if (lockTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(lockTimeout), "Lock timeout must be non-negative.");
+        if (maxIoRetries < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxIoRetries), "Max I/O retries must be non-negative.");
+
+        var delay = initialRetryDelay ?? DefaultInitialRetryDelay;
+        if (delay <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(initialRetryDelay), "Initial retry delay must be positive.");
+
+        _lockTimeout = lockTimeout;
+        _maxIoRetries = maxIoRetries;
+        _initialRetryDelay = delay;
+        _maxRetryDelay = delay > DefaultMaxRetryDelay ? delay : DefaultMaxRetryDelay;
+        _log = log;
+    }
 
     public bool SingleSessionMode { get; set; }
     public bool DefaultIsFirstRun { get; set; }
     public int ActiveSessionCount => _sessions.Count;
 
-    public void BeginRun(string sessionKey, string sessionStateFilePath)
+    public static string GetLockFilePath(string sessionStateFilePath)
     {
+        if (string.IsNullOrWhiteSpace(sessionStateFilePath))
+            throw new ArgumentException("Session state file path is required.", nameof(sessionStateFilePath));
+        return Path.GetFullPath(sessionStateFilePath) + ".lock";
+    }
+
+    public void BeginRun(string sessionKey, string sessionStateFilePath)
+        => BeginRun(sessionKey, sessionStateFilePath, budget: null, budgetFilePath: null);
+
+    public void BeginRun(
+        string sessionKey,
+        string sessionStateFilePath,
+        BudgetV1Document? budget,
+        string? budgetFilePath = null)
+    {
+        if (budget is not null && budget.AllowPremium)
+            throw new InvalidOperationException("allowPremium=true is permanently forbidden by budget.v1 safety policy.");
+
         if (string.IsNullOrWhiteSpace(sessionKey) || string.IsNullOrWhiteSpace(sessionStateFilePath))
             return;
 
         var key = sessionKey.Trim();
         var fullPath = Path.GetFullPath(sessionStateFilePath);
-        _sessionFilePaths[key] = fullPath;
+        var sessionLock = GetSessionLock(key);
 
-        var fresh = new NativeSessionState { IsFirstRun = DefaultIsFirstRun };
-        _sessions[key] = fresh;
-        PersistAtomic(fullPath, fresh);
+        lock (sessionLock)
+        {
+            _sessionFilePaths[key] = fullPath;
+
+            if (budget is not null)
+                _sessionBudgets[key] = budget;
+            else
+                _sessionBudgets.TryRemove(key, out _);
+
+            if (!string.IsNullOrWhiteSpace(budgetFilePath))
+                _sessionBudgetFilePaths[key] = Path.GetFullPath(budgetFilePath);
+            else
+                _sessionBudgetFilePaths.TryRemove(key, out _);
+
+            if (SingleSessionMode)
+            {
+                lock (_singleSessionLock)
+                {
+                    _singleBudget = budget;
+                    _singleBudgetFilePath = string.IsNullOrWhiteSpace(budgetFilePath) ? null : Path.GetFullPath(budgetFilePath);
+                }
+            }
+
+            var fresh = new NativeSessionState { IsFirstRun = DefaultIsFirstRun };
+            _sessions[key] = fresh;
+
+            using var crossProcessLock = AcquireCrossProcessLock(fullPath);
+            PersistAtomicUnsafe(fullPath, fresh);
+        }
     }
 
     public void EndRun(string sessionKey)
@@ -224,12 +334,21 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
             return;
 
         var key = sessionKey.Trim();
-        ClearSession(key);
+        var sessionLock = GetSessionLock(key);
 
-        if (_sessionFilePaths.TryRemove(key, out var path) && !string.IsNullOrWhiteSpace(path))
+        lock (sessionLock)
         {
-            TryDeleteFile(path);
+            ClearSessionUnsafe(key);
+
+            if (_sessionFilePaths.TryRemove(key, out var path) && !string.IsNullOrWhiteSpace(path))
+            {
+                // Keep lock file on disk across releases to avoid POSIX unlink-inode lock races;
+                // remove only the session state JSON file on run completion.
+                TryDeleteFile(path);
+            }
         }
+
+        _sessionLocks.TryRemove(key, out _);
     }
 
     public string? GetSessionFilePath(string? sessionKey)
@@ -237,18 +356,113 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
             ? path
             : null;
 
+    public BudgetV1Document? GetBudget(string? sessionKey)
+    {
+        if (SingleSessionMode || string.IsNullOrWhiteSpace(sessionKey))
+        {
+            lock (_singleSessionLock)
+                return _singleBudget;
+        }
+        return _sessionBudgets.TryGetValue(sessionKey.Trim(), out var budget) ? budget : null;
+    }
+
+    public bool TryGetBudget(string? sessionKey, out BudgetV1Document? budget)
+    {
+        budget = GetBudget(sessionKey);
+        return budget is not null;
+    }
+
+    public string? GetBudgetFilePath(string? sessionKey)
+    {
+        if (SingleSessionMode || string.IsNullOrWhiteSpace(sessionKey))
+        {
+            lock (_singleSessionLock)
+                return _singleBudgetFilePath;
+        }
+        return _sessionBudgetFilePaths.TryGetValue(sessionKey.Trim(), out var path) ? path : null;
+    }
+
+    public T Read<T>(string? sessionKey, Func<NativeSessionState, T> reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+
+        if (SingleSessionMode || string.IsNullOrWhiteSpace(sessionKey))
+        {
+            lock (_singleSessionLock)
+                return reader(_singleSession);
+        }
+
+        var key = sessionKey.Trim();
+        var sessionLock = GetSessionLock(key);
+        lock (sessionLock)
+        {
+            var state = _sessions.GetOrAdd(key, _ => new NativeSessionState { IsFirstRun = DefaultIsFirstRun });
+            if (_sessionFilePaths.TryGetValue(key, out var path))
+            {
+                using var crossProcessLock = AcquireCrossProcessLock(path);
+                LoadFromFileUnsafe(path, state);
+            }
+            return reader(state);
+        }
+    }
+
+    public NativeSessionState GetSnapshot(string? sessionKey)
+        => Read(sessionKey, static s => s.Clone());
+
+    public void Update(string? sessionKey, Action<NativeSessionState> mutator)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+        Update(sessionKey, state =>
+        {
+            mutator(state);
+            return 0;
+        });
+    }
+
+    public T Update<T>(string? sessionKey, Func<NativeSessionState, T> mutator)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+
+        if (SingleSessionMode || string.IsNullOrWhiteSpace(sessionKey))
+        {
+            lock (_singleSessionLock)
+                return mutator(_singleSession);
+        }
+
+        var key = sessionKey.Trim();
+        var sessionLock = GetSessionLock(key);
+        lock (sessionLock)
+        {
+            var state = _sessions.GetOrAdd(key, _ => new NativeSessionState { IsFirstRun = DefaultIsFirstRun });
+            if (_sessionFilePaths.TryGetValue(key, out var path))
+            {
+                using var crossProcessLock = AcquireCrossProcessLock(path);
+                LoadFromFileUnsafe(path, state);
+                var result = mutator(state);
+                PersistAtomicUnsafe(path, state);
+                return result;
+            }
+            return mutator(state);
+        }
+    }
+
     public NativeSessionState GetOrCreate(string? sessionKey)
     {
         if (SingleSessionMode || string.IsNullOrWhiteSpace(sessionKey))
             return _singleSession;
 
         var key = sessionKey.Trim();
-        var state = _sessions.GetOrAdd(key, _ => new NativeSessionState { IsFirstRun = DefaultIsFirstRun });
-        if (_sessionFilePaths.TryGetValue(key, out var path))
+        var sessionLock = GetSessionLock(key);
+        lock (sessionLock)
         {
-            TryLoadFromFile(path, state);
+            var state = _sessions.GetOrAdd(key, _ => new NativeSessionState { IsFirstRun = DefaultIsFirstRun });
+            if (_sessionFilePaths.TryGetValue(key, out var path))
+            {
+                using var crossProcessLock = AcquireCrossProcessLock(path);
+                LoadFromFileUnsafe(path, state);
+            }
+            return state;
         }
-        return state;
     }
 
     public void Save(string? sessionKey)
@@ -257,10 +471,15 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
             return;
 
         var key = sessionKey.Trim();
-        if (_sessionFilePaths.TryGetValue(key, out var path) &&
-            _sessions.TryGetValue(key, out var state))
+        var sessionLock = GetSessionLock(key);
+        lock (sessionLock)
         {
-            PersistAtomic(path, state);
+            if (_sessionFilePaths.TryGetValue(key, out var path) &&
+                _sessions.TryGetValue(key, out var state))
+            {
+                using var crossProcessLock = AcquireCrossProcessLock(path);
+                PersistAtomicUnsafe(path, state);
+            }
         }
     }
 
@@ -275,11 +494,56 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
     {
         if (SingleSessionMode || string.IsNullOrWhiteSpace(sessionKey))
         {
-            _singleSession.ResetAll();
+            lock (_singleSessionLock)
+            {
+                _singleSession.ResetAll();
+                _singleBudget = null;
+                _singleBudgetFilePath = null;
+            }
             return false;
         }
+
         var key = sessionKey.Trim();
-        if (_sessions.TryRemove(key, out var state))
+        var sessionLock = GetSessionLock(key);
+        lock (sessionLock)
+        {
+            return ClearSessionUnsafe(key);
+        }
+    }
+
+    public int ClearAll()
+    {
+        var count = _sessions.Count;
+        foreach (var kv in _sessions)
+        {
+            var sessionLock = GetSessionLock(kv.Key);
+            lock (sessionLock)
+                kv.Value.ResetAll();
+        }
+        _sessions.Clear();
+        _sessionBudgets.Clear();
+        _sessionBudgetFilePaths.Clear();
+        foreach (var kv in _sessionFilePaths)
+            TryDeleteFile(kv.Value);
+        _sessionFilePaths.Clear();
+        _sessionLocks.Clear();
+        lock (_singleSessionLock)
+        {
+            _singleSession.ResetAll();
+            _singleBudget = null;
+            _singleBudgetFilePath = null;
+        }
+        return count;
+    }
+
+    private object GetSessionLock(string normalizedKey)
+        => _sessionLocks.GetOrAdd(normalizedKey, static _ => new object());
+
+    private bool ClearSessionUnsafe(string normalizedKey)
+    {
+        _sessionBudgets.TryRemove(normalizedKey, out _);
+        _sessionBudgetFilePaths.TryRemove(normalizedKey, out _);
+        if (_sessions.TryRemove(normalizedKey, out var state))
         {
             state.ResetAll();
             return true;
@@ -287,113 +551,202 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
         return false;
     }
 
-    public int ClearAll()
+    private FileStream AcquireCrossProcessLock(string sessionFilePath)
     {
-        var count = _sessions.Count;
-        foreach (var kv in _sessions)
-            kv.Value.ResetAll();
-        _sessions.Clear();
-        foreach (var kv in _sessionFilePaths)
-            TryDeleteFile(kv.Value);
-        _sessionFilePaths.Clear();
-        _singleSession.ResetAll();
-        return count;
+        var lockFilePath = GetLockFilePath(sessionFilePath);
+        var dir = Path.GetDirectoryName(lockFilePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+
+        var sw = Stopwatch.StartNew();
+        var delayMs = _initialRetryDelay.TotalMilliseconds;
+        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
+        Exception? lastError = null;
+
+        while (true)
+        {
+            try
+            {
+                // Keep lock file on disk across releases to avoid POSIX unlink-inode lock races.
+                return new FileStream(
+                    lockFilePath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+
+            var remaining = _lockTimeout - sw.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                var msg = $"Timed out after {_lockTimeout.TotalMilliseconds:F0}ms acquiring cross-process session lock '{lockFilePath}'.";
+                _log?.Invoke($"[NativeSessionStore] {msg}");
+                throw new IOException(msg, lastError);
+            }
+
+            var sleepMs = Math.Min(delayMs, remaining.TotalMilliseconds);
+            if (sleepMs > 0)
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(sleepMs)));
+
+            delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+        }
     }
 
-    private void TryLoadFromFile(string filePath, NativeSessionState target)
+    private void LoadFromFileUnsafe(string filePath, NativeSessionState target)
     {
-        lock (_fileIoLock)
-        {
-            if (!File.Exists(filePath))
-                return;
+        if (!File.Exists(filePath))
+            return;
 
-            for (var attempt = 0; attempt < MaxIoAttempts; attempt++)
+        var delayMs = _initialRetryDelay.TotalMilliseconds;
+        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
+
+        for (var attempt = 0; ; attempt++)
+        {
+            try
             {
+                string raw;
+                using (var fs = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                {
+                    raw = sr.ReadToEnd();
+                }
+
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    throw new InvalidDataException(
+                        $"Session state file '{filePath}' is empty; refusing to silently fall back.");
+                }
+
+                JsonNode? parsed;
                 try
                 {
-                    using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    using var sr = new StreamReader(fs, Encoding.UTF8);
-                    var raw = sr.ReadToEnd();
-                    if (string.IsNullOrWhiteSpace(raw))
-                        return;
+                    parsed = JsonNode.Parse(raw);
+                }
+                catch (JsonException ex)
+                {
+                    throw new InvalidDataException(
+                        $"Session state file '{filePath}' contains malformed JSON; refusing to silently fall back.",
+                        ex);
+                }
 
-                    if (JsonNode.Parse(raw) is JsonObject obj)
-                        target.ApplyFromJsonObject(obj);
-                    return;
-                }
-                catch (FileNotFoundException)
+                if (parsed is not JsonObject obj)
                 {
-                    return;
+                    throw new InvalidDataException(
+                        $"Session state file '{filePath}' root is not a JSON object; refusing to silently fall back.");
                 }
-                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < MaxIoAttempts)
-                {
-                    Thread.Sleep(IoRetryDelayMs);
-                }
-                catch
-                {
-                    return;
-                }
+
+                target.ApplyFromJsonObject(obj);
+                return;
+            }
+            catch (FileNotFoundException)
+            {
+                return;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return;
+            }
+            catch (Exception ex) when (IsRetryableReadException(ex) && attempt < _maxIoRetries)
+            {
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[NativeSessionStore] Failed to load session state '{filePath}': {ex.Message}");
+                throw;
             }
         }
     }
 
-    private void PersistAtomic(string filePath, NativeSessionState state)
+    private void PersistAtomicUnsafe(string filePath, NativeSessionState state)
     {
-        lock (_fileIoLock)
+        var dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+
+        var json = state.ToJsonObject().ToJsonString(WriteOptions);
+        var bytes = Utf8NoBom.GetBytes(json);
+        var delayMs = _initialRetryDelay.TotalMilliseconds;
+        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
+
+        for (var attempt = 0; ; attempt++)
         {
-            var dir = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrWhiteSpace(dir))
-                Directory.CreateDirectory(dir);
-
-            var json = state.ToJsonObject().ToJsonString(WriteOptions);
-            var bytes = new UTF8Encoding(false).GetBytes(json);
-
-            for (var attempt = 0; attempt < MaxIoAttempts; attempt++)
+            var tmpPath = Path.Combine(dir ?? ".", $".session.{Guid.NewGuid():N}.tmp");
+            try
             {
-                var tmpPath = Path.Combine(dir ?? ".", $".session.{Guid.NewGuid():N}.tmp");
-                try
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
                 {
-                    using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-                    {
-                        fs.Write(bytes, 0, bytes.Length);
-                        fs.Flush(flushToDisk: true);
-                    }
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(flushToDisk: true);
+                }
 
-                    if (File.Exists(filePath))
+                if (File.Exists(filePath))
+                {
+                    try
                     {
-                        try
-                        {
-                            File.Replace(tmpPath, filePath, destinationBackupFileName: null, ignoreMetadataErrors: true);
-                        }
-                        catch (PlatformNotSupportedException)
-                        {
-                            File.Move(tmpPath, filePath, overwrite: true);
-                        }
+                        File.Replace(tmpPath, filePath, destinationBackupFileName: null, ignoreMetadataErrors: true);
                     }
-                    else
+                    catch (PlatformNotSupportedException)
                     {
                         File.Move(tmpPath, filePath, overwrite: true);
                     }
-                    return;
-                }
-                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < MaxIoAttempts)
-                {
-                    Thread.Sleep(IoRetryDelayMs);
-                }
-                finally
-                {
-                    if (File.Exists(tmpPath))
+                    catch (FileNotFoundException) when (File.Exists(tmpPath) && !File.Exists(filePath))
                     {
-                        try { File.Delete(tmpPath); } catch { }
+                        File.Move(tmpPath, filePath, overwrite: true);
                     }
+                }
+                else
+                {
+                    File.Move(tmpPath, filePath, overwrite: true);
+                }
+                return;
+            }
+            catch (Exception ex) when (IsRetryableWriteException(ex) && attempt < _maxIoRetries)
+            {
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[NativeSessionStore] Failed to persist session state '{filePath}': {ex.Message}");
+                throw;
+            }
+            finally
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try { File.Delete(tmpPath); } catch { }
                 }
             }
         }
     }
 
-    private static void TryDeleteFile(string path)
+    private static bool IsRetryableReadException(Exception ex)
+        => ex is IOException
+           or UnauthorizedAccessException
+           or InvalidDataException;
+
+    private static bool IsRetryableWriteException(Exception ex)
+        => (ex is IOException && ex is not DirectoryNotFoundException && ex is not FileNotFoundException)
+           || ex is UnauthorizedAccessException;
+
+    private void TryDeleteFile(string path)
     {
-        for (var attempt = 0; attempt < MaxIoAttempts; attempt++)
+        var delayMs = _initialRetryDelay.TotalMilliseconds;
+        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
+        for (var attempt = 0; attempt <= _maxIoRetries; attempt++)
         {
             try
             {
@@ -401,12 +754,14 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
                     File.Delete(path);
                 return;
             }
-            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < MaxIoAttempts)
+            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < _maxIoRetries)
             {
-                Thread.Sleep(IoRetryDelayMs);
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
             }
-            catch
+            catch (Exception ex)
             {
+                _log?.Invoke($"[NativeSessionStore] Failed to delete session state '{path}': {ex.Message}");
                 return;
             }
         }

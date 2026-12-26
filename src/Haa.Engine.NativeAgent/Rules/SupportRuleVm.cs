@@ -413,44 +413,51 @@ public sealed class CompiledFilterExpression
 
     private static bool MatchStringRegex(StringFieldSlot field, in SupportCardCandidate cand, Regex rx)
     {
-        switch (field)
+        try
         {
-            case StringFieldSlot.Character:
+            switch (field)
             {
-                var c = (cand.Character ?? "").Trim();
-                return c.Length > 0 && rx.IsMatch(c);
-            }
-            case StringFieldSlot.Element:
-            {
-                var e = NormalizeElement(cand.Element);
-                return e.Length > 0 && rx.IsMatch(e);
-            }
-            case StringFieldSlot.Ar:
-            {
-                var list = cand.ArNames;
-                if (list is null) return false;
-                for (var i = 0; i < list.Count; i++)
+                case StringFieldSlot.Character:
                 {
-                    var v = list[i];
-                    if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
-                        return true;
+                    var c = (cand.Character ?? "").Trim();
+                    return c.Length > 0 && rx.IsMatch(c);
                 }
-                return false;
-            }
-            case StringFieldSlot.ArEffect:
-            {
-                var list = cand.ArEffects;
-                if (list is null) return false;
-                for (var i = 0; i < list.Count; i++)
+                case StringFieldSlot.Element:
                 {
-                    var v = list[i];
-                    if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
-                        return true;
+                    var e = NormalizeElement(cand.Element);
+                    return e.Length > 0 && rx.IsMatch(e);
                 }
-                return false;
+                case StringFieldSlot.Ar:
+                {
+                    var list = cand.ArNames;
+                    if (list is null) return false;
+                    for (var i = 0; i < list.Count; i++)
+                    {
+                        var v = list[i];
+                        if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
+                            return true;
+                    }
+                    return false;
+                }
+                case StringFieldSlot.ArEffect:
+                {
+                    var list = cand.ArEffects;
+                    if (list is null) return false;
+                    for (var i = 0; i < list.Count; i++)
+                    {
+                        var v = list[i];
+                        if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
+                            return true;
+                    }
+                    return false;
+                }
+                default:
+                    return false;
             }
-            default:
-                return false;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
         }
     }
 
@@ -601,7 +608,14 @@ public static class SupportRuleVm
         var compiled = CompileFilterExpression(expression);
         if (!compiled.IsValid || compiled.Program is null)
             return (false, false, compiled.Error);
-        return (true, compiled.Program.Evaluate(candidate), "");
+        try
+        {
+            return (true, compiled.Program.Evaluate(candidate), "");
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return (true, false, "");
+        }
     }
 
     private sealed class ScoreCompiler
@@ -964,16 +978,35 @@ public static class SupportRuleVm
                 list.Add(new FilterTok(FilterTokKind.String, sb.ToString()));
                 continue;
             }
-            if (char.IsDigit(ch))
+            if (char.IsDigit(ch) || ch == '.' || ch == '-')
             {
                 var start = i;
-                var hasDot = false;
-                while (i < s.Length && (char.IsDigit(s[i]) || (s[i] == '.' && !hasDot)))
-                {
-                    if (s[i] == '.') hasDot = true;
+                if (ch == '-')
                     i++;
+                var hasDot = false;
+                var hasDigit = false;
+                while (i < s.Length)
+                {
+                    var cur = s[i];
+                    if (char.IsDigit(cur))
+                    {
+                        hasDigit = true;
+                        i++;
+                    }
+                    else if (cur == '.' && !hasDot)
+                    {
+                        hasDot = true;
+                        i++;
+                    }
+                    else
+                    {
+                        break;
+                    }
                 }
-                list.Add(new FilterTok(FilterTokKind.Number, s[start..i]));
+                var tokenText = s[start..i];
+                if (!hasDigit)
+                    throw new FormatException($"Invalid numeric literal: '{tokenText}'");
+                list.Add(new FilterTok(FilterTokKind.Number, tokenText));
                 continue;
             }
             if (char.IsLetter(ch) || ch == '_')

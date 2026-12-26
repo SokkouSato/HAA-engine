@@ -176,6 +176,8 @@ public sealed class MaaCustomHandlerRegistry
     private readonly object _lock = new();
     private readonly Dictionary<string, IMaaCustomAction> _actions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IMaaCustomRecognizer> _recognizers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MaaHandlerDependencyMetadata> _actionDependencies = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MaaHandlerDependencyMetadata> _recognitionDependencies = new(StringComparer.Ordinal);
 
     public int Count
     {
@@ -218,22 +220,56 @@ public sealed class MaaCustomHandlerRegistry
         }
     }
 
-    public void RegisterAction(IMaaCustomAction action)
+    public void RegisterAction(IMaaCustomAction action, MaaHandlerDependencyMetadata? dependencies = null)
     {
         ArgumentNullException.ThrowIfNull(action);
         if (string.IsNullOrWhiteSpace(action.Name))
             throw new ArgumentException("Custom action name must be non-empty.", nameof(action));
+        var name = action.Name.Trim();
+        var effectiveDeps = dependencies ?? (action is IMaaCustomHandlerDependencyProvider provider ? provider.Dependencies : null);
         lock (_lock)
-            _actions[action.Name.Trim()] = action;
+        {
+            _actions[name] = action;
+            if (effectiveDeps is not null)
+                _actionDependencies[name] = effectiveDeps;
+            else
+                _actionDependencies.Remove(name);
+        }
     }
 
-    public void RegisterRecognition(IMaaCustomRecognizer recognizer)
+    public void RegisterRecognition(IMaaCustomRecognizer recognizer, MaaHandlerDependencyMetadata? dependencies = null)
     {
         ArgumentNullException.ThrowIfNull(recognizer);
         if (string.IsNullOrWhiteSpace(recognizer.Name))
             throw new ArgumentException("Custom recognizer name must be non-empty.", nameof(recognizer));
+        var name = recognizer.Name.Trim();
+        var effectiveDeps = dependencies ?? (recognizer is IMaaCustomHandlerDependencyProvider provider ? provider.Dependencies : null);
         lock (_lock)
-            _recognizers[recognizer.Name.Trim()] = recognizer;
+        {
+            _recognizers[name] = recognizer;
+            if (effectiveDeps is not null)
+                _recognitionDependencies[name] = effectiveDeps;
+            else
+                _recognitionDependencies.Remove(name);
+        }
+    }
+
+    public void RegisterActionDependencies(string name, MaaHandlerDependencyMetadata dependencies)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Custom action name must be non-empty.", nameof(name));
+        ArgumentNullException.ThrowIfNull(dependencies);
+        lock (_lock)
+            _actionDependencies[name.Trim()] = dependencies;
+    }
+
+    public void RegisterRecognitionDependencies(string name, MaaHandlerDependencyMetadata dependencies)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Custom recognizer name must be non-empty.", nameof(name));
+        ArgumentNullException.ThrowIfNull(dependencies);
+        lock (_lock)
+            _recognitionDependencies[name.Trim()] = dependencies;
     }
 
     public bool TryGetAction(string name, out IMaaCustomAction? action)
@@ -248,16 +284,34 @@ public sealed class MaaCustomHandlerRegistry
             return _recognizers.TryGetValue(name, out recognizer);
     }
 
+    public bool TryGetActionDependencies(string name, out MaaHandlerDependencyMetadata? dependencies)
+    {
+        lock (_lock)
+            return _actionDependencies.TryGetValue(name, out dependencies);
+    }
+
+    public bool TryGetRecognitionDependencies(string name, out MaaHandlerDependencyMetadata? dependencies)
+    {
+        lock (_lock)
+            return _recognitionDependencies.TryGetValue(name, out dependencies);
+    }
+
     public bool UnregisterAction(string name)
     {
         lock (_lock)
+        {
+            _actionDependencies.Remove(name);
             return _actions.Remove(name);
+        }
     }
 
     public bool UnregisterRecognition(string name)
     {
         lock (_lock)
+        {
+            _recognitionDependencies.Remove(name);
             return _recognizers.Remove(name);
+        }
     }
 
     public void Clear()
@@ -266,6 +320,8 @@ public sealed class MaaCustomHandlerRegistry
         {
             _actions.Clear();
             _recognizers.Clear();
+            _actionDependencies.Clear();
+            _recognitionDependencies.Clear();
         }
     }
 
