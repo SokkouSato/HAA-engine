@@ -63,6 +63,8 @@ _PYTHON_PATH_SEGMENTS = frozenset(
     }
 )
 _PYTHON_BIN_NAMES = ("python.exe", "python3.exe", "pythonw.exe", "py.exe", "python", "python3")
+_ADB_ENV_VARS = frozenset({"ANDROID_HOME", "ANDROID_SDK_ROOT", "HAA_ADB_PATH"})
+_ADB_BIN_NAMES = ("adb.exe", "adb")
 _DRIVE_PREFIX_RE = re.compile(r"^[a-z]:")
 
 REQUIRED_MAA_DOCTOR_CHECKS = (
@@ -171,6 +173,55 @@ def build_python_free_env(
                     effective_sep = os.pathsep
             entries = [part for part in value.split(effective_sep) if part.strip()]
             kept = [part for part in entries if not _is_python_path_entry(part, current_py_dirs)]
+            env[key] = effective_sep.join(kept)
+        else:
+            env[key] = value
+
+    return env
+
+
+def _is_adb_path_entry(entry: str) -> bool:
+    normalized = _normalize_path_entry(entry)
+    if not normalized or _is_protected_system_dir(normalized):
+        return False
+    if "platform-tools" in normalized or "adb.exe" in normalized:
+        return True
+
+    try:
+        candidate_dir = Path(entry.strip().strip('"'))
+        if candidate_dir.is_dir():
+            for bin_name in _ADB_BIN_NAMES:
+                if (candidate_dir / bin_name).is_file():
+                    return True
+    except OSError:
+        pass
+
+    return False
+
+
+def strip_adb_env(
+    base_env: Mapping[str, str] | None = None,
+    pathsep: str | None = None,
+) -> dict[str, str]:
+    """Return a child process environment with Android SDK / ADB env vars and PATH entries stripped.
+
+    Preserves Windows system directories (such as System32) required for native DLL loading.
+    """
+    source = os.environ if base_env is None else base_env
+    env: dict[str, str] = {}
+
+    for key, value in source.items():
+        if key.upper() in _ADB_ENV_VARS:
+            continue
+        if key.upper() == "PATH":
+            effective_sep = pathsep
+            if effective_sep is None:
+                if ";" in value and (":\\" in value or ":/" in value):
+                    effective_sep = ";"
+                else:
+                    effective_sep = os.pathsep
+            entries = [part for part in value.split(effective_sep) if part.strip()]
+            kept = [part for part in entries if not _is_adb_path_entry(part)]
             env[key] = effective_sep.join(kept)
         else:
             env[key] = value
@@ -287,22 +338,29 @@ def _run_command_with_rss(
     timeout: float = 15.0,
 ) -> tuple[int, str, str, int | None]:
     if sys.platform == "win32":
-        with subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=env,
-        ) as proc:
-            try:
-                stdout, stderr = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                raise
-            peak_rss_bytes = _get_windows_peak_rss_bytes(int(proc._handle))
-            return proc.returncode, stdout, stderr, peak_rss_bytes
+        with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+            with subprocess.Popen(
+                args,
+                stdout=stdout_file,
+                stderr=stderr_file,
+                env=env,
+            ) as proc:
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise
+                peak_rss_bytes = _get_windows_peak_rss_bytes(int(proc._handle))
+                returncode = proc.returncode
+            stdout_file.seek(0)
+            stderr_file.seek(0)
+            stdout = stdout_file.read().decode("utf-8", errors="replace")
+            stderr = stderr_file.read().decode("utf-8", errors="replace")
+            return returncode, stdout, stderr, peak_rss_bytes
 
     # POSIX / Linux fallback: drain pipes with selectors, sample /proc/<pid>/status,
     # and reap with os.wait4 for accurate kernel-reported peak RSS (ru_maxrss).
@@ -507,7 +565,7 @@ def verify_aot_release(
             f"Publish output directory contains forbidden Python/OpenBLAS artifact(s): {publish_bloat}"
         )
 
-    child_env = build_python_free_env() if zero_python else None
+    child_env = strip_adb_env(build_python_free_env()) if zero_python else None
     agent_mode = "disabled" if zero_python else None
     doctor_backend = "maa" if zero_python else "dry-run"
 

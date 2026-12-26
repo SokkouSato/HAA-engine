@@ -53,6 +53,7 @@ jobs:
 
   native-aot-win-x64:
     runs-on: windows-latest
+    timeout-minutes: 15
     needs: build-and-test
     steps:
       - name: Checkout repository

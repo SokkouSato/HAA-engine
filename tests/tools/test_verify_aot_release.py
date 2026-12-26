@@ -191,6 +191,9 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
     monkeypatch.setenv("PYTHON", "/fake/python")
     monkeypatch.setenv("PYTHONHOME", "/fake/pyhome")
     monkeypatch.setenv("PYTHONPATH", "/fake/pypath")
+    monkeypatch.setenv("ANDROID_HOME", r"C:\Android\android-sdk")
+    monkeypatch.setenv("ANDROID_SDK_ROOT", r"C:\Android\android-sdk")
+    monkeypatch.setenv("HAA_ADB_PATH", r"C:\Android\android-sdk\platform-tools\adb.exe")
     monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_with_rss)
     monkeypatch.setattr(aot_gate.e2e_mcp_smoke, "run_e2e", fake_run_e2e)
 
@@ -230,12 +233,18 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
         assert "PYTHON" not in doc_env
         assert "PYTHONHOME" not in doc_env
         assert "PYTHONPATH" not in doc_env
+        assert "ANDROID_HOME" not in doc_env
+        assert "ANDROID_SDK_ROOT" not in doc_env
+        assert "HAA_ADB_PATH" not in doc_env
 
     assert len(recorded_mcp_calls) == 1
     assert recorded_mcp_calls[0]["agent_mode"] == "disabled"
     assert recorded_mcp_calls[0]["standalone_backend"] == "maa"
     assert recorded_mcp_calls[0]["child_env"] is not None
     assert "PYTHONPATH" not in recorded_mcp_calls[0]["child_env"]
+    assert "ANDROID_HOME" not in recorded_mcp_calls[0]["child_env"]
+    assert "ANDROID_SDK_ROOT" not in recorded_mcp_calls[0]["child_env"]
+    assert "HAA_ADB_PATH" not in recorded_mcp_calls[0]["child_env"]
 
     # Opting out of zero_python reports zeroPythonVerified=False and omits --backend maa / --agent-mode disabled
     recorded_runs.clear()
@@ -387,3 +396,139 @@ def test_parse_proc_status_rss_and_real_subprocess_rss_measurement() -> None:
     assert stdout.strip() == "haa-rss-ok"
     assert stderr == ""
     assert peak_rss_bytes is not None and peak_rss_bytes > 0
+
+
+def test_strip_adb_env_strips_android_vars_and_platform_tools_preserving_system_dirs() -> None:
+    base_env = {
+        "Path": ";".join(
+            [
+                r"C:\Android\android-sdk\platform-tools",
+                r"C:\Users\runneradmin\AppData\Local\Android\Sdk\platform-tools",
+                r"D:\tools\adb.exe",
+                r"C:\Program Files\dotnet",
+                r"C:\Windows\System32",
+                r"C:\Windows",
+                r"C:\Windows\System32\Wbem",
+            ]
+        ),
+        "ANDROID_HOME": r"C:\Android\android-sdk",
+        "ANDROID_SDK_ROOT": r"C:\Android\android-sdk",
+        "HAA_ADB_PATH": r"C:\Android\android-sdk\platform-tools\adb.exe",
+        "SYSTEMROOT": r"C:\Windows",
+        "DOTNET_ROOT": r"C:\Program Files\dotnet",
+    }
+
+    scrubbed = aot_gate.strip_adb_env(base_env, pathsep=";")
+
+    assert "ANDROID_HOME" not in scrubbed
+    assert "ANDROID_SDK_ROOT" not in scrubbed
+    assert "HAA_ADB_PATH" not in scrubbed
+    assert scrubbed["SYSTEMROOT"] == r"C:\Windows"
+    assert scrubbed["DOTNET_ROOT"] == r"C:\Program Files\dotnet"
+
+    entries = scrubbed["Path"].split(";")
+    assert entries == [
+        r"C:\Program Files\dotnet",
+        r"C:\Windows\System32",
+        r"C:\Windows",
+        r"C:\Windows\System32\Wbem",
+    ]
+
+
+def test_strip_adb_env_strips_on_disk_adb_executable_dir() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_adb_dir_") as tmp:
+        tmp_path = Path(tmp)
+        adb_dir = tmp_path / "custom_adb"
+        keep_dir = tmp_path / "native_tools"
+        adb_dir.mkdir()
+        keep_dir.mkdir()
+        (adb_dir / "adb.exe").write_bytes(b"MZ")
+
+        base_env = {
+            "PATH": f"{adb_dir};{keep_dir};{r'C:\Windows\System32'}",
+        }
+        scrubbed = aot_gate.strip_adb_env(base_env, pathsep=";")
+        entries = scrubbed["PATH"].split(";")
+        assert str(adb_dir) not in entries
+        assert str(keep_dir) in entries
+        assert r"C:\Windows\System32" in entries
+
+
+def test_run_command_with_rss_windows_uses_temp_files_and_bounded_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class FakePopenOk:
+        def __init__(self, args, stdout=None, stderr=None, env=None):
+            assert stdout is not subprocess.PIPE
+            assert stderr is not subprocess.PIPE
+            self._stdout = stdout
+            self._stderr = stderr
+            self._handle = 12345
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append("exit_popen")
+
+        def wait(self, timeout=None):
+            events.append(f"wait:{timeout}")
+            self._stdout.write(b"ok-stdout\n")
+            self._stderr.write(b"ok-stderr\n")
+            return 0
+
+        def communicate(self, *args, **kwargs):
+            raise AssertionError("communicate() must not be called on Windows")
+
+    monkeypatch.setattr(aot_gate.sys, "platform", "win32")
+    monkeypatch.setattr(aot_gate.subprocess, "Popen", FakePopenOk)
+    monkeypatch.setattr(
+        aot_gate,
+        "_get_windows_peak_rss_bytes",
+        lambda handle: (events.append(f"rss:{handle}") or 16 * 1024 * 1024),
+    )
+
+    rc, stdout, stderr, peak_rss = aot_gate._run_command_with_rss(["haa.exe", "doctor"], timeout=15.0)
+    assert rc == 0
+    assert stdout == "ok-stdout\n"
+    assert stderr == "ok-stderr\n"
+    assert peak_rss == 16 * 1024 * 1024
+    assert events == ["wait:15.0", "rss:12345", "exit_popen"]
+
+    # Timeout path must kill() and wait(timeout=5), never calling communicate()
+    timeout_events: list[str] = []
+
+    class FakePopenTimeout:
+        def __init__(self, args, stdout=None, stderr=None, env=None):
+            self._args = args
+            self._handle = 99999
+            self.returncode = None
+            self._killed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            timeout_events.append("exit_popen")
+
+        def wait(self, timeout=None):
+            timeout_events.append(f"wait:{timeout}")
+            if not self._killed:
+                raise subprocess.TimeoutExpired(self._args, timeout)
+            return -9
+
+        def kill(self):
+            timeout_events.append("kill")
+            self._killed = True
+
+        def communicate(self, *args, **kwargs):
+            raise AssertionError("communicate() must not be called on Windows timeout")
+
+    monkeypatch.setattr(aot_gate.subprocess, "Popen", FakePopenTimeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        aot_gate._run_command_with_rss(["haa.exe", "doctor"], timeout=15.0)
+    assert timeout_events == ["wait:15.0", "kill", "wait:5", "exit_popen"]
+
