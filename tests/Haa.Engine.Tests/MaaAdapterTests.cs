@@ -8,6 +8,7 @@ using Haa.Engine.Abstractions;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent;
 using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Recognizers;
 
 namespace Haa.Engine.Tests;
 
@@ -2055,6 +2056,307 @@ os.replace(tmp, p)
                 Marshal.FreeHGlobal(nativeRaw);
             }
         });
+
+        runner.Add("Haa.Engine.Maa: NativeMaaActionContext pools action frames, returns leases on Dispose, skips pixel copy in RefreshScreen, and disposes in C-ABI finally", () =>
+        {
+            const int w720 = 1280;
+            const int h720 = 720;
+            const int expectedBgr720 = w720 * h720 * 3;
+            var nativeRaw = Marshal.AllocHGlobal(expectedBgr720);
+            try
+            {
+                Marshal.WriteByte(nativeRaw, 0, 42);
+                Marshal.WriteByte(nativeRaw, expectedBgr720 - 1, 84);
+
+                var refreshCount = 0;
+                var cachedCopyCount = 0;
+                NativeMaaActionContext CreateContext() => new(
+                    sessionKey: "pooled-action-session",
+                    refreshScreenOverride: () =>
+                    {
+                        refreshCount++;
+                        return true;
+                    },
+                    tryGetCachedImagePooledOverride: (out PooledFrameLease lease) =>
+                    {
+                        cachedCopyCount++;
+                        if (!NativeMaaActionContext.TryCopyRawImagePooled(nativeRaw, w720, h720, 3, out var f, out var bufLease))
+                        {
+                            lease = default;
+                            return false;
+                        }
+                        lease = new PooledFrameLease(f, bufLease);
+                        return true;
+                    });
+
+                // 1. RefreshScreen skips pixel copy entirely
+                using (var ctx = CreateContext())
+                {
+                    Assert.True(ctx.RefreshScreen());
+                    Assert.Equal(1, refreshCount);
+                    Assert.Equal(0, cachedCopyCount);
+                    Assert.Equal(0, ctx.TrackedLeaseCount);
+
+                    // GetCachedImage and CaptureScreen rent pooled buffers and track them on the context
+                    var f1 = ctx.GetCachedImage();
+                    var f2 = ctx.CaptureScreen();
+                    Assert.NotNull(f1);
+                    Assert.NotNull(f2);
+                    Assert.Equal((byte)42, f1!.AsSpan()[0]);
+                    Assert.Equal((byte)84, f2!.AsSpan()[^1]);
+                    Assert.Equal(2, refreshCount);
+                    Assert.Equal(2, cachedCopyCount);
+                    Assert.Equal(2, ctx.TrackedLeaseCount);
+
+                    // Dispose returns all tracked leases and is idempotent
+                    ctx.Dispose();
+                    Assert.True(ctx.IsDisposed);
+                    Assert.Equal(0, ctx.TrackedLeaseCount);
+                    ctx.Dispose();
+                    Assert.Equal(0, ctx.TrackedLeaseCount);
+
+                    // Captures after Dispose do not leak leases
+                    Assert.Null(ctx.CaptureScreen());
+                    Assert.Equal(0, ctx.TrackedLeaseCount);
+                }
+
+                // 2. Repeated 720p CaptureScreen + Dispose cycles reuse ArrayPool<byte>.Shared with zero LOH churn
+                for (var w = 0; w < 2; w++)
+                {
+                    using var warm = CreateContext();
+                    Assert.NotNull(warm.CaptureScreen());
+                }
+
+                const int iterations = 15;
+                var startAlloc = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < iterations; i++)
+                {
+                    using var iterCtx = CreateContext();
+                    var captured = iterCtx.CaptureScreen();
+                    Assert.NotNull(captured);
+                    Assert.Equal((byte)42, captured!.AsSpan()[0]);
+                }
+                var perIterBytes = (GC.GetAllocatedBytesForCurrentThread() - startAlloc) / (double)iterations;
+                Assert.True(perIterBytes < 4096, $"Expected pooled action CaptureScreen + Dispose < 4096 B/iter, got {perIterBytes:F1} B/iter.");
+
+                // 3. Default IMaaActionContext interface methods fall back cleanly on stub contexts
+                IMaaActionContext stubCtx = new MinimalWave1ActionContext();
+                Assert.False(stubCtx.TryCaptureScreenPooled(out var emptyCapLease));
+                Assert.False(emptyCapLease.HasFrame);
+                Assert.False(stubCtx.TryGetCachedImagePooled(out var emptyCachedLease));
+                Assert.False(emptyCachedLease.HasFrame);
+                Assert.False(stubCtx.RefreshScreen());
+
+                // 4. OnNativeCustomAction and OnNativeCustomRecognition dispose NativeMaaActionContext in finally (both normal & throwing)
+                NativeMaaActionContext? actionCtx = null;
+                var actionSlot = new MaaCustomHandlerRegistry.ActionSlot(
+                    new DelegateCustomAction("PoolAction", (ctx, _) =>
+                    {
+                        Assert.NotNull(ctx.CaptureScreen());
+                        throw new InvalidOperationException("Action failure after capture");
+                    }),
+                    sessionKey: "cab-act",
+                    onException: _ => true,
+                    contextFactory: (_, _) =>
+                    {
+                        actionCtx = CreateContext();
+                        return actionCtx;
+                    });
+                var actionPin = GCHandle.Alloc(actionSlot, GCHandleType.Normal);
+                try
+                {
+                    var rc = MaaCustomHandlerRegistry.InvokeCustomActionForTesting(
+                        (nint)0x1234, 1, nint.Zero, nint.Zero, nint.Zero, 0, nint.Zero, GCHandle.ToIntPtr(actionPin));
+                    Assert.Equal((byte)0, rc);
+                    Assert.NotNull(actionCtx);
+                    Assert.True(actionCtx!.IsDisposed);
+                    Assert.Equal(0, actionCtx.TrackedLeaseCount);
+                }
+                finally
+                {
+                    actionPin.Free();
+                }
+
+                NativeMaaActionContext? recoCtx = null;
+                var recoSlot = new MaaCustomHandlerRegistry.RecognitionSlot(
+                    new DelegateCustomRecognizer("PoolReco", (ctx, _) =>
+                    {
+                        Assert.NotNull(ctx.GetCachedImage());
+                        return new MaaRecognitionResult(true, new MaaRect(1, 2, 3, 4), "{}");
+                    }),
+                    sessionKey: "cab-reco",
+                    onException: _ => true,
+                    contextFactory: (_, _) =>
+                    {
+                        recoCtx = CreateContext();
+                        return recoCtx;
+                    },
+                    imageCopyFunc: _ => new MaaBgrFrame(new byte[4 * 4 * 3], 4, 4, 3));
+                var recoPin = GCHandle.Alloc(recoSlot, GCHandleType.Normal);
+                try
+                {
+                    var rc = MaaCustomHandlerRegistry.InvokeCustomRecognitionForTesting(
+                        (nint)0x5678, 2, nint.Zero, nint.Zero, nint.Zero, (nint)0x9999, nint.Zero, GCHandle.ToIntPtr(recoPin), nint.Zero, nint.Zero);
+                    Assert.Equal((byte)1, rc);
+                    Assert.NotNull(recoCtx);
+                    Assert.True(recoCtx!.IsDisposed);
+                    Assert.Equal(0, recoCtx.TrackedLeaseCount);
+                }
+                finally
+                {
+                    recoPin.Free();
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(nativeRaw);
+            }
+        });
+
+        runner.Add("Haa.Engine.Maa: MaaActionParam.RecognitionDetail is lazy and cached across OnNativeCustomAction callbacks", () =>
+        {
+            // 1. Direct MaaActionParam.CreateLazy: 0 calls when unread, 1 cached call when read repeatedly
+            var directCalls = 0;
+            var expectedDetail = new MaaRecognitionDetail(77, "Node.OCR", "OCR", true, new MaaRect(1, 2, 3, 4), "{\"ok\":true}", [], []);
+            var unreadParam = MaaActionParam.CreateLazy(1, "Node.A", "ActA", "{}", 77, default, () =>
+            {
+                directCalls++;
+                return expectedDetail;
+            });
+            Assert.Equal(0, directCalls);
+            Assert.Equal(77L, unreadParam.RecoId);
+            Assert.Equal(0, directCalls);
+
+            var read1 = unreadParam.RecognitionDetail;
+            var read2 = unreadParam.RecognitionDetail;
+            Assert.Equal(1, directCalls);
+            Assert.True(ReferenceEquals(expectedDetail, read1));
+            Assert.True(ReferenceEquals(read1, read2));
+
+            // 2. End-to-end OnNativeCustomAction: action ignoring RecognitionDetail makes 0 GetRecognitionDetail calls
+            var spyCtxUnread = new RecoDetailSpyActionContext(expectedDetail);
+            var ignoreSlot = new MaaCustomHandlerRegistry.ActionSlot(
+                new DelegateCustomAction("IgnoreDetail", (_, p) => p.RecoId == 77),
+                sessionKey: "lazy-unread",
+                contextFactory: (_, _) => spyCtxUnread);
+            var ignorePin = GCHandle.Alloc(ignoreSlot, GCHandleType.Normal);
+            try
+            {
+                var rc = MaaCustomHandlerRegistry.InvokeCustomActionForTesting(
+                    (nint)0x1234, 10, nint.Zero, nint.Zero, nint.Zero, recoId: 77, nint.Zero, GCHandle.ToIntPtr(ignorePin));
+                Assert.Equal((byte)1, rc);
+                Assert.Equal(0, spyCtxUnread.GetRecognitionDetailCallCount);
+            }
+            finally
+            {
+                ignorePin.Free();
+            }
+
+            // 3. End-to-end OnNativeCustomAction: action reading RecognitionDetail repeatedly invokes GetRecognitionDetail once
+            var spyCtxRead = new RecoDetailSpyActionContext(expectedDetail);
+            MaaRecognitionDetail? firstRead = null;
+            MaaRecognitionDetail? secondRead = null;
+            var readSlot = new MaaCustomHandlerRegistry.ActionSlot(
+                new DelegateCustomAction("ReadDetail", (_, p) =>
+                {
+                    firstRead = p.RecognitionDetail;
+                    secondRead = p.RecognitionDetail;
+                    return firstRead is not null && ReferenceEquals(firstRead, secondRead);
+                }),
+                sessionKey: "lazy-read",
+                contextFactory: (_, _) => spyCtxRead);
+            var readPin = GCHandle.Alloc(readSlot, GCHandleType.Normal);
+            try
+            {
+                var rc = MaaCustomHandlerRegistry.InvokeCustomActionForTesting(
+                    (nint)0x1234, 11, nint.Zero, nint.Zero, nint.Zero, recoId: 77, nint.Zero, GCHandle.ToIntPtr(readPin));
+                Assert.Equal((byte)1, rc);
+                Assert.Equal(1, spyCtxRead.GetRecognitionDetailCallCount);
+                Assert.True(ReferenceEquals(expectedDetail, firstRead));
+                Assert.True(ReferenceEquals(firstRead, secondRead));
+            }
+            finally
+            {
+                readPin.Free();
+            }
+        });
+
+        runner.Add("Haa.Engine.Maa: direct GroupAvatarInfoRecognizer registration requires TraverseMatch and OptionalRunTargets skips absent probes while traversing present ones", () =>
+        {
+            using var ws = new TempWorkspace();
+            var bundle = Path.Combine(ws.Root, "bundle");
+            var pipeDir = Path.Combine(bundle, "pipeline");
+            Directory.CreateDirectory(pipeDir);
+
+            File.WriteAllText(Path.Combine(pipeDir, "optional_probes.json"), """
+            {
+              "Entry.AvatarDirect": {
+                "recognition": { "type": "Custom", "param": { "custom_recognition": "GroupAvatarInfo" } },
+                "action": { "type": "DoNothing" }
+              },
+              "Entry.OptionalAbsent": {
+                "recognition": { "type": "DirectHit" },
+                "action": { "type": "Custom", "param": { "custom_action": "ProbeAbsentAction" } }
+              },
+              "Entry.OptionalAndMandatorySameMissing": {
+                "recognition": { "type": "DirectHit" },
+                "action": { "type": "Custom", "param": { "custom_action": "ProbeAbsentAction" } },
+                "next": ["Missing.SharedNode"]
+              },
+              "Entry.OptionalPresent": {
+                "recognition": { "type": "DirectHit" },
+                "action": { "type": "Custom", "param": { "custom_action": "ProbePresentAction" } }
+              },
+              "Present.ProbeNode": {
+                "recognition": { "type": "Custom", "param": { "custom_recognition": "PresentProbeReco" } },
+                "action": { "type": "DoNothing" }
+              }
+            }
+            """);
+
+            static CompiledTaskCommitment TaskFor(string entry) => new(entry, null, entry, new Dictionary<string, string>(), "{}");
+
+            // 1. Direct GroupAvatarInfoRecognizer registration (without explicit metadata argument) requires TraverseMatch
+            var directReg = new MaaCustomHandlerRegistry();
+            directReg.RegisterRecognition(new GroupAvatarInfoRecognizer(ws.Root, () => null));
+            var covDirectMissing = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.AvatarDirect")], directReg);
+            Assert.False(covDirectMissing.IsComplete);
+            Assert.False(covDirectMissing.HasUncertainCoverage);
+            Assert.True(covDirectMissing.MissingRecognizers.Contains(TraverseMatchRecognizer.HandlerName));
+
+            directReg.RegisterRecognition(new StubRecognizer(TraverseMatchRecognizer.HandlerName));
+            var covDirectOk = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.AvatarDirect")], directReg);
+            Assert.True(covDirectOk.IsComplete);
+            Assert.False(covDirectOk.HasUncertainCoverage);
+
+            // 2. Absent OptionalRunTargets do NOT set HasUncertainCoverage
+            var optReg = new MaaCustomHandlerRegistry();
+            optReg.RegisterAction(
+                new StubAction("ProbeAbsentAction"),
+                new MaaHandlerDependencyMetadata(OptionalRunTargets: ["Missing.SharedNode", "Missing.OtherProbe"]));
+            var covAbsent = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.OptionalAbsent")], optReg);
+            Assert.True(covAbsent.IsComplete);
+            Assert.False(covAbsent.HasUncertainCoverage);
+
+            // 3. Absent OptionalRunTargets do NOT pollute visited: a mandatory edge to the same missing node still sets HasUncertainCoverage
+            var covMandatoryMissing = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.OptionalAndMandatorySameMissing")], optReg);
+            Assert.False(covMandatoryMissing.IsComplete);
+            Assert.True(covMandatoryMissing.HasUncertainCoverage);
+
+            // 4. Present OptionalRunTargets ARE traversed and report missing downstream handlers
+            optReg.RegisterAction(
+                new StubAction("ProbePresentAction"),
+                new MaaHandlerDependencyMetadata(OptionalRunTargets: ["Present.ProbeNode", "Missing.OptionalOnly"]));
+            var covPresentMissing = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.OptionalPresent")], optReg);
+            Assert.False(covPresentMissing.IsComplete);
+            Assert.False(covPresentMissing.HasUncertainCoverage);
+            Assert.True(covPresentMissing.MissingRecognizers.Contains("PresentProbeReco"));
+
+            optReg.RegisterRecognition(new StubRecognizer("PresentProbeReco"));
+            var covPresentOk = MaaPipelineHandlerAnalyzer.Analyze([bundle], [TaskFor("Entry.OptionalPresent")], optReg);
+            Assert.True(covPresentOk.IsComplete);
+            Assert.False(covPresentOk.HasUncertainCoverage);
+        });
     }
 
     private static void WriteMinimalCombatPipeline(string assetsDir)
@@ -2154,6 +2456,29 @@ os.replace(tmp, p)
         public bool TouchMove(int contact, int x, int y, int pressure = 1) => true;
         public bool TouchUp(int contact) => true;
         public MaaRecognitionDetail? GetRecognitionDetail(long recoId) => null;
+        public void SleepMs(int milliseconds) { }
+    }
+
+    private sealed class RecoDetailSpyActionContext(MaaRecognitionDetail? detail) : IMaaActionContext
+    {
+        public int GetRecognitionDetailCallCount { get; private set; }
+        public string SessionKey { get; set; } = "reco-spy-session";
+        public bool IsStopping { get; set; }
+        public bool RunTask(string entry, string pipelineOverrideJson = "{}") => true;
+        public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}") => null;
+        public bool RunAction(string entry, MaaRect box, string recoDetail = "", string pipelineOverrideJson = "{}") => true;
+        public string? GetNodeDataJson(string nodeName) => null;
+        public MaaBgrFrame? GetCachedImage() => null;
+        public MaaBgrFrame? CaptureScreen() => null;
+        public bool Click(int x, int y, int contact = 0, int pressure = 1) => true;
+        public bool TouchDown(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchMove(int contact, int x, int y, int pressure = 1) => true;
+        public bool TouchUp(int contact) => true;
+        public MaaRecognitionDetail? GetRecognitionDetail(long recoId)
+        {
+            GetRecognitionDetailCallCount++;
+            return detail;
+        }
         public void SleepMs(int milliseconds) { }
     }
 }

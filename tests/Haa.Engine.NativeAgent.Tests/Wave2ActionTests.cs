@@ -553,14 +553,18 @@ internal static class Wave2ActionTests
         // Now fresh window succeeds
         Assert.True(close.Run(closeSuccessCtx, closeParam));
 
-        // 6. GoBackAction: non-timeout failure preserves monitoring across retries, trips & resets on timeout, and declares Global.* dependencies
+        // 6. GoBackAction: non-timeout failure preserves monitoring across retries, trips & resets on timeout, and declares Global.* optional probe dependencies
         var goBack = new GoBackAction(guard);
         var goBackDeps = ((IMaaCustomHandlerDependencyProvider)goBack).Dependencies;
-        Assert.True(goBackDeps.EffectiveRunTaskTargets.Contains("Global.GetRidOfNetworkError"));
-        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.LoginReward"));
-        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.AnnouncementShutdown"));
-        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.NetworkError"));
-        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.AutoCombat.FirstClearBonus"));
+        Assert.Equal(0, goBackDeps.EffectiveRunTaskTargets.Count);
+        Assert.Equal(0, goBackDeps.EffectiveRunRecognitionTargets.Count);
+        Assert.Equal(0, goBackDeps.EffectiveRunActionTargets.Count);
+        Assert.Equal(12, goBackDeps.EffectiveOptionalRunTargets.Count);
+        Assert.True(goBackDeps.EffectiveOptionalRunTargets.Contains("Global.GetRidOfNetworkError"));
+        Assert.True(goBackDeps.EffectiveOptionalRunTargets.Contains("Global.LoginReward"));
+        Assert.True(goBackDeps.EffectiveOptionalRunTargets.Contains("Global.AnnouncementShutdown"));
+        Assert.True(goBackDeps.EffectiveOptionalRunTargets.Contains("Global.NetworkError"));
+        Assert.True(goBackDeps.EffectiveOptionalRunTargets.Contains("Global.AutoCombat.FirstClearBonus"));
 
         var gbParam = new MaaActionParam(6, "GoBack.RetryTimeout", "GoBack", "\"返回\"", 0, default);
         var gbFailCtx = new ScriptedWave2ActionContext();

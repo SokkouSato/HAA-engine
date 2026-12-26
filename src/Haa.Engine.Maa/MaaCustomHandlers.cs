@@ -52,14 +52,123 @@ public sealed record MaaRecognitionDetail(
     IReadOnlyList<MaaOcrItem> FilteredResults,
     IReadOnlyList<MaaOcrItem> AllResults);
 
-public sealed record MaaActionParam(
-    long TaskId,
-    string NodeName,
-    string CustomActionName,
-    string CustomActionParam,
-    long RecoId,
-    MaaRect Box,
-    MaaRecognitionDetail? RecognitionDetail = null);
+public sealed record MaaActionParam
+{
+    private Lazy<MaaRecognitionDetail?>? _recognitionDetailLazy;
+    private MaaRecognitionDetail? _recognitionDetail;
+
+    public long TaskId { get; init; }
+    public string NodeName { get; init; }
+    public string CustomActionName { get; init; }
+    public string CustomActionParam { get; init; }
+    public long RecoId { get; init; }
+    public MaaRect Box { get; init; }
+
+    public MaaRecognitionDetail? RecognitionDetail
+    {
+        get => _recognitionDetailLazy is not null ? _recognitionDetailLazy.Value : _recognitionDetail;
+        init
+        {
+            _recognitionDetailLazy = null;
+            _recognitionDetail = value;
+        }
+    }
+
+    public MaaActionParam(
+        long TaskId,
+        string NodeName,
+        string CustomActionName,
+        string CustomActionParam,
+        long RecoId,
+        MaaRect Box,
+        MaaRecognitionDetail? RecognitionDetail = null)
+    {
+        this.TaskId = TaskId;
+        this.NodeName = NodeName;
+        this.CustomActionName = CustomActionName;
+        this.CustomActionParam = CustomActionParam;
+        this.RecoId = RecoId;
+        this.Box = Box;
+        _recognitionDetail = RecognitionDetail;
+    }
+
+    private MaaActionParam(
+        long taskId,
+        string nodeName,
+        string customActionName,
+        string customActionParam,
+        long recoId,
+        MaaRect box,
+        Func<MaaRecognitionDetail?>? recognitionDetailResolver)
+    {
+        TaskId = taskId;
+        NodeName = nodeName;
+        CustomActionName = customActionName;
+        CustomActionParam = customActionParam;
+        RecoId = recoId;
+        Box = box;
+        if (recognitionDetailResolver is not null)
+        {
+            _recognitionDetailLazy = new Lazy<MaaRecognitionDetail?>(
+                recognitionDetailResolver,
+                LazyThreadSafetyMode.ExecutionAndPublication);
+        }
+    }
+
+    public static MaaActionParam CreateLazy(
+        long taskId,
+        string nodeName,
+        string customActionName,
+        string customActionParam,
+        long recoId,
+        MaaRect box,
+        Func<MaaRecognitionDetail?>? recognitionDetailResolver)
+        => new(taskId, nodeName, customActionName, customActionParam, recoId, box, recognitionDetailResolver);
+
+    public void Deconstruct(
+        out long taskId,
+        out string nodeName,
+        out string customActionName,
+        out string customActionParam,
+        out long recoId,
+        out MaaRect box,
+        out MaaRecognitionDetail? recognitionDetail)
+    {
+        taskId = TaskId;
+        nodeName = NodeName;
+        customActionName = CustomActionName;
+        customActionParam = CustomActionParam;
+        recoId = RecoId;
+        box = Box;
+        recognitionDetail = RecognitionDetail;
+    }
+}
+
+/// <summary>
+/// Disposable lease owning a <see cref="MaaBgrFrame"/> and its optional underlying <see cref="PooledBufferLease"/>.
+/// Disposing returns any rented buffer to <see cref="System.Buffers.ArrayPool{T}.Shared"/> idempotently.
+/// </summary>
+public struct PooledFrameLease : IDisposable
+{
+    private MaaBgrFrame? _frame;
+    private PooledBufferLease _bufferLease;
+
+    public PooledFrameLease(MaaBgrFrame? frame, PooledBufferLease bufferLease = default)
+    {
+        _frame = frame;
+        _bufferLease = bufferLease;
+    }
+
+    public readonly MaaBgrFrame? Frame => _frame;
+    public readonly bool HasFrame => _frame is not null;
+    public readonly bool IsPooled => _bufferLease.IsPooled;
+
+    public void Dispose()
+    {
+        _frame = null;
+        _bufferLease.Dispose();
+    }
+}
 
 public sealed record MaaRecognitionParam(
     long TaskId,
@@ -161,6 +270,32 @@ public interface IMaaActionContext
     string? GetNodeDataJson(string nodeName);
     MaaBgrFrame? GetCachedImage();
     MaaBgrFrame? CaptureScreen();
+
+    bool TryGetCachedImagePooled(out PooledFrameLease lease)
+    {
+        var frame = GetCachedImage();
+        if (frame is null)
+        {
+            lease = default;
+            return false;
+        }
+        lease = new PooledFrameLease(frame);
+        return true;
+    }
+
+    bool TryCaptureScreenPooled(out PooledFrameLease lease)
+    {
+        var frame = CaptureScreen();
+        if (frame is null)
+        {
+            lease = default;
+            return false;
+        }
+        lease = new PooledFrameLease(frame);
+        return true;
+    }
+
+    bool RefreshScreen() => CaptureScreen() is not null;
     bool Click(int x, int y, int contact = 0, int pressure = 1);
     bool TouchDown(int contact, int x, int y, int pressure = 1);
     bool TouchMove(int contact, int x, int y, int pressure = 1);
@@ -215,7 +350,8 @@ public sealed record MaaHandlerDependencyMetadata(
     IReadOnlyList<string>? DirectActionHandlers = null,
     IReadOnlyList<string>? DirectRecognitionHandlers = null,
     bool HasUnresolvableDynamicTargets = false,
-    string? DynamicTargetReason = null)
+    string? DynamicTargetReason = null,
+    IReadOnlyList<string>? OptionalRunTargets = null)
 {
     public static MaaHandlerDependencyMetadata Empty { get; } = new();
 
@@ -224,6 +360,7 @@ public sealed record MaaHandlerDependencyMetadata(
     public IReadOnlyList<string> EffectiveRunActionTargets => RunActionTargets ?? [];
     public IReadOnlyList<string> EffectiveDirectActionHandlers => DirectActionHandlers ?? [];
     public IReadOnlyList<string> EffectiveDirectRecognitionHandlers => DirectRecognitionHandlers ?? [];
+    public IReadOnlyList<string> EffectiveOptionalRunTargets => OptionalRunTargets ?? [];
 }
 
 /// <summary>
@@ -249,9 +386,13 @@ public interface IMaaCustomRecognizer
 
 /// <summary>
 /// Wraps a live MaaContext* handle inside an in-process custom action/recognition callback.
+/// Owns pooled frame leases rented via <see cref="GetCachedImage"/> and <see cref="CaptureScreen"/>
+/// and returns them to <see cref="System.Buffers.ArrayPool{T}.Shared"/> on <see cref="Dispose"/>.
 /// </summary>
-public sealed class NativeMaaActionContext : IMaaActionContext
+public sealed class NativeMaaActionContext : IMaaActionContext, IDisposable
 {
+    internal delegate bool TryGetCachedImagePooledDelegate(out PooledFrameLease lease);
+
     public const int Cv8UC1 = 0;
     public const int Cv8UC3 = 16;
     public const int Cv8UC4 = 24;
@@ -262,6 +403,11 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     private readonly string? _sessionKey;
     private readonly NativeMaaControllerContext _controllerContext;
     private readonly NativeMaaResourceContext _resourceContext;
+    private readonly Func<bool>? _refreshScreenOverride;
+    private readonly TryGetCachedImagePooledDelegate? _tryGetCachedImagePooledOverride;
+    private readonly object _leaseLock = new();
+    private List<PooledFrameLease>? _trackedLeases;
+    private bool _disposed;
 
     public NativeMaaActionContext(nint contextHandle, string? sessionKey = null)
     {
@@ -272,6 +418,67 @@ public sealed class NativeMaaActionContext : IMaaActionContext
         _sessionKey = string.IsNullOrWhiteSpace(sessionKey) ? null : sessionKey.Trim();
         _controllerContext = new NativeMaaControllerContext(GetControllerHandle);
         _resourceContext = new NativeMaaResourceContext(GetResourceHandle);
+    }
+
+    internal NativeMaaActionContext(
+        string? sessionKey,
+        Func<bool>? refreshScreenOverride,
+        TryGetCachedImagePooledDelegate? tryGetCachedImagePooledOverride)
+    {
+        _contextHandle = nint.Zero;
+        _taskerHandle = nint.Zero;
+        _sessionKey = string.IsNullOrWhiteSpace(sessionKey) ? null : sessionKey.Trim();
+        _controllerContext = new NativeMaaControllerContext(GetControllerHandle);
+        _resourceContext = new NativeMaaResourceContext(GetResourceHandle);
+        _refreshScreenOverride = refreshScreenOverride;
+        _tryGetCachedImagePooledOverride = tryGetCachedImagePooledOverride;
+    }
+
+    internal int TrackedLeaseCount
+    {
+        get
+        {
+            lock (_leaseLock)
+                return _trackedLeases?.Count ?? 0;
+        }
+    }
+
+    internal bool IsDisposed
+    {
+        get
+        {
+            lock (_leaseLock)
+                return _disposed;
+        }
+    }
+
+    public void Dispose()
+    {
+        List<PooledFrameLease>? leases;
+        lock (_leaseLock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            leases = _trackedLeases;
+            _trackedLeases = null;
+        }
+
+        if (leases is null)
+            return;
+
+        for (var i = leases.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                var lease = leases[i];
+                lease.Dispose();
+            }
+            catch
+            {
+                // Never throw from Dispose, especially across [UnmanagedCallersOnly] C-ABI boundaries.
+            }
+        }
     }
 
     public string SessionKey => _sessionKey
@@ -435,21 +642,46 @@ public sealed class NativeMaaActionContext : IMaaActionContext
         }
     }
 
-    public MaaBgrFrame? GetCachedImage()
+    public bool RefreshScreen()
     {
+        if (_refreshScreenOverride is not null)
+            return _refreshScreenOverride();
+
         var ctrl = GetControllerHandle();
         if (ctrl == nint.Zero)
-            return null;
+            return false;
+
+        var id = MaaNativeInterop.MaaControllerPostScreencap(ctrl);
+        if (id == 0)
+            return false;
+        return MaaNativeInterop.MaaControllerWait(ctrl, id) == MaaStatus.Succeeded;
+    }
+
+    public bool TryGetCachedImagePooled(out PooledFrameLease lease)
+    {
+        if (_tryGetCachedImagePooledOverride is not null)
+            return _tryGetCachedImagePooledOverride(out lease);
+
+        lease = default;
+        var ctrl = GetControllerHandle();
+        if (ctrl == nint.Zero)
+            return false;
 
         var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
         if (imgBuf == nint.Zero)
-            return null;
+            return false;
 
         try
         {
             if (MaaNativeInterop.MaaControllerCachedImage(ctrl, imgBuf) == 0)
-                return null;
-            return CopyImageBuffer(imgBuf);
+                return false;
+            if (!TryCopyImageBufferPooled(imgBuf, out var frame, out var bufferLease) || frame is null)
+            {
+                bufferLease.Dispose();
+                return false;
+            }
+            lease = new PooledFrameLease(frame, bufferLease);
+            return true;
         }
         finally
         {
@@ -457,20 +689,54 @@ public sealed class NativeMaaActionContext : IMaaActionContext
         }
     }
 
+    public bool TryCaptureScreenPooled(out PooledFrameLease lease)
+    {
+        lease = default;
+        if (!RefreshScreen())
+            return false;
+        return TryGetCachedImagePooled(out lease);
+    }
+
+    public MaaBgrFrame? GetCachedImage()
+    {
+        if (!TryGetCachedImagePooled(out var lease) || lease.Frame is null)
+        {
+            lease.Dispose();
+            return null;
+        }
+        return TrackFrameLease(lease);
+    }
+
     public MaaBgrFrame? CaptureScreen()
     {
-        var ctrl = GetControllerHandle();
-        if (ctrl == nint.Zero)
+        if (!TryCaptureScreenPooled(out var lease) || lease.Frame is null)
+        {
+            lease.Dispose();
             return null;
+        }
+        return TrackFrameLease(lease);
+    }
 
-        var id = MaaNativeInterop.MaaControllerPostScreencap(ctrl);
-        if (id == 0)
+    private MaaBgrFrame? TrackFrameLease(PooledFrameLease lease)
+    {
+        var frame = lease.Frame;
+        if (frame is null)
+        {
+            lease.Dispose();
             return null;
-        var status = MaaNativeInterop.MaaControllerWait(ctrl, id);
-        if (status != MaaStatus.Succeeded)
-            return null;
+        }
 
-        return GetCachedImage();
+        lock (_leaseLock)
+        {
+            if (_disposed)
+            {
+                lease.Dispose();
+                return null;
+            }
+            _trackedLeases ??= [];
+            _trackedLeases.Add(lease);
+        }
+        return frame;
     }
 
     public bool Click(int x, int y, int contact = 0, int pressure = 1)
