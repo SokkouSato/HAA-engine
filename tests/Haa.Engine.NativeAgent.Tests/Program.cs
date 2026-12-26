@@ -1285,17 +1285,20 @@ public static class Program
     {
         using var tmp = new TempDir();
 
-        // 1. Constructor maxWidth enforcement (default 256 and custom)
+        // 1. Constructor maxWidth 16-byte alignment (default 560 matching combat_drink) and targetWidth preservation up to MaxWidth (4096)
         using var defaultBridge = new TinyOcrBridge(tmp.Root);
-        Assert.Equal(256, defaultBridge.InitializedMaxWidth);
-        Assert.Equal(256, defaultBridge.ResolveAlignedTargetWidth(4096));
-        Assert.Equal(256, defaultBridge.ResolveAlignedTargetWidth(300));
+        Assert.Equal(560, defaultBridge.InitializedMaxWidth);
+        Assert.Equal(480, defaultBridge.ResolveAlignedTargetWidth(480));
+        Assert.Equal(4096, defaultBridge.ResolveAlignedTargetWidth(4096));
+        Assert.Equal(4096, defaultBridge.ResolveAlignedTargetWidth(8192));
+        Assert.Equal(304, defaultBridge.ResolveAlignedTargetWidth(300));
         Assert.Equal(160, defaultBridge.ResolveAlignedTargetWidth(155));
         Assert.Equal(16, defaultBridge.ResolveAlignedTargetWidth(1));
 
-        using var customBridge = new TinyOcrBridge(tmp.Root, maxWidth: 192);
-        Assert.Equal(192, customBridge.InitializedMaxWidth);
-        Assert.Equal(192, customBridge.ResolveAlignedTargetWidth(512));
+        using var customBridge = new TinyOcrBridge(tmp.Root, maxWidth: 200);
+        Assert.Equal(208, customBridge.InitializedMaxWidth);
+        Assert.Equal(480, customBridge.ResolveAlignedTargetWidth(480));
+        Assert.Equal(512, customBridge.ResolveAlignedTargetWidth(512));
 
         // 2. 64-bit crop bounds validation before pinning
         var smallBuf = new byte[100];
@@ -1429,6 +1432,32 @@ public static class Program
             Assert.Equal(0, callerRegistry.OwnedResourceCount);
         }
         Assert.Equal(0, callerSupplied.DisposeCount);
+
+        // 3b. If RegisterOwnedResource throws (e.g. disposed registry), created TinyOcr engine is immediately disposed
+        var disposedRegistry = new MaaCustomHandlerRegistry();
+        disposedRegistry.Dispose();
+        CountingTinyOcrEngine? leakedCandidate = null;
+        var threwOnDisposedReg = false;
+        try
+        {
+            NativeAgentCatalog.Default.Register(
+                disposedRegistry,
+                tmp.Root,
+                nativeHandlersMode: "ResourceRecord",
+                options: null,
+                tinyOcrFactory: () =>
+                {
+                    leakedCandidate = new CountingTinyOcrEngine();
+                    return leakedCandidate;
+                });
+        }
+        catch (ObjectDisposedException)
+        {
+            threwOnDisposedReg = true;
+        }
+        Assert.True(threwOnDisposedReg, "Registering owned TinyOCR onto a disposed registry must throw ObjectDisposedException.");
+        Assert.NotNull(leakedCandidate);
+        Assert.Equal(1, leakedCandidate!.DisposeCount);
 
         // 4. Dry-run CliEngineClient.CreateRuntime produces identical native_agent.handlers diagnostics without instantiating handlers
         using var fullRegistry = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto");

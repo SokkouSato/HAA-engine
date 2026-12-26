@@ -64,12 +64,15 @@ jobs:
 
       - name: Verify FR-DP strict lower-triangular matrix, replay parity gate, csproj references, core decoupling, and zero external NuGet packages
         shell: pwsh
+        env:
+          HAA_LEGACY_REPO_DIR_VAR: ${{ vars.HAA_LEGACY_REPO_DIR }}
+          HAA_STRICT_LEGACY_VAR: ${{ vars.HAA_STRICT_LEGACY }}
         run: |
-          if (-not $env:HAA_LEGACY_REPO_DIR -and -not [string]::IsNullOrWhiteSpace("${{ vars.HAA_LEGACY_REPO_DIR }}")) {
-            $env:HAA_LEGACY_REPO_DIR = "${{ vars.HAA_LEGACY_REPO_DIR }}"
+          if (-not $env:HAA_LEGACY_REPO_DIR -and -not [string]::IsNullOrWhiteSpace($env:HAA_LEGACY_REPO_DIR_VAR)) {
+            $env:HAA_LEGACY_REPO_DIR = $env:HAA_LEGACY_REPO_DIR_VAR
           }
-          if (-not $env:HAA_STRICT_LEGACY -and -not [string]::IsNullOrWhiteSpace("${{ vars.HAA_STRICT_LEGACY }}")) {
-            $env:HAA_STRICT_LEGACY = "${{ vars.HAA_STRICT_LEGACY }}"
+          if (-not $env:HAA_STRICT_LEGACY -and -not [string]::IsNullOrWhiteSpace($env:HAA_STRICT_LEGACY_VAR)) {
+            $env:HAA_STRICT_LEGACY = $env:HAA_STRICT_LEGACY_VAR
           }
           python tools/check_fr_dp_matrix.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

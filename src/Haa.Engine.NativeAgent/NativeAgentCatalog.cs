@@ -284,7 +284,15 @@ public sealed class NativeAgentCatalog
                 var created = tinyOcrFactory is not null
                     ? tinyOcrFactory()
                     : new TinyOcrBridge(workspaceRoot, opts.TinyOcrDirectory);
-                registry.RegisterOwnedResource(created);
+                try
+                {
+                    registry.RegisterOwnedResource(created);
+                }
+                catch
+                {
+                    try { created.Dispose(); } catch { }
+                    throw;
+                }
                 return created;
             };
 

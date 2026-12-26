@@ -27,10 +27,14 @@ jobs:
         run: python -m pip install --upgrade pytest
 
       - name: Verify FR-DP strict lower-triangular matrix, csproj references, core decoupling, and zero external NuGet packages
+        shell: pwsh
         run: |
           python tools/check_fr_dp_matrix.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/verify_replay_gate.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pytest tests/tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Haa.Engine core builds standalone with zero reference to Planner, Maa, or NativeAgent
         run: dotnet build src/Haa.Engine/Haa.Engine.csproj -c Release -warnaserror

@@ -1732,6 +1732,19 @@ os.replace(tmp, p)
             Assert.False(File.Exists(coexBudgetPath), "Budget file must be deleted on teardown.");
             Assert.False(File.Exists(coexSessionPath), "Session file must be deleted on teardown.");
             Assert.False(File.Exists(coexLockPath), "Session lock file must be deleted on teardown.");
+
+            // 4. ExecuteAsync on a disposed MaaExecutionBackend fails fast with ObjectDisposedException
+            coexBackend.Dispose();
+            var threwDisposedBackend = false;
+            try
+            {
+                await coexBackend.ExecuteAsync(new ExecutionContextInfo("intent-after-dispose", commitment, ws.Root), CancellationToken.None);
+            }
+            catch (ObjectDisposedException)
+            {
+                threwDisposedBackend = true;
+            }
+            Assert.True(threwDisposedBackend, "ExecuteAsync on a disposed MaaExecutionBackend must throw ObjectDisposedException.");
         });
 
         runner.Add("Haa.Engine.Maa: [UnmanagedCallersOnly] C-ABI callbacks report structured exceptions, propagate ambient session scope, and contain throwing sinks", () =>

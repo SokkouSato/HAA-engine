@@ -141,7 +141,7 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
     public TinyOcrAssetPaths AssetPaths { get; }
     public int InitializedMaxWidth { get; }
 
-    public TinyOcrBridge(string workspaceRoot, string? explicitDirectory = null, int maxWidth = 256)
+    public TinyOcrBridge(string workspaceRoot, string? explicitDirectory = null, int maxWidth = 560)
     {
         InitializedMaxWidth = AlignWidth(Math.Clamp(maxWidth, 96, MaxWidth), MaxWidth);
         AssetPaths = ResolveAssetPaths(workspaceRoot, explicitDirectory);
@@ -326,7 +326,7 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
     }
 
     public int ResolveAlignedTargetWidth(int targetWidth)
-        => AlignWidth(targetWidth, InitializedMaxWidth);
+        => AlignWidth(targetWidth, MaxWidth);
 
     public IReadOnlyList<TinyOcrItemResult> RecognizeBatchBgr(
         IReadOnlyList<TinyOcrCrop> crops,

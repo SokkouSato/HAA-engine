@@ -1129,6 +1129,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
         ExecutionContextInfo context,
         CancellationToken gracefulCancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(context);
         var intentId = context.IntentId;
         var commitment = context.Commitment;

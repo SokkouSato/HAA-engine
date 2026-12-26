@@ -1166,6 +1166,10 @@ internal static class Wave3ActionTests
         var frameWithCoinAr = CreateNonBlankSupportFrameWithArPatch(arCoinPatch, bandY0: 178, bandY1: 302);
         var frameWithWrongAr = CreateNonBlankSupportFrameWithArPatch(arWrongPatch, bandY0: 178, bandY1: 302);
         Assert.False(SelectSupportAction.IsEmptyArSlot(frameWithCoinAr, 178, 302), "Synthetic AR frame must not be treated as empty AR slot.");
+        var coinCheck = AvatarIdentifierV2.IdentifyArRegion(frameWithCoinAr, new MaaRect(611, 178, 104, 124), arOnlyIndex);
+        Assert.True(coinCheck.Matched && coinCheck.ArKey == "ar_coin_master", $"Expected ar_coin_master, got matched={coinCheck.Matched} key={coinCheck.ArKey} score={coinCheck.Score}");
+        var wrongCheck = AvatarIdentifierV2.IdentifyArRegion(frameWithWrongAr, new MaaRect(611, 178, 104, 124), arOnlyIndex);
+        Assert.True(wrongCheck.Matched && wrongCheck.ArKey == "ar_wrong_card", $"Expected ar_wrong_card, got matched={wrongCheck.Matched} key={wrongCheck.ArKey} score={wrongCheck.Score}");
 
         var arOnlyRule = """{"rule":{"search_level":"free","max_pages_per_tab":2,"filters":[{"field":"ar","op":"eq","value":"ar_coin_master"}],"sort":{"mode":"atk","descending":true},"fallback":"fail"}}""";
 
@@ -1228,6 +1232,31 @@ internal static class Wave3ActionTests
         Assert.False(arMatchAction.Run(arUnidentifiedCtx, new MaaActionParam(5, "Global.AutoCombat.SelectSupport", "SelectSupport", arOnlyRule, 0, default)));
         Assert.Equal(0, arUnidentifiedCtx.ClickedPoints.Count);
         Assert.True(arUnidentifiedCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"));
+
+        // 3d: AR-only AvatarIndexV2 (CharCount == 0, ArCount > 0) enriches & relocates via V2 without TraverseMatch
+        var arV2OnlyCtx = new ScriptedWave2ActionContext { SessionKey = "ss-1" };
+        arV2OnlyCtx.Frames.Add(frameWithCoinAr);
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        Assert.True(arMismatchAction.Run(arV2OnlyCtx, new MaaActionParam(6, "Global.AutoCombat.SelectSupport", "SelectSupport", arOnlyRule, 0, default)));
+        Assert.Equal(1, arV2OnlyCtx.ClickedPoints.Count);
+
+        // 4. Legacy V1 AR miss fallback: when TraverseMatch misses on all scanned pages, card.ArName is cleared so
+        //    multi-page relocation on a non-blank frame does not falsely trigger targetAr fail-closed rejection.
+        var legacyMissCtx = new ScriptedWave2ActionContext { SessionKey = "ss-1" };
+        legacyMissCtx.Frames.Add(frameWithWrongAr);
+        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
+        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
+        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, false, null, [], [], Sticky: true));
+        var legacyArParam = """{"AR":"ar_coin_master","ATK":5000}""";
+        Assert.True(arMatchAction.Run(legacyMissCtx, new MaaActionParam(7, "Global.AutoCombat.SelectSupport", "SelectSupport", legacyArParam, 0, default)));
+        Assert.Equal(1, legacyMissCtx.ClickedPoints.Count);
 
         sessions.EndRun("ss-1");
         return Task.CompletedTask;
@@ -1542,19 +1571,21 @@ internal static class Wave3ActionTests
                     var idx = (y * 96 + x) * 3;
                     if (mode == 0)
                     {
-                        // Distinct warm diagonal stripes
-                        var stripe = ((x + y) / 8) % 2 == 0;
-                        data[idx] = (byte)(stripe ? 30 : 210);
-                        data[idx + 1] = (byte)(stripe ? 180 : 60);
-                        data[idx + 2] = (byte)(stripe ? 245 : 40);
+                        // Distinct smooth warm/gold diagonal gradient + quadrant block
+                        var top = y < 48;
+                        var left = x < 48;
+                        data[idx] = (byte)(top ? 35 : 195);
+                        data[idx + 1] = (byte)(left ? 185 : 75);
+                        data[idx + 2] = (byte)((top == left) ? 240 : 60);
                     }
                     else
                     {
-                        // Distinct cool checkerboard
-                        var chk = ((x / 12) + (y / 12)) % 2 == 0;
-                        data[idx] = (byte)(chk ? 240 : 25);
-                        data[idx + 1] = (byte)(chk ? 50 : 220);
-                        data[idx + 2] = (byte)(chk ? 35 : 190);
+                        // Distinct orthogonal cool blue/teal quadrants
+                        var top = y < 48;
+                        var left = x < 48;
+                        data[idx] = (byte)(left ? 235 : 40);
+                        data[idx + 1] = (byte)(top ? 55 : 215);
+                        data[idx + 2] = (byte)(top ? 190 : 30);
                     }
                 }
             }
@@ -1586,8 +1617,8 @@ internal static class Wave3ActionTests
                     int b = f.Data[off], g = f.Data[off + 1], r = f.Data[off + 2];
                     var cb = (int)MathF.Round(-0.168736f * r - 0.331264f * g + 0.5f * b);
                     var cr = (int)MathF.Round(0.5f * r - 0.418688f * g - 0.081312f * b);
-                    c8[(oy * 8 + ox) * 2] = (sbyte)Math.Clamp(cb, -128, 127);
-                    c8[(oy * 8 + ox) * 2 + 1] = (sbyte)Math.Clamp(cr, -128, 127);
+                    c8[oy * 8 + ox] = (sbyte)Math.Clamp(cb, -128, 127);
+                    c8[64 + oy * 8 + ox] = (sbyte)Math.Clamp(cr, -128, 127);
                 }
             }
         }

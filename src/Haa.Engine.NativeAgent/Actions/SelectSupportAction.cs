@@ -1949,8 +1949,15 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 var arRoi = new MaaRect(595, cardTop, 145, Math.Max(40, cardBottom - cardTop));
                 var arReco = context.RunRecognition("TraverseMatch", frame, BuildTraverseArOverride(arName, arRoi));
                 card.ArMatched = Wave2ActionHelpers.IsRecognitionHit(arReco);
-                if (card.ArMatched && !card.ArMatchedNames.Contains(arName, StringComparer.Ordinal))
-                    card.ArMatchedNames.Add(arName);
+                if (card.ArMatched)
+                {
+                    if (!card.ArMatchedNames.Contains(arName, StringComparer.Ordinal))
+                        card.ArMatchedNames.Add(arName);
+                }
+                else
+                {
+                    card.ArName = "";
+                }
             }
 
             cards.Add(card);
@@ -1976,7 +1983,10 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         var charFallback = new List<SupportCandidateCard>();
         var arFallback = new List<SupportCandidateCard>();
         var avatarIndex = _avatarIndexProvider();
-        var v2Ready = avatarIndex is not null && avatarIndex.CharCount > 0 && IsRealImage(frame);
+        var realFrame = IsRealImage(frame);
+        var v2CharReady = avatarIndex is not null && avatarIndex.CharCount > 0 && realFrame;
+        var v2ArReady = avatarIndex is not null && avatarIndex.ArCount > 0 && realFrame;
+        var v2Ready = (targetChars.Count > 0 && v2CharReady) || (targetArNames.Count > 0 && v2ArReady);
 
         if (v2Ready)
         {
@@ -1989,51 +1999,67 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                     continue;
                 }
 
-                var wantChar = targetChars.Count > 0 && string.IsNullOrEmpty(card.CharacterName);
-                var arEmpty = targetArNames.Count > 0 && IsEmptyArSlot(frame, card.BandY0, card.BandY1);
-                var wantAr = targetArNames.Count > 0 && string.IsNullOrEmpty(card.ArName) && !arEmpty;
-                if (arEmpty && targetArNames.Count > 0)
+                if (targetChars.Count > 0)
                 {
-                    card.ArName = "";
-                    card.ArMatched = false;
-                }
-
-                if (wantChar)
-                {
-                    var avRoi = new MaaRect(488, card.BandY0, 104, card.BandY1 - card.BandY0);
-                    var hit = AvatarIdentifierV2.IdentifyAvatarRegion(frame, avRoi, avatarIndex);
-                    if (hit.Matched && !string.IsNullOrEmpty(hit.CharacterName))
-                    {
-                        card.CharacterName = hit.CharacterName.Trim().ToLowerInvariant();
-                        card.CharacterId = hit.CharacterId;
-                        if (!string.IsNullOrEmpty(hit.Element) &&
-                            (string.IsNullOrEmpty(card.Element) || card.Element is "default" or "god"))
-                        {
-                            card.Element = hit.Element.Trim().ToLowerInvariant();
-                        }
-                        if (hit.ElementUnknown && needsElement)
-                            charFallback.Add(card);
-                    }
-                    else
+                    if (!v2CharReady)
                     {
                         charFallback.Add(card);
                     }
+                    else if (string.IsNullOrEmpty(card.CharacterName))
+                    {
+                        var avRoi = new MaaRect(488, card.BandY0, 104, card.BandY1 - card.BandY0);
+                        var hit = AvatarIdentifierV2.IdentifyAvatarRegion(frame, avRoi, avatarIndex);
+                        if (hit.Matched && !string.IsNullOrEmpty(hit.CharacterName))
+                        {
+                            card.CharacterName = hit.CharacterName.Trim().ToLowerInvariant();
+                            card.CharacterId = hit.CharacterId;
+                            if (!string.IsNullOrEmpty(hit.Element) &&
+                                (string.IsNullOrEmpty(card.Element) || card.Element is "default" or "god"))
+                            {
+                                card.Element = hit.Element.Trim().ToLowerInvariant();
+                            }
+                            if (hit.ElementUnknown && needsElement)
+                                charFallback.Add(card);
+                        }
+                        else
+                        {
+                            charFallback.Add(card);
+                        }
+                    }
                 }
 
-                if (wantAr)
+                if (targetArNames.Count > 0)
                 {
-                    var arRoi = new MaaRect(611, card.BandY0, 104, card.BandY1 - card.BandY0);
-                    var arHit = AvatarIdentifierV2.IdentifyArRegion(frame, arRoi, avatarIndex);
-                    if (arHit.Matched && !string.IsNullOrEmpty(arHit.ArKey))
+                    if (!v2ArReady)
                     {
-                        card.ArName = arHit.ArKey;
-                        card.ArMatched = true;
-                        if (!card.ArMatchedNames.Contains(arHit.ArKey, StringComparer.Ordinal))
-                            card.ArMatchedNames.Add(arHit.ArKey);
+                        arFallback.Add(card);
                     }
                     else
                     {
-                        arFallback.Add(card);
+                        var arEmpty = IsEmptyArSlot(frame, card.BandY0, card.BandY1);
+                        var wantAr = string.IsNullOrEmpty(card.ArName) && !arEmpty;
+                        if (arEmpty)
+                        {
+                            card.ArName = "";
+                            card.ArMatched = false;
+                        }
+
+                        if (wantAr)
+                        {
+                            var arRoi = new MaaRect(611, card.BandY0, 104, card.BandY1 - card.BandY0);
+                            var arHit = AvatarIdentifierV2.IdentifyArRegion(frame, arRoi, avatarIndex);
+                            if (arHit.Matched && !string.IsNullOrEmpty(arHit.ArKey))
+                            {
+                                card.ArName = arHit.ArKey;
+                                card.ArMatched = true;
+                                if (!card.ArMatchedNames.Contains(arHit.ArKey, StringComparer.Ordinal))
+                                    card.ArMatchedNames.Add(arHit.ArKey);
+                            }
+                            else
+                            {
+                                arFallback.Add(card);
+                            }
+                        }
                     }
                 }
             }
