@@ -1306,20 +1306,34 @@ public static class Program
     {
         using var tmp = new TempDir();
 
-        // 1. Constructor maxWidth 16-byte alignment (default 560 matching combat_drink) and targetWidth preservation up to MaxWidth (4096)
+        // 1. Constructor maxWidth 16-byte alignment (default 560 matching combat_drink) and targetWidth clamping to InitializedMaxWidth
         using var defaultBridge = new TinyOcrBridge(tmp.Root);
         Assert.Equal(560, defaultBridge.InitializedMaxWidth);
         Assert.Equal(480, defaultBridge.ResolveAlignedTargetWidth(480));
-        Assert.Equal(4096, defaultBridge.ResolveAlignedTargetWidth(4096));
-        Assert.Equal(4096, defaultBridge.ResolveAlignedTargetWidth(8192));
+        Assert.Equal(560, defaultBridge.ResolveAlignedTargetWidth(560));
+        Assert.Equal(560, defaultBridge.ResolveAlignedTargetWidth(561));
+        Assert.Equal(560, defaultBridge.ResolveAlignedTargetWidth(4096));
+        Assert.Equal(560, defaultBridge.ResolveAlignedTargetWidth(8192));
         Assert.Equal(304, defaultBridge.ResolveAlignedTargetWidth(300));
         Assert.Equal(160, defaultBridge.ResolveAlignedTargetWidth(155));
         Assert.Equal(16, defaultBridge.ResolveAlignedTargetWidth(1));
 
         using var customBridge = new TinyOcrBridge(tmp.Root, maxWidth: 200);
         Assert.Equal(208, customBridge.InitializedMaxWidth);
-        Assert.Equal(480, customBridge.ResolveAlignedTargetWidth(480));
-        Assert.Equal(512, customBridge.ResolveAlignedTargetWidth(512));
+        Assert.Equal(160, customBridge.ResolveAlignedTargetWidth(160));
+        Assert.Equal(208, customBridge.ResolveAlignedTargetWidth(208));
+        Assert.Equal(208, customBridge.ResolveAlignedTargetWidth(480));
+        Assert.Equal(208, customBridge.ResolveAlignedTargetWidth(512));
+
+        // 1b. Optional tiny_abi_version validation (missing accepted for legacy DLLs, matching accepted, mismatched rejected)
+        Assert.True(TinyOcrBridge.ValidateAbiVersion(null, out var missingAbiErr), "Legacy DLL without tiny_abi_version export should be accepted.");
+        Assert.Equal("", missingAbiErr);
+        Assert.True(TinyOcrBridge.ValidateAbiVersion(TinyOcrBridge.SupportedAbiVersion, out var matchingAbiErr), "Matching tiny_abi_version should be accepted.");
+        Assert.Equal("", matchingAbiErr);
+        Assert.False(TinyOcrBridge.ValidateAbiVersion(TinyOcrBridge.SupportedAbiVersion + 1, out var higherAbiErr), "Mismatched higher tiny_abi_version should be rejected.");
+        Assert.Contains("ABI version mismatch", higherAbiErr);
+        Assert.False(TinyOcrBridge.ValidateAbiVersion(0, out var zeroAbiErr), "Mismatched zero tiny_abi_version should be rejected.");
+        Assert.Contains("ABI version mismatch", zeroAbiErr);
 
         // 2. 64-bit crop bounds validation before pinning
         var smallBuf = new byte[100];

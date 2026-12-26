@@ -125,10 +125,12 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
     public const int RcUnsupportedCpu = -2;
     public const int MaxBatch = 16;
     public const int MaxWidth = 4096;
+    public const int SupportedAbiVersion = 1;
 
     private readonly object _lock = new();
     private TinyOcrNativeHandle? _nativeHandle;
     private string[] _vocab = [];
+    private unsafe delegate* unmanaged[Cdecl]<int> _fnAbiVersion;
     private unsafe delegate* unmanaged[Cdecl]<int> _fnCpuSupported;
     private unsafe delegate* unmanaged[Cdecl]<nint, int, int*, nint> _fnCreate;
     private unsafe delegate* unmanaged[Cdecl]<nint, int, nint*, int*, int*, int*, int*, uint, int*, float*, int*, int> _fnRunBatchEx;
@@ -181,6 +183,16 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
             nint engineHandle;
             unsafe
             {
+                int? exportedAbiVersion = _fnAbiVersion != null ? _fnAbiVersion() : null;
+                if (!ValidateAbiVersion(exportedAbiVersion, out var abiError))
+                {
+                    ReleaseUnownedLibrary(ref libHandle);
+                    ClearFunctionPointers();
+                    IsAvailable = false;
+                    StatusDetail = abiError;
+                    return;
+                }
+
                 if (_fnCpuSupported() == 0)
                 {
                     ReleaseUnownedLibrary(ref libHandle);
@@ -274,8 +286,20 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
             throw new ArgumentOutOfRangeException(nameof(crop), $"Crop[{index}] byte span ({requiredEnd}) exceeds Buffer.Length ({crop.Buffer.Length}).");
     }
 
+    public static bool ValidateAbiVersion(int? exportedAbiVersion, out string error)
+    {
+        if (!exportedAbiVersion.HasValue || exportedAbiVersion.Value == SupportedAbiVersion)
+        {
+            error = "";
+            return true;
+        }
+
+        error = $"haa_ocr_tiny.dll ABI version mismatch: expected {SupportedAbiVersion}, got {exportedAbiVersion.Value}.";
+        return false;
+    }
+
     public int ResolveAlignedTargetWidth(int targetWidth)
-        => AlignWidth(targetWidth, MaxWidth);
+        => AlignWidth(targetWidth, InitializedMaxWidth);
 
     public IReadOnlyList<TinyOcrItemResult> RecognizeBatchBgr(
         IReadOnlyList<TinyOcrCrop> crops,
@@ -296,6 +320,9 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
             return [];
 
         var alignedWidth = ResolveAlignedTargetWidth(targetWidth);
+        if (alignedWidth < 16 || alignedWidth > InitializedMaxWidth)
+            return [];
+
         var results = new List<TinyOcrItemResult>(crops.Count);
 
         lock (_lock)
@@ -466,6 +493,7 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
             return false;
         }
 
+        NativeLibrary.TryGetExport(handle, "tiny_abi_version", out var pAbiVersion);
         NativeLibrary.TryGetExport(handle, "tiny_run_batch_bgr_ex", out var pBatchEx);
         NativeLibrary.TryGetExport(handle, "tiny_run_batch_bgr", out var pBatch);
         if (pBatchEx == nint.Zero && pBatch == nint.Zero)
@@ -474,6 +502,7 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
             return false;
         }
 
+        _fnAbiVersion = (delegate* unmanaged[Cdecl]<int>)pAbiVersion;
         _fnCpuSupported = (delegate* unmanaged[Cdecl]<int>)pCpu;
         _fnCreate = (delegate* unmanaged[Cdecl]<nint, int, int*, nint>)pCreate;
         _fnRunBatchEx = (delegate* unmanaged[Cdecl]<nint, int, nint*, int*, int*, int*, int*, uint, int*, float*, int*, int>)pBatchEx;
@@ -496,6 +525,7 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
     {
         unsafe
         {
+            _fnAbiVersion = null;
             _fnCpuSupported = null;
             _fnCreate = null;
             _fnRunBatchEx = null;
