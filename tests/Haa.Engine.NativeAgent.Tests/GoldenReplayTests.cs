@@ -429,7 +429,7 @@ internal static class GoldenReplayTests
             }
         }
 
-        Assert.True(totalCases >= 6, $"Expected at least 6 Wave 3A golden action cases, ran {totalCases}.");
+        Assert.True(totalCases >= 12, $"Expected at least 12 Wave 3 golden action cases, ran {totalCases}.");
         return Task.CompletedTask;
     }
 
@@ -520,6 +520,8 @@ internal static class GoldenReplayTests
         {
             CombatDrinkAction.HandlerName => new CombatDrinkAction(sessions, tinyOcr: null, guard, () => now, msg => logs.Add(msg)),
             AutoCombatAction.HandlerName => new AutoCombatAction(tmp.Root, sessions, store, tinyOcr: null, guard, () => now, msg => logs.Add(msg)),
+            FormationAction.HandlerName => new FormationAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => TraverseMetadataCatalog.Empty, log: msg => logs.Add(msg)),
+            SelectSupportAction.HandlerName => new SelectSupportAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => TraverseMetadataCatalog.Empty, clock: () => now, randomInt: (min, max) => (min + max) / 2, replayDumpPathOverride: "", log: msg => logs.Add(msg)),
             _ => throw new InvalidOperationException($"Unsupported Wave 3 action: '{handlerName}'.")
         };
 
@@ -564,6 +566,20 @@ internal static class GoldenReplayTests
                 {
                     var expRect = ParseRectOrNull(expClicks[idx] as JsonArray)!.Value;
                     Assert.Equal(expRect, ctx.ClickedBoxes[idx], $"{prefix}: clicked_boxes[{idx}]");
+                }
+            }
+
+            if (expected["clicked_points_in_boxes"] is JsonArray expPtBoxes)
+            {
+                Assert.Equal(expPtBoxes.Count, ctx.ClickedPoints.Count, $"{prefix}: clicked_points.Count");
+                for (var idx = 0; idx < expPtBoxes.Count; idx++)
+                {
+                    var expRect = ParseRectOrNull(expPtBoxes[idx] as JsonArray)!.Value;
+                    var (px, py) = ctx.ClickedPoints[idx];
+                    Assert.True(
+                        px >= expRect.X && px <= expRect.X + expRect.Width &&
+                        py >= expRect.Y && py <= expRect.Y + expRect.Height,
+                        $"{prefix}: clicked point ({px},{py}) outside expected box [{expRect.X},{expRect.Y},{expRect.Width},{expRect.Height}].");
                 }
             }
 
@@ -849,6 +865,20 @@ internal static class GoldenReplayTests
                 {
                     var expRect = ParseRectOrNull(expClicks[idx] as JsonArray)!.Value;
                     Assert.Equal(expRect, ctx.ClickedBoxes[idx], $"{prefix}: clicked_boxes[{idx}]");
+                }
+            }
+
+            if (expected["clicked_points_in_boxes"] is JsonArray expPtBoxes)
+            {
+                Assert.Equal(expPtBoxes.Count, ctx.ClickedPoints.Count, $"{prefix}: clicked_points.Count");
+                for (var idx = 0; idx < expPtBoxes.Count; idx++)
+                {
+                    var expRect = ParseRectOrNull(expPtBoxes[idx] as JsonArray)!.Value;
+                    var (px, py) = ctx.ClickedPoints[idx];
+                    Assert.True(
+                        px >= expRect.X && px <= expRect.X + expRect.Width &&
+                        py >= expRect.Y && py <= expRect.Y + expRect.Height,
+                        $"{prefix}: clicked point ({px},{py}) outside expected box [{expRect.X},{expRect.Y},{expRect.Width},{expRect.Height}].");
                 }
             }
 

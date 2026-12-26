@@ -8,17 +8,29 @@ using Haa.Engine.NativeAgent.Vision;
 namespace Haa.Engine.NativeAgent.Recognizers;
 
 /// <summary>
-/// Typed AR metadata entry parsed from assets/index/ar.json preserving both template path
-/// and effect tags required by SupportRuleVm (areff) evaluation.
+/// Typed character metadata entry parsed from assets/index/characters.json or characters_lowstar.json.
+/// </summary>
+public sealed record TraverseCharacterEntry(
+    string Name,
+    string VariantId,
+    string Element,
+    int Rarity,
+    string Weapon,
+    string Path);
+
+/// <summary>
+/// Typed AR metadata entry parsed from assets/index/ar.json preserving template path,
+/// rarity, and effect tags required by SupportRuleVm (areff) and Formation AR filtering.
 /// </summary>
 public sealed record TraverseArEntry(
     string Name,
     string Path,
-    IReadOnlyList<string> Effects);
+    IReadOnlyList<string> Effects,
+    int Rarity = 0);
 
 /// <summary>
-/// Read-only index catalog of character, low-star character, and AR template paths + effects
-/// loaded lazily from assets/index/{characters,characters_lowstar,ar}.json.
+/// Read-only index catalog of character, low-star character, AR, and UI template metadata
+/// loaded lazily from assets/index/{characters,characters_lowstar,ar,ui}.json.
 /// </summary>
 public sealed class TraverseMetadataCatalog
 {
@@ -26,12 +38,18 @@ public sealed class TraverseMetadataCatalog
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> LowstarPaths { get; }
     public IReadOnlyDictionary<string, string> ArPaths { get; }
     public IReadOnlyDictionary<string, TraverseArEntry> ArEntries { get; }
+    public IReadOnlyDictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>> CharacterEntries { get; }
+    public IReadOnlyDictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>> LowstarEntries { get; }
+    public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> UiMetadata { get; }
 
     public TraverseMetadataCatalog(
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> characterPaths,
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> lowstarPaths,
         IReadOnlyDictionary<string, string> arPaths,
-        IReadOnlyDictionary<string, TraverseArEntry>? arEntries = null)
+        IReadOnlyDictionary<string, TraverseArEntry>? arEntries = null,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>? characterEntries = null,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>? lowstarEntries = null,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? uiMetadata = null)
     {
         CharacterPaths = characterPaths;
         LowstarPaths = lowstarPaths;
@@ -47,12 +65,85 @@ public sealed class TraverseMetadataCatalog
                 built[name] = new TraverseArEntry(name, path, []);
             ArEntries = built;
         }
+
+        if (characterEntries is not null)
+        {
+            CharacterEntries = characterEntries;
+        }
+        else
+        {
+            var builtChars = new Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>(characterPaths.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, byId) in characterPaths)
+            {
+                var inner = new Dictionary<string, TraverseCharacterEntry>(byId.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var (idKey, path) in byId)
+                    inner[idKey] = new TraverseCharacterEntry(name, idKey, "", 0, "", path);
+                builtChars[name] = inner;
+            }
+            CharacterEntries = builtChars;
+        }
+
+        if (lowstarEntries is not null)
+        {
+            LowstarEntries = lowstarEntries;
+        }
+        else
+        {
+            var builtLow = new Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>(lowstarPaths.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, byElem) in lowstarPaths)
+            {
+                var inner = new Dictionary<string, TraverseCharacterEntry>(byElem.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var (elemKey, path) in byElem)
+                    inner[elemKey] = new TraverseCharacterEntry(name, "", elemKey, 0, "", path);
+                builtLow[name] = inner;
+            }
+            LowstarEntries = builtLow;
+        }
+
+        UiMetadata = uiMetadata ?? new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
     }
 
     public IReadOnlyList<string> GetArEffects(string? arName)
         => !string.IsNullOrWhiteSpace(arName) && ArEntries.TryGetValue(arName.Trim(), out var entry)
             ? entry.Effects
             : [];
+
+    public string GetUiTemplate(string section, string? key)
+    {
+        if (string.IsNullOrWhiteSpace(section) || string.IsNullOrWhiteSpace(key))
+            return "";
+        if (UiMetadata.TryGetValue(section.Trim(), out var map) &&
+            map.TryGetValue(key.Trim(), out var val) &&
+            !string.IsNullOrWhiteSpace(val))
+        {
+            return val.Trim();
+        }
+        return "";
+    }
+
+    public List<string> GetCharacterElements(string? name, int variantId = 0)
+    {
+        var result = new List<string>();
+        var key = (name ?? "").Trim();
+        if (string.IsNullOrEmpty(key) || !CharacterEntries.TryGetValue(key, out var variants))
+            return result;
+
+        if (variantId > 0)
+        {
+            var idKey = variantId.ToString("D2");
+            if (variants.TryGetValue(idKey, out var entry) && !string.IsNullOrWhiteSpace(entry.Element))
+                result.Add(entry.Element.Trim().ToLowerInvariant());
+            return result;
+        }
+
+        foreach (var entry in variants.Values)
+        {
+            var elem = (entry.Element ?? "").Trim().ToLowerInvariant();
+            if (!string.IsNullOrEmpty(elem) && !result.Contains(elem, StringComparer.Ordinal))
+                result.Add(elem);
+        }
+        return result;
+    }
 
     public static TraverseMetadataCatalog Empty { get; } = new(
         new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal),
@@ -66,10 +157,11 @@ public sealed class TraverseMetadataCatalog
         if (indexDir is null)
             return Empty;
 
-        var chars = ParseNestedPathMap(Path.Combine(indexDir, "characters.json"));
-        var lowstar = ParseNestedPathMap(Path.Combine(indexDir, "characters_lowstar.json"));
+        var (chars, charEntries) = ParseCharacterIndex(Path.Combine(indexDir, "characters.json"));
+        var (lowstar, lowstarEntries) = ParseLowstarIndex(Path.Combine(indexDir, "characters_lowstar.json"));
         var (arPaths, arEntries) = ParseArIndex(Path.Combine(indexDir, "ar.json"));
-        return new TraverseMetadataCatalog(chars, lowstar, arPaths, arEntries);
+        var uiMeta = ParseUiIndex(Path.Combine(indexDir, "ui.json"));
+        return new TraverseMetadataCatalog(chars, lowstar, arPaths, arEntries, charEntries, lowstarEntries, uiMeta);
     }
 
     public static string? ResolveIndexDirectory(string? workspaceRoot)
@@ -89,7 +181,9 @@ public sealed class TraverseMetadataCatalog
         foreach (var dir in candidates)
         {
             if (Directory.Exists(dir) &&
-                (File.Exists(Path.Combine(dir, "characters.json")) || File.Exists(Path.Combine(dir, "ar.json"))))
+                (File.Exists(Path.Combine(dir, "characters.json")) ||
+                 File.Exists(Path.Combine(dir, "ar.json")) ||
+                 File.Exists(Path.Combine(dir, "ui.json"))))
             {
                 return Path.GetFullPath(dir);
             }
@@ -97,9 +191,110 @@ public sealed class TraverseMetadataCatalog
         return null;
     }
 
-    private static Dictionary<string, IReadOnlyDictionary<string, string>> ParseNestedPathMap(string filePath)
+    private static (
+        Dictionary<string, IReadOnlyDictionary<string, string>> Paths,
+        Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>> Entries)
+        ParseCharacterIndex(string filePath)
     {
-        var result = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        var paths = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        var entries = new Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(filePath))
+            return (paths, entries);
+
+        try
+        {
+            if (JsonNode.Parse(File.ReadAllText(filePath)) is not JsonObject root)
+                return (paths, entries);
+
+            foreach (var (outerKey, outerNode) in root)
+            {
+                if (outerNode is not JsonObject outerObj)
+                    continue;
+                var innerPathMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                var innerEntryMap = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (innerKey, innerNode) in outerObj)
+                {
+                    if (innerNode is not JsonObject innerObj)
+                        continue;
+                    var pathStr = ReadCleanString(innerObj["path"]);
+                    var elem = ReadCleanString(innerObj["element"]).ToLowerInvariant();
+                    var weapon = ReadCleanString(innerObj["weapon"]).ToLowerInvariant();
+                    var rarity = ReadCleanInt(innerObj["rarity"]);
+                    if (!string.IsNullOrEmpty(pathStr))
+                        innerPathMap[innerKey] = pathStr;
+                    if (!string.IsNullOrEmpty(pathStr) || !string.IsNullOrEmpty(elem) || rarity > 0)
+                        innerEntryMap[innerKey] = new TraverseCharacterEntry(outerKey, innerKey, elem, rarity, weapon, pathStr);
+                }
+                if (innerPathMap.Count > 0)
+                    paths[outerKey] = innerPathMap;
+                if (innerEntryMap.Count > 0)
+                    entries[outerKey] = innerEntryMap;
+            }
+        }
+        catch
+        {
+            // Ignore malformed metadata JSON and fail closed on lookup.
+        }
+
+        return (paths, entries);
+    }
+
+    private static (
+        Dictionary<string, IReadOnlyDictionary<string, string>> Paths,
+        Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>> Entries)
+        ParseLowstarIndex(string filePath)
+    {
+        var paths = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
+        var entries = new Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(filePath))
+            return (paths, entries);
+
+        try
+        {
+            if (JsonNode.Parse(File.ReadAllText(filePath)) is not JsonObject root)
+                return (paths, entries);
+
+            foreach (var (outerKey, outerNode) in root)
+            {
+                if (outerNode is not JsonObject outerObj)
+                    continue;
+                var parentRarity = ReadCleanInt(outerObj["rarity"]);
+                var parentWeapon = ReadCleanString(outerObj["weapon"]).ToLowerInvariant();
+                var innerPathMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                var innerEntryMap = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (innerKey, innerNode) in outerObj)
+                {
+                    if (innerNode is not JsonObject innerObj)
+                        continue;
+                    var pathStr = ReadCleanString(innerObj["path"]);
+                    var rarity = ReadCleanInt(innerObj["rarity"]);
+                    if (rarity <= 0)
+                        rarity = parentRarity;
+                    var weapon = ReadCleanString(innerObj["weapon"]).ToLowerInvariant();
+                    if (string.IsNullOrEmpty(weapon) && !string.Equals(parentWeapon, "varies", StringComparison.Ordinal))
+                        weapon = parentWeapon;
+                    if (!string.IsNullOrEmpty(pathStr))
+                        innerPathMap[innerKey] = pathStr;
+                    if (!string.IsNullOrEmpty(pathStr) || rarity > 0)
+                        innerEntryMap[innerKey] = new TraverseCharacterEntry(outerKey, "", innerKey.Trim().ToLowerInvariant(), rarity, weapon, pathStr);
+                }
+                if (innerPathMap.Count > 0)
+                    paths[outerKey] = innerPathMap;
+                if (innerEntryMap.Count > 0)
+                    entries[outerKey] = innerEntryMap;
+            }
+        }
+        catch
+        {
+            // Ignore malformed metadata JSON.
+        }
+
+        return (paths, entries);
+    }
+
+    private static Dictionary<string, IReadOnlyDictionary<string, string>> ParseUiIndex(string filePath)
+    {
+        var result = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         if (!File.Exists(filePath))
             return result;
 
@@ -108,29 +303,24 @@ public sealed class TraverseMetadataCatalog
             if (JsonNode.Parse(File.ReadAllText(filePath)) is not JsonObject root)
                 return result;
 
-            foreach (var (outerKey, outerNode) in root)
+            foreach (var (sectionKey, sectionNode) in root)
             {
-                if (outerNode is not JsonObject outerObj)
+                if (sectionNode is not JsonObject sectionObj)
                     continue;
-                var innerMap = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var (innerKey, innerNode) in outerObj)
+                var inner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (itemKey, itemNode) in sectionObj)
                 {
-                    if (innerNode is JsonObject innerObj &&
-                        innerObj["path"] is JsonValue pv &&
-                        pv.GetValueKind() == JsonValueKind.String)
-                    {
-                        var pathStr = pv.GetValue<string>().Trim().Trim('"').Trim('\'');
-                        if (!string.IsNullOrEmpty(pathStr))
-                            innerMap[innerKey] = pathStr;
-                    }
+                    var val = ReadCleanString(itemNode);
+                    if (!string.IsNullOrEmpty(val))
+                        inner[itemKey] = val;
                 }
-                if (innerMap.Count > 0)
-                    result[outerKey] = innerMap;
+                if (inner.Count > 0)
+                    result[sectionKey] = inner;
             }
         }
         catch
         {
-            // Ignore malformed metadata JSON and fail closed on lookup.
+            // Ignore malformed ui.json.
         }
 
         return result;
@@ -153,18 +343,14 @@ public sealed class TraverseMetadataCatalog
                 if (node is not JsonObject obj)
                     continue;
 
-                var pathStr = "";
-                if (obj["path"] is JsonValue pv && pv.GetValueKind() == JsonValueKind.String)
-                {
-                    pathStr = pv.GetValue<string>().Trim().Trim('"').Trim('\'');
-                }
-
+                var pathStr = ReadCleanString(obj["path"]);
+                var rarity = ReadCleanInt(obj["rarity"]);
                 var effects = ParseEffectList(obj["effect"]);
                 if (!string.IsNullOrEmpty(pathStr))
                     paths[key] = pathStr;
 
-                if (!string.IsNullOrEmpty(pathStr) || effects.Count > 0)
-                    entries[key] = new TraverseArEntry(key, pathStr, effects);
+                if (!string.IsNullOrEmpty(pathStr) || effects.Count > 0 || rarity > 0)
+                    entries[key] = new TraverseArEntry(key, pathStr, effects, rarity);
             }
         }
         catch
@@ -173,6 +359,21 @@ public sealed class TraverseMetadataCatalog
         }
 
         return (paths, entries);
+    }
+
+    private static string ReadCleanString(JsonNode? node)
+        => node is JsonValue pv && pv.GetValueKind() == JsonValueKind.String
+            ? pv.GetValue<string>().Trim().Trim('"').Trim('\'')
+            : "";
+
+    private static int ReadCleanInt(JsonNode? node)
+    {
+        if (node is not JsonValue jv || jv.GetValueKind() is JsonValueKind.True or JsonValueKind.False)
+            return 0;
+        if (jv.TryGetValue<int>(out var i)) return i;
+        if (jv.TryGetValue<double>(out var d)) return (int)d;
+        if (jv.TryGetValue<string>(out var s) && int.TryParse(s.Trim(), out var parsed)) return parsed;
+        return 0;
     }
 
     private static IReadOnlyList<string> ParseEffectList(JsonNode? node)

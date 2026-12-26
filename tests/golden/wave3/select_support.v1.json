@@ -1,0 +1,208 @@
+{
+  "schema": "wave3_action_golden.v1",
+  "wave": "wave3",
+  "handler_name": "SelectSupport",
+  "legacy_source": "src/agent/custom/action/select_support.py",
+  "cases": [
+    {
+      "id": "v2_rule_single_page_selects_highest_atk_friend",
+      "description": "Scans FREE tab page 1 in Info2 mode, ranks 2 candidates by ATK with prefer_friend tie-break, and clicks inside the winning card box.",
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "PlayerLow", "box": [60, 195, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "90", "box": [65, 256, 40, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "70/70", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "9000", "box": [820, 240, 60, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "5100", "box": [820, 268, 60, 20], "score": 0.98 },
+
+            { "text": "PlayerHigh", "box": [60, 365, 140, 24], "score": 0.98 },
+            { "text": "战友", "box": [220, 365, 60, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 402, 60, 20], "score": 0.99 },
+            { "text": "110", "box": [65, 426, 45, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 355, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 355, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 410, 45, 20], "score": 0.98 },
+            { "text": "12500", "box": [820, 410, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 438, 50, 20], "score": 0.98 },
+            { "text": "7400", "box": [820, 438, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":1,\"friend_mode\":\"prefer_friend\",\"sort\":{\"mode\":\"atk\",\"descending\":true},\"fallback\":\"highest_atk\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [730, 362, 220, 95]
+        ],
+        "log_contains": [
+          "ATK 7400"
+        ]
+      }
+    },
+    {
+      "id": "v2_rule_multi_page_returns_and_relocates_winner_card",
+      "description": "Scans 2 pages where page 0 holds the winning card (ATK 8200) and page 1 holds a weaker card (ATK 4800), scrolls back to page 0, relocates winner on live screen, and clicks its exact box.",
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "Page0King", "box": [60, 205, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 242, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 195, 65, 20], "score": 0.98 },
+            { "text": "85/85", "box": [820, 195, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 250, 45, 20], "score": 0.98 },
+            { "text": "14000", "box": [820, 250, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 278, 50, 20], "score": 0.98 },
+            { "text": "8200", "box": [820, 278, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "Page1Weak", "box": [60, 395, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 432, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 385, 65, 20], "score": 0.98 },
+            { "text": "60/60", "box": [820, 385, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 440, 45, 20], "score": 0.98 },
+            { "text": "8000", "box": [820, 440, 60, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 468, 50, 20], "score": 0.98 },
+            { "text": "4800", "box": [820, 468, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "sticky": true,
+          "all_results": [
+            { "text": "Page0King", "box": [60, 205, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 242, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 195, 65, 20], "score": 0.98 },
+            { "text": "85/85", "box": [820, 195, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 250, 45, 20], "score": 0.98 },
+            { "text": "14000", "box": [820, 250, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 278, 50, 20], "score": 0.98 },
+            { "text": "8200", "box": [820, 278, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":2,\"sort\":{\"mode\":\"atk\",\"descending\":true},\"fallback\":\"highest_atk\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [730, 202, 220, 95]
+        ],
+        "log_contains": [
+          "ATK 8200"
+        ]
+      }
+    },
+    {
+      "id": "v2_rule_fail_fallback_returns_false_and_navigates_home",
+      "description": "When no candidate satisfies ATK >= 9999 and fallback is 'fail', SelectSupport refuses to click, navigates home, and returns false.",
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "PlayerNormal", "box": [60, 205, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 242, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 195, 65, 20], "score": 0.98 },
+            { "text": "70/70", "box": [820, 195, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 250, 45, 20], "score": 0.98 },
+            { "text": "9000", "box": [820, 250, 60, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 278, 50, 20], "score": 0.98 },
+            { "text": "5000", "box": [820, 278, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":1,\"filters\":[{\"field\":\"ATK\",\"op\":\"gte\",\"value\":9999}],\"fallback\":\"fail\"}}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [],
+        "executed_tasks": ["Global.GoBackToHomePage"]
+      }
+    }
+  ]
+}

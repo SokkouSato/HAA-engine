@@ -1,0 +1,211 @@
+{
+  "schema": "wave3_action_golden.v1",
+  "wave": "wave3",
+  "handler_name": "Formation",
+  "legacy_source": "src/agent/custom/action/formation.py",
+  "cases": [
+    {
+      "id": "empty_param_keeps_current_team",
+      "description": "Empty custom_action_param preserves the currently selected team without clicking or disbanding.",
+      "frames": ["blank_720p"],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Formation",
+          "custom_action_param": "",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [],
+        "executed_tasks": []
+      }
+    },
+    {
+      "id": "fast_modal_verify_matching_team_skips_disband_and_rebuild",
+      "description": "Reads non-zero TOTAL COST, opens team select modal, locates [选择中] row, verifies slot via TraverseMatch, closes modal, disables auto-combat ON, and skips disband/rebuild.",
+      "combat_configs": {
+        "fast_team.json": {
+          "team": {
+            "LEADER": { "name": "cthugha", "id": 1 },
+            "SUPPORT": { "position": 6 }
+          }
+        }
+      },
+      "initial_session": {
+        "current_lang": "cn",
+        "auto_combat_mode": true
+      },
+      "frames": [
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p"
+      ],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "45/80", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": true,
+          "box": [1120, 40, 44, 44],
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1015,
+          "hit": true,
+          "box": [1035, 202, 168, 82],
+          "results": [
+            { "text": "选择中", "box": [1035, 202, 168, 82], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [543, 199, 88, 88],
+          "results": [
+            { "text": "", "box": [543, 199, 88, 88], "score": 0.97 }
+          ]
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": true,
+          "box": [1120, 40, 44, 44],
+          "results": []
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 863,
+          "hit": true,
+          "box": [880, 18, 90, 40],
+          "results": [
+            { "text": "ON", "box": [880, 18, 90, 40], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Formation",
+          "custom_action_param": "fast_team.json",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [1120, 40, 44, 44],
+          [880, 18, 90, 40]
+        ],
+        "session": {
+          "auto_combat_mode": false
+        },
+        "log_contains": [
+          "skipping disband and rebuild"
+        ]
+      }
+    },
+    {
+      "id": "rebuild_cost_overload_dismisses_popup_and_returns_home",
+      "description": "Empty current team (0/50) skips disband, selects leader from grid, encounters TOTAL COST overload dialog, clicks confirm button, returns false, and navigates home.",
+      "combat_configs": {
+        "heavy_team.json": {
+          "team": {
+            "LEADER": { "name": "cthugha", "id": 1 },
+            "SUPPORT": { "position": 2 }
+          }
+        }
+      },
+      "initial_session": {
+        "current_lang": "cn"
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "0/50", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 20,
+          "hit": true,
+          "results": [
+            { "text": "LEADER", "box": [80, 102, 95, 30], "score": 0.98 },
+            { "text": "SUPPORT", "box": [252, 102, 105, 30], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [180, 220, 92, 92],
+          "results": [
+            { "text": "", "box": [180, 220, 92, 92], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "56/50", "box": [1140, 520, 90, 32], "score": 0.97 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 390,
+          "hit": true,
+          "results": [
+            { "text": "编队消耗超过上限，请减少消耗", "box": [420, 260, 420, 44], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 520,
+          "hit": true,
+          "results": [
+            { "text": "确定", "box": [580, 470, 130, 48], "score": 0.99 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Formation",
+          "custom_action_param": "heavy_team.json",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [45, 207, 120, 120],
+          [180, 220, 92, 92],
+          [580, 470, 130, 48]
+        ],
+        "executed_tasks": [
+          "UtilsOCR",
+          "UtilsOCR",
+          "UtilsOCR",
+          "Global.GoBackToHomePage"
+        ],
+        "log_contains": [
+          "TOTAL COST overload"
+        ]
+      }
+    }
+  ]
+}

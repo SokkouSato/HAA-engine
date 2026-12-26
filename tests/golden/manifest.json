@@ -171,7 +171,7 @@
     {
       "id": "wave3",
       "status": "active",
-      "description": "Wave 3A in-process native custom actions (AutoCombat, CombatDrink) bringing coverage to 15/17.",
+      "description": "Wave 3 in-process native custom actions (AutoCombat, CombatDrink, Formation, SelectSupport) bringing coverage to 17/17 = 100% zero-Python cutover.",
       "handlers": [
         {
           "name": "AutoCombat",
@@ -188,6 +188,22 @@
           "schema": "wave3_action_golden.v1",
           "legacy_source": "src/agent/custom/action/combat_drink.py",
           "sha256": "def02062053bcb5857f746311b4d42b4c22dc0d404614d7683c945f97407657a"
+        },
+        {
+          "name": "Formation",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave3/formation.v1.json",
+          "schema": "wave3_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/formation.py",
+          "sha256": "0e641182d47d4571be83b28657ccced2f4de37afd63703200a4c0db072394f8b"
+        },
+        {
+          "name": "SelectSupport",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave3/select_support.v1.json",
+          "schema": "wave3_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/select_support.py",
+          "sha256": "47fc5d8942c42e8dc362d21dd6dc459d0e4087572bb5f6a5b77078d8613b8199"
         }
       ]
     }

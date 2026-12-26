@@ -35,6 +35,7 @@ internal sealed class ScriptedWave2ActionContext : IMaaActionContext
     public Dictionary<string, bool> ActionResults { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, bool> TaskResults { get; } = new(StringComparer.Ordinal);
     public List<MaaRect> ClickedBoxes { get; } = [];
+    public List<(int X, int Y)> ClickedPoints { get; } = [];
     public List<string> ExecutedActions { get; } = [];
     public List<string> ExecutedTasks { get; } = [];
     public List<int> Sleeps { get; } = [];
@@ -130,7 +131,11 @@ internal sealed class ScriptedWave2ActionContext : IMaaActionContext
         return LastFrame;
     }
 
-    public bool Click(int x, int y, int contact = 0, int pressure = 1) => true;
+    public bool Click(int x, int y, int contact = 0, int pressure = 1)
+    {
+        ClickedPoints.Add((x, y));
+        return true;
+    }
     public bool TouchDown(int contact, int x, int y, int pressure = 1) => true;
     public bool TouchMove(int contact, int x, int y, int pressure = 1) => true;
     public bool TouchUp(int contact) => true;
@@ -433,7 +438,7 @@ internal static class Wave2ActionTests
         using var tmp = new TempDir();
         var (autoMode, autoSelected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("auto");
         Assert.Equal("auto", autoMode);
-        Assert.Equal(15, autoSelected.Count);
+        Assert.Equal(17, autoSelected.Count);
 
         var (_, wave1Selected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("wave1");
         Assert.Equal(6, wave1Selected.Count);
@@ -447,7 +452,7 @@ internal static class Wave2ActionTests
         Assert.True(wave2Selected.Contains("QuestSelect"));
 
         var reg = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(13, reg.RegisteredActionNames.Count);
+        Assert.Equal(15, reg.RegisteredActionNames.Count);
         Assert.Equal(2, reg.RegisteredRecognitionNames.Count);
         var diag = NativeAgentCatalog.Default.BuildDiagnosticCheck(reg, "auto", tmp.Root);
         Assert.Equal("ok", diag.Status);
