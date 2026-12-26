@@ -1,0 +1,143 @@
+{
+  "schema": "wave3_action_golden.v1",
+  "wave": "wave3",
+  "handler_name": "CombatDrink",
+  "legacy_source": "src/agent/custom/action/combat_drink.py",
+  "cases": [
+    {
+      "id": "consume_ap_row_merge_skips_stone_drinks_mini_and_updates_session",
+      "description": "Parses split-row OCR dialog, hard-refuses Transient Stone row, drinks Mini potion (+10 AP), confirms OK, and transactionally updates drink_times and remaining_ap.",
+      "initial_session": {
+        "current_lang": "cn",
+        "stage_ap_cost": 25,
+        "consumed_ap": 0,
+        "remaining_ap": 15,
+        "ap_upper_limit": 101
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 260,
+          "hit": true,
+          "results": [
+            { "text": "转光石", "box": [470, 236, 120, 34], "score": 0.99 },
+            { "text": "+101 剩余 50", "box": [620, 238, 180, 32], "score": 0.98 },
+            { "text": "微体力药", "box": [470, 324, 130, 34], "score": 0.97 },
+            { "text": "+10 剩余 4", "box": [620, 326, 160, 32], "score": 0.96 },
+            { "text": "半体力药", "box": [470, 412, 130, 34], "score": 0.97 },
+            { "text": "剩余 2", "box": [620, 414, 140, 32], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 282,
+          "hit": true,
+          "results": [
+            { "text": "确定", "box": [540, 460, 120, 44], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Drink1",
+          "custom_action_param": "{\"challenge_goal_mode\":\"consume_ap\",\"challenge_goal_value\":50}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [470, 324, 310, 34],
+          [540, 460, 120, 44]
+        ],
+        "session": {
+          "remaining_ap": 25,
+          "drink_times": {
+            "Mini": 1,
+            "RestoredAP": 10
+          }
+        }
+      }
+    },
+    {
+      "id": "budget_caps_mini_to_zero_drinks_half_with_ceil_max_ap_math",
+      "description": "When BudgetV1Document sets max_mini_potions=0 and max_half_potions=1, CombatDrink skips Mini, drinks Half using ceil(101/2)=51 restore math, and updates remaining_ap.",
+      "initial_session": {
+        "current_lang": "cn",
+        "stage_ap_cost": 25,
+        "consumed_ap": 0,
+        "remaining_ap": 10,
+        "ap_upper_limit": 101
+      },
+      "budget": {
+        "allow_premium": false,
+        "max_spent_ap": 80,
+        "max_runs": 4,
+        "max_mini_potions": 0,
+        "max_half_potions": 1,
+        "max_full_potions": 0
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 260,
+          "hit": true,
+          "results": [
+            { "text": "微体力 +10 剩余 5", "box": [470, 324, 320, 34], "score": 0.97 },
+            { "text": "半体力 剩余 3", "box": [470, 412, 320, 34], "score": 0.97 },
+            { "text": "全体力 +101 剩余 2", "box": [470, 500, 320, 34], "score": 0.97 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 282,
+          "hit": true,
+          "results": [
+            { "text": "确定", "box": [540, 460, 120, 44], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Drink1",
+          "custom_action_param": "{\"challenge_goal_mode\":\"consume_ap\",\"challenge_goal_value\":60}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [470, 412, 320, 34],
+          [540, 460, 120, 44]
+        ],
+        "session": {
+          "remaining_ap": 61,
+          "drink_times": {
+            "Mini": 0,
+            "Half": 1,
+            "RestoredAP": 51
+          }
+        }
+      }
+    },
+    {
+      "id": "pre_drink_zero_target_ap_refuses_and_returns_home",
+      "description": "PreDrink with target_ap=0 refuses to drink, closes popup, and navigates back to homepage via Global.GoBackToHomePage.",
+      "initial_session": {
+        "current_lang": "cn"
+      },
+      "frames": ["blank_720p"],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.PreDrink",
+          "custom_action_param": "{\"challenge_goal_mode\":\"consume_ap\",\"challenge_goal_value\":0}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [],
+        "executed_tasks": ["UtilsOCR", "Global.GoBackToHomePage"]
+      }
+    }
+  ]
+}

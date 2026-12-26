@@ -216,6 +216,7 @@ public static class Program
             ("GoldenParity (wave1_action_golden.v1): passes all six Wave 1 native action golden fixtures", GoldenReplayTests.TestWave1ActionGoldenFixturesAsync),
             ("GoldenParity (wave2_action_golden.v1): passes all five Wave 2A native action golden fixtures", GoldenReplayTests.TestWave2ActionGoldenFixturesAsync),
             ("GoldenParity (wave2b_recognizer_golden.v1): passes TraverseMatch and GroupAvatarInfo golden fixtures", GoldenReplayTests.TestWave2BRecognizerGoldenFixturesAsync),
+            ("GoldenParity (wave3_action_golden.v1): passes CombatDrink and AutoCombat Wave 3A golden fixtures", GoldenReplayTests.TestWave3ActionGoldenFixturesAsync),
             ("Wave2A: GoBack homepage pixel check, announcement filter, revive guard, TOCTOU, and modal recovery", Wave2ActionTests.TestGoBackActionAsync),
             ("Wave2A: WeeklyMission JP/TW/CN scan, cross-language progress migration, and atomic state persistence", Wave2ActionTests.TestWeeklyMissionActionAsync),
             ("Wave2A: TeamSelect and CloseTeamSelect scroll direction, stall guard, RANK abort, and modal close", Wave2ActionTests.TestTeamSelectAndCloseActionsAsync),
@@ -226,7 +227,10 @@ public static class Program
             ("Wave2B: AvatarIdentifierV2 real-index 4,091-char parity and latency benchmark", VisionAndRecognizerTests.TestAvatarIdentifierV2RealIndexAndBenchmarkAsync),
             ("Wave2B: TraverseMatchRecognizer early-stop, dominance, portrait verification, and jpg fallback", VisionAndRecognizerTests.TestTraverseMatchRecognizerUnitAsync),
             ("Wave2B: GroupAvatarInfoRecognizer AvatarIdentifierV2 fast path, fallback, fuzzy OCR, and seed stats", VisionAndRecognizerTests.TestGroupAvatarInfoRecognizerUnitAsync),
-            ("Wave2B: Wave2BRecognizerModule and 13-handler NativeAgentCatalog C-ABI lifecycle", VisionAndRecognizerTests.TestWave2BModuleAnd13HandlerCatalogAsync),
+            ("Wave2B: Wave2BRecognizerModule and 15-handler NativeAgentCatalog C-ABI lifecycle", VisionAndRecognizerTests.TestWave2BModuleAnd13HandlerCatalogAsync),
+            ("Wave3A: CombatDrink OCR row-merge, ceil(MaxAp/2), BudgetV1Document caps, Ranpoil, and session sync", Wave3ActionTests.TestCombatDrinkActionAsync),
+            ("Wave3A: AutoCombat grid drag/swap, MENU brightness defeat retreat, loot log, and script config", Wave3ActionTests.TestAutoCombatActionAsync),
+            ("Wave3A: Wave3NativeAgentModule and 15/17 NativeAgentCatalog registration", Wave3ActionTests.TestWave3ModuleAnd15HandlerCatalogAsync),
             ("Wave0: MaaCustomHandlerRegistry GCHandle lifecycle, rollback on failure, and C-ABI callback pointers", TestCustomHandlerRegistryLifecycleAsync),
             ("Wave0: MaaExecutionBackend registers native handlers and injects HAA_AGENT_SKIP_HANDLERS", TestSkipHandlersEnvPropagationAsync),
             ("CLI/Diagnostics: --native-handlers auto|none|<csv> wiring in haa doctor and haa_diagnose_inspect", TestCliAndDoctorNativeHandlersAsync),
@@ -641,8 +645,8 @@ public static class Program
     {
         using var tmp = new TempDir();
         var reg = Wave1NativeAgentRegistration.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(13, reg.Count);
-        Assert.Equal("CloseTeamSelect,Counter,Debug,DungeonFail,GoBack,GroupAvatarInfo,InfoShareAction,MissionLogic,QuestSelect,ResourceRecord,TeamSelect,TraverseMatch,WeeklyMission", reg.BuildSkipHandlersEnvValue());
+        Assert.Equal(15, reg.Count);
+        Assert.Equal("AutoCombat,CloseTeamSelect,CombatDrink,Counter,Debug,DungeonFail,GoBack,GroupAvatarInfo,InfoShareAction,MissionLogic,QuestSelect,ResourceRecord,TeamSelect,TraverseMatch,WeeklyMission", reg.BuildSkipHandlersEnvValue());
 
         var actionPtr = MaaCustomHandlerRegistry.GetActionCallbackPointer();
         var recoPtr = MaaCustomHandlerRegistry.GetRecognitionCallbackPointer();
@@ -661,10 +665,10 @@ public static class Program
             registerRecognition: (_, name, cb, arg) => { registeredRecos.Add((name, cb, arg)); return true; },
             unregisterRecognition: (_, name) => { unregisteredRecos.Add(name); return true; });
 
-        Assert.Equal(11, binding.RegisteredActionCount);
+        Assert.Equal(13, binding.RegisteredActionCount);
         Assert.Equal(2, binding.RegisteredRecognitionCount);
-        Assert.Equal(13, binding.ActivePinCount);
-        Assert.Equal(11, registered.Count);
+        Assert.Equal(15, binding.ActivePinCount);
+        Assert.Equal(13, registered.Count);
         Assert.Equal(2, registeredRecos.Count);
         Assert.True(registered.All(r => r.Cb == actionPtr && r.Arg != nint.Zero));
         Assert.True(registeredRecos.All(r => r.Cb == recoPtr && r.Arg != nint.Zero));
@@ -679,10 +683,10 @@ public static class Program
         binding.Dispose();
         Assert.True(binding.IsDisposed);
         Assert.Equal(0, binding.ActivePinCount);
-        Assert.Equal(11, unregistered.Count);
+        Assert.Equal(13, unregistered.Count);
         Assert.Equal(2, unregisteredRecos.Count);
         binding.Dispose(); // idempotent second call must not throw
-        Assert.Equal(11, unregistered.Count);
+        Assert.Equal(13, unregistered.Count);
         Assert.Equal(2, unregisteredRecos.Count);
 
         // Rollback test: if 3rd registration fails, first 2 GCHandles MUST be unregistered & freed
@@ -757,7 +761,7 @@ public static class Program
         // Mode parser checks
         var (mAuto, listAuto) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("auto");
         Assert.Equal("auto", mAuto);
-        Assert.Equal(13, listAuto.Count);
+        Assert.Equal(15, listAuto.Count);
 
         var (mNone, listNone) = Wave1NativeAgentRegistration.ParseNativeHandlersMode("none");
         Assert.Equal("none", mNone);

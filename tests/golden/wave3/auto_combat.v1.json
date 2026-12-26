@@ -1,0 +1,232 @@
+{
+  "schema": "wave3_action_golden.v1",
+  "wave": "wave3",
+  "handler_name": "AutoCombat",
+  "legacy_source": "src/agent/custom/action/auto_combat.py",
+  "cases": [
+    {
+      "id": "official_auto_combat_completes_updates_ap_and_logs_settlement_without_middle_dot",
+      "description": "Official auto combat enables Global.AutoCombat.Enable, detects settlement replay button, records completed_runs/consumed_ap/remaining_ap, and emits clean Chinese summary log.",
+      "initial_session": {
+        "combat_set": true,
+        "auto_combat_mode": false,
+        "counter": 1,
+        "completed_runs": 0,
+        "stage_ap_cost": 25,
+        "consumed_ap": 0,
+        "remaining_ap": 90,
+        "ap_upper_limit": 120,
+        "challenge_goal_mode": "consume_ap",
+        "challenge_goal_value": 100
+      },
+      "frames": ["bright_menu_720p", "settlement_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": true,
+          "results": [
+            { "text": "MENU", "box": [20, 12, 80, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 424,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1020,
+          "hit": true,
+          "results": [
+            { "text": "再次挑战", "box": [1060, 520, 140, 44], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 330,
+          "hit": true,
+          "results": [
+            { "text": "+12,345", "box": [360, 112, 120, 34], "score": 0.96 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat",
+          "custom_action_param": "",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "executed_tasks": ["Global.AutoCombat.Enable"],
+        "session": {
+          "auto_combat_mode": true,
+          "completed_runs": 1,
+          "consumed_ap": 25,
+          "remaining_ap": 65,
+          "last_loot_summary": "金币 +12345",
+          "last_loot_run_index": 1
+        },
+        "log_contains": [
+          "第 1 次连战完成",
+          "本次消耗 25 体力，累计消耗 25/100 体力",
+          "剩余体力 65/120",
+          "获得战利品：金币 +12345"
+        ]
+      }
+    },
+    {
+      "id": "dimmed_menu_overlay_triggers_defeat_detection_and_safe_retreat",
+      "description": "Darkened 720p frame causes MENU brightness check to reject overlay, detects party wipe prompt, clicks safe Retreat button (never Transient Stone revive), and returns false.",
+      "initial_session": {
+        "combat_set": true,
+        "auto_combat_mode": true,
+        "completed_runs": 0,
+        "stage_ap_cost": 25,
+        "consumed_ap": 0
+      },
+      "frames": ["dim_menu_720p", "dim_menu_720p", "blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": true,
+          "results": [
+            { "text": "MENU", "box": [20, 12, 80, 32], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 120,
+          "hit": true,
+          "results": [
+            { "text": "全队已被打倒", "box": [420, 160, 240, 48], "score": 0.97 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 160,
+          "hit": true,
+          "results": [
+            { "text": "撤退", "box": [320, 480, 150, 48], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 4,
+          "hit": true,
+          "results": [
+            { "text": "返回", "box": [20, 18, 90, 40], "score": 0.97 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat",
+          "custom_action_param": "",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [320, 480, 150, 48]
+        ],
+        "session": {
+          "completed_runs": 0,
+          "consumed_ap": 0
+        }
+      }
+    },
+    {
+      "id": "scripted_combat_detects_leader_swipes_grid_and_completes_on_touch_screen",
+      "description": "Loads data/auto_combat/sample.json, detects leader via fight/L.png, executes U/R grid swipe, clicks TOUCH SCREEN on victory, and records run progress.",
+      "combat_configs": {
+        "sample.json": {
+          "combat": { "auto_skill": false, "speed_4x": false, "mode": "script" },
+          "fight": {
+            "pos": { "1": [0, 0], "2": [1, 0] },
+            "action": {
+              "0": { "char": "1", "action": ["R", "U"] }
+            }
+          }
+        }
+      },
+      "initial_session": {
+        "combat_set": true,
+        "auto_combat_mode": false,
+        "counter": 1,
+        "completed_runs": 0,
+        "stage_ap_cost": 20,
+        "consumed_ap": 0,
+        "remaining_ap": 60,
+        "ap_upper_limit": 100
+      },
+      "frames": ["bright_menu_720p", "bright_menu_720p", "bright_menu_720p", "blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsTemplateMatch",
+          "roi_x": 647,
+          "hit": true,
+          "box": [700, 400, 30, 30],
+          "results": [
+            { "text": "", "box": [700, 400, 30, 30], "score": 0.95 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": true,
+          "results": [
+            { "text": "MENU", "box": [20, 12, 80, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 649,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 424,
+          "hit": true,
+          "results": [
+            { "text": "TOUCH SCREEN", "box": [500, 645, 220, 40], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat",
+          "custom_action_param": "sample.json",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "executed_actions": ["UtilsTemplateMatch", "UtilsSwipe", "UtilsClick"],
+        "clicked_boxes": [
+          [500, 645, 220, 40]
+        ],
+        "session": {
+          "completed_runs": 1,
+          "consumed_ap": 20,
+          "remaining_ap": 40
+        }
+      }
+    }
+  ]
+}

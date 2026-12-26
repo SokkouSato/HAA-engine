@@ -124,7 +124,8 @@ public sealed class NativeAgentCatalog
     public static NativeAgentCatalog Default { get; } = new([
         new Wave1NativeHandlerModule(),
         new Wave2NativeAgentModule(),
-        new Wave2BRecognizerModule()
+        new Wave2BRecognizerModule(),
+        new Wave3NativeAgentModule()
     ]);
 
     private readonly IReadOnlyList<INativeHandlerModule> _modules;

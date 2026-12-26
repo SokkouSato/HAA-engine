@@ -858,7 +858,7 @@ internal static class VisionAndRecognizerTests
 
         var (autoMode, autoSelected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("auto");
         Assert.Equal("auto", autoMode);
-        Assert.Equal(13, autoSelected.Count);
+        Assert.Equal(15, autoSelected.Count);
 
         var (_, wave2bSelected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("wave2b");
         Assert.Equal(2, wave2bSelected.Count);
@@ -866,8 +866,8 @@ internal static class VisionAndRecognizerTests
         Assert.Equal("TraverseMatch", wave2bSelected[1]);
 
         var reg = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(13, reg.Count);
-        Assert.Equal(11, reg.RegisteredActionNames.Count);
+        Assert.Equal(15, reg.Count);
+        Assert.Equal(13, reg.RegisteredActionNames.Count);
         Assert.Equal(2, reg.RegisteredRecognitionNames.Count);
         Assert.True(reg.TryGetRecognition("TraverseMatch", out _));
         Assert.True(reg.TryGetRecognition("GroupAvatarInfo", out _));
@@ -876,10 +876,10 @@ internal static class VisionAndRecognizerTests
 
         var diag = NativeAgentCatalog.Default.BuildDiagnosticCheck(reg, "auto", tmp.Root);
         Assert.Equal("ok", diag.Status);
-        Assert.Contains("actions=11, recognizers=2", diag.Message);
-        Assert.Contains("modules=wave1,wave2,wave2b", diag.Message);
+        Assert.Contains("actions=13, recognizers=2", diag.Message);
+        Assert.Contains("modules=wave1,wave2,wave2b,wave3", diag.Message);
 
-        // Verify C-ABI attachment & cleanup covers all 11 actions + 2 recognizers = 13 pins
+        // Verify C-ABI attachment & cleanup covers all 13 actions + 2 recognizers = 15 pins
         var regActions = new List<string>();
         var regRecos = new List<string>();
         var unregActions = new List<string>();
@@ -892,15 +892,15 @@ internal static class VisionAndRecognizerTests
             registerRecognition: (_, name, cb, arg) => { Assert.True(cb != nint.Zero && arg != nint.Zero); regRecos.Add(name); return true; },
             unregisterRecognition: (_, name) => { unregRecos.Add(name); return true; });
 
-        Assert.Equal(11, binding.RegisteredActionCount);
+        Assert.Equal(13, binding.RegisteredActionCount);
         Assert.Equal(2, binding.RegisteredRecognitionCount);
-        Assert.Equal(13, binding.ActivePinCount);
-        Assert.Equal(11, regActions.Count);
+        Assert.Equal(15, binding.ActivePinCount);
+        Assert.Equal(13, regActions.Count);
         Assert.Equal(2, regRecos.Count);
 
         binding.Dispose();
         Assert.Equal(0, binding.ActivePinCount);
-        Assert.Equal(11, unregActions.Count);
+        Assert.Equal(13, unregActions.Count);
         Assert.Equal(2, unregRecos.Count);
 
         return Task.CompletedTask;

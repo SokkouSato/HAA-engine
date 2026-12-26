@@ -167,6 +167,29 @@
           "sha256": "4badd6b75b6dfda9614eaf579396b7ffcfcfb54695d813eab01b2cdfe2cde61a"
         }
       ]
+    },
+    {
+      "id": "wave3",
+      "status": "active",
+      "description": "Wave 3A in-process native custom actions (AutoCombat, CombatDrink) bringing coverage to 15/17.",
+      "handlers": [
+        {
+          "name": "AutoCombat",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave3/auto_combat.v1.json",
+          "schema": "wave3_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/auto_combat.py",
+          "sha256": "a3d92b8367d17201294e21e83147bb90520b653af55cf5a511049b7ff1332fd8"
+        },
+        {
+          "name": "CombatDrink",
+          "kind": "custom_action",
+          "fixture": "tests/golden/wave3/combat_drink.v1.json",
+          "schema": "wave3_action_golden.v1",
+          "legacy_source": "src/agent/custom/action/combat_drink.py",
+          "sha256": "def02062053bcb5857f746311b4d42b4c22dc0d404614d7683c945f97407657a"
+        }
+      ]
     }
   ]
 }

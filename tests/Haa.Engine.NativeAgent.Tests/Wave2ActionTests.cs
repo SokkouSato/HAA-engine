@@ -47,6 +47,9 @@ internal sealed class ScriptedWave2ActionContext : IMaaActionContext
             "small" => new MaaBgrFrame(new byte[3], 1, 1, 3),
             "homepage_yellow" => CreateHomepageYellowFrame(),
             "blank_720p" => new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3),
+            "bright_menu_720p" => Wave3ActionTests.CreateBrightMenuFrame(),
+            "dim_menu_720p" => Wave3ActionTests.CreateDimMenuFrame(),
+            "settlement_720p" => Wave3ActionTests.CreateSettlementFrameWithLootPixels(),
             _ => throw new ArgumentException($"Unknown frame preset '{preset}'.", nameof(preset))
         };
     }
@@ -430,7 +433,7 @@ internal static class Wave2ActionTests
         using var tmp = new TempDir();
         var (autoMode, autoSelected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("auto");
         Assert.Equal("auto", autoMode);
-        Assert.Equal(13, autoSelected.Count);
+        Assert.Equal(15, autoSelected.Count);
 
         var (_, wave1Selected) = NativeAgentCatalog.Default.ParseNativeHandlersMode("wave1");
         Assert.Equal(6, wave1Selected.Count);
@@ -444,11 +447,11 @@ internal static class Wave2ActionTests
         Assert.True(wave2Selected.Contains("QuestSelect"));
 
         var reg = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto");
-        Assert.Equal(11, reg.RegisteredActionNames.Count);
+        Assert.Equal(13, reg.RegisteredActionNames.Count);
         Assert.Equal(2, reg.RegisteredRecognitionNames.Count);
         var diag = NativeAgentCatalog.Default.BuildDiagnosticCheck(reg, "auto", tmp.Root);
         Assert.Equal("ok", diag.Status);
-        Assert.Contains("modules=wave1,wave2,wave2b", diag.Message);
+        Assert.Contains("modules=wave1,wave2,wave2b,wave3", diag.Message);
         Assert.Contains("QuestSelect", diag.Message);
 
         return Task.CompletedTask;

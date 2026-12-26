@@ -38,7 +38,10 @@ SUPPORT_REPLAY_JSONL_SCHEMA = "support_replay_dump.v1.jsonl"
 WAVE1_ACTION_SCHEMA = "wave1_action_golden.v1"
 WAVE2_ACTION_SCHEMA = "wave2_action_golden.v1"
 WAVE2B_RECOGNIZER_SCHEMA = "wave2b_recognizer_golden.v1"
-WAVE2_VALID_FRAMES = frozenset({"small", "homepage_yellow", "blank_720p"})
+WAVE3_ACTION_SCHEMA = "wave3_action_golden.v1"
+WAVE2_VALID_FRAMES = frozenset(
+    {"small", "homepage_yellow", "blank_720p", "bright_menu_720p", "dim_menu_720p", "settlement_720p"}
+)
 
 SANITIZED_JSONL_CARD_FIELDS = frozenset(
     {
@@ -1657,6 +1660,9 @@ def verify_wave1_action_fixtures(repo_root: Path, manifest: dict[str, Any]) -> l
                 continue
             if schema == WAVE2B_RECOGNIZER_SCHEMA:
                 errors.extend(_verify_wave2b_recognizer_fixture(h_name, data))
+                continue
+            if schema == WAVE3_ACTION_SCHEMA:
+                errors.extend(_verify_wave2_action_fixture(h_name, data))
                 continue
             if schema != WAVE1_ACTION_SCHEMA:
                 errors.append(f"Handler {h_name!r} fixture has unsupported schema {schema!r}")

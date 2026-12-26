@@ -395,6 +395,197 @@ internal static class GoldenReplayTests
         return Task.CompletedTask;
     }
 
+    public static Task TestWave3ActionGoldenFixturesAsync()
+    {
+        var repoRoot = FindRepoRoot();
+        var manifestPath = Path.Combine(repoRoot, "tests", "golden", "manifest.json");
+        var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+
+        var totalCases = 0;
+        foreach (var wave in manifest["waves"]!.AsArray().OfType<JsonObject>())
+        {
+            if (!string.Equals(wave["status"]?.GetValue<string>(), "active", StringComparison.Ordinal))
+                continue;
+
+            foreach (var h in wave["handlers"]!.AsArray().OfType<JsonObject>())
+            {
+                if (!string.Equals(h["schema"]?.GetValue<string>(), "wave3_action_golden.v1", StringComparison.Ordinal))
+                    continue;
+
+                var handlerName = h["name"]!.GetValue<string>();
+                var rel = h["fixture"]!.GetValue<string>();
+                var fullPath = Path.Combine(repoRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                var fixture = JsonNode.Parse(File.ReadAllText(fullPath))!.AsObject();
+
+                Assert.Equal("wave3_action_golden.v1", fixture["schema"]!.GetValue<string>());
+                Assert.Equal(handlerName, fixture["handler_name"]!.GetValue<string>());
+
+                foreach (var testCase in fixture["cases"]!.AsArray().OfType<JsonObject>())
+                {
+                    var caseId = testCase["id"]!.GetValue<string>();
+                    RunWave3ActionCase($"wave3/{handlerName}/{caseId}", handlerName, testCase);
+                    totalCases++;
+                }
+            }
+        }
+
+        Assert.True(totalCases >= 6, $"Expected at least 6 Wave 3A golden action cases, ran {totalCases}.");
+        return Task.CompletedTask;
+    }
+
+    private static void RunWave3ActionCase(string prefix, string handlerName, JsonObject testCase)
+    {
+        using var tmp = new TempDir();
+        SeedInitialState(tmp.Root, testCase["initial_state"] as JsonObject);
+
+        if (testCase["combat_configs"] is JsonObject cfgMap)
+        {
+            var acDir = Path.Combine(tmp.Root, "data", "auto_combat");
+            Directory.CreateDirectory(acDir);
+            foreach (var (relName, cfgNode) in cfgMap)
+            {
+                if (cfgNode is null) continue;
+                var fullCfg = Path.Combine(acDir, relName.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(fullCfg)!);
+                File.WriteAllText(fullCfg, cfgNode.ToJsonString());
+            }
+        }
+
+        var now = ParseTimestamp(testCase["timestamp_utc"]?.GetValue<string>());
+        BudgetV1Document? budget = null;
+        if (testCase["budget"] is JsonObject bObj)
+        {
+            budget = new BudgetV1Document(
+                Schema: "budget.v1",
+                IntentId: $"wave3-{prefix}",
+                ContentDigest: "golden-digest",
+                AllowPremium: bObj["allow_premium"]?.GetValue<bool>() ?? false,
+                MaxSpentAp: bObj["max_spent_ap"] is JsonValue msa && msa.TryGetValue<int>(out var msaVal) ? msaVal : null,
+                MaxRuns: bObj["max_runs"] is JsonValue mr && mr.TryGetValue<int>(out var mrVal) ? mrVal : null,
+                MaxMiniPotions: bObj["max_mini_potions"]?.GetValue<int>() ?? 0,
+                MaxHalfPotions: bObj["max_half_potions"]?.GetValue<int>() ?? 0,
+                MaxFullPotions: bObj["max_full_potions"]?.GetValue<int>() ?? 0,
+                StrictMode: true,
+                CloseController: false,
+                GeneratedAtUtc: now);
+        }
+
+        var sessions = new NativeSessionStore();
+        var sessionKey = testCase["session_key"]?.GetValue<string>() ?? $"wave3-{prefix}";
+        var sessionFile = Path.Combine(tmp.Root, "wave3.session.json");
+        sessions.BeginRun(sessionKey, sessionFile, budget);
+
+        var store = new AtomicStateStore(tmp.Root);
+        var logs = new List<string>();
+        var guard = new NativeTimeoutGuard(() => now);
+
+        if (testCase["initial_session"] is JsonObject initSess)
+            sessions.Update(sessionKey, s => ApplySessionOverrides(s, initSess));
+
+        var ctx = new ScriptedWave2ActionContext { SessionKey = sessionKey };
+        if (testCase["node_data"] is JsonObject ndObj)
+        {
+            foreach (var (k, v) in ndObj)
+            {
+                if (v is null) continue;
+                ctx.NodeData[k] = v is JsonValue jv && jv.GetValueKind() == JsonValueKind.String
+                    ? jv.GetValue<string>()
+                    : v.ToJsonString();
+            }
+        }
+        if (testCase["frames"] is JsonArray frameArr)
+        {
+            foreach (var f in frameArr)
+            {
+                if (f is JsonValue fv && fv.GetValueKind() == JsonValueKind.String)
+                    ctx.Frames.Add(ScriptedWave2ActionContext.CreateFrame(fv.GetValue<string>()));
+            }
+        }
+        if (testCase["recognition_responses"] is JsonArray recoArr)
+        {
+            foreach (var r in recoArr.OfType<JsonObject>())
+            {
+                var entry = r["entry"]!.GetValue<string>();
+                int? roiX = r["roi_x"] is JsonValue rxv && rxv.TryGetValue<int>(out var rx) ? rx : null;
+                var hit = r["hit"]?.GetValue<bool>() ?? false;
+                MaaRect? box = ParseRectOrNull(r["box"] as JsonArray);
+                var filtered = ParseOcrItems(r["results"] as JsonArray);
+                var all = ParseOcrItems(r["all_results"] as JsonArray);
+                var sticky = r["sticky"]?.GetValue<bool>() ?? false;
+                ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(entry, roiX, hit, box, filtered, all, sticky));
+            }
+        }
+
+        IMaaCustomAction action = handlerName switch
+        {
+            CombatDrinkAction.HandlerName => new CombatDrinkAction(sessions, tinyOcr: null, guard, () => now, msg => logs.Add(msg)),
+            AutoCombatAction.HandlerName => new AutoCombatAction(tmp.Root, sessions, store, tinyOcr: null, guard, () => now, msg => logs.Add(msg)),
+            _ => throw new InvalidOperationException($"Unsupported Wave 3 action: '{handlerName}'.")
+        };
+
+        foreach (var step in testCase["steps"]!.AsArray().OfType<JsonObject>())
+        {
+            ctx.IsStopping = step["is_stopping"]?.GetValue<bool>() ?? false;
+            var ret = action.Run(ctx, BuildActionParam(step, handlerName));
+            Assert.Equal(step["expected_return"]!.GetValue<bool>(), ret, $"{prefix}: return mismatch.");
+        }
+
+        if (testCase["expected"] is JsonObject expected)
+        {
+            var finalSession = sessions.GetSnapshot(sessionKey);
+            if (expected["session"] is JsonObject expSess)
+            {
+                foreach (var (k, v) in expSess)
+                {
+                    switch (k)
+                    {
+                        case "auto_combat_mode": Assert.Equal(v!.GetValue<bool>(), finalSession.AutoCombatMode, $"{prefix}: session.auto_combat_mode"); break;
+                        case "completed_runs": Assert.Equal(v!.GetValue<int>(), finalSession.CompletedRuns, $"{prefix}: session.completed_runs"); break;
+                        case "consumed_ap": Assert.Equal(v!.GetValue<int>(), finalSession.ConsumedAp, $"{prefix}: session.consumed_ap"); break;
+                        case "remaining_ap": Assert.Equal(v!.GetValue<int>(), finalSession.RemainingAp ?? -1, $"{prefix}: session.remaining_ap"); break;
+                        case "ap_upper_limit": Assert.Equal(v!.GetValue<int>(), finalSession.ApUpperLimit, $"{prefix}: session.ap_upper_limit"); break;
+                        case "last_loot_summary": Assert.Equal(v!.GetValue<string>(), finalSession.LastLootSummary, $"{prefix}: session.last_loot_summary"); break;
+                        case "last_loot_run_index": Assert.Equal(v!.GetValue<int>(), finalSession.LastLootRunIndex, $"{prefix}: session.last_loot_run_index"); break;
+                        case "drink_times":
+                            foreach (var (dk, dv) in v!.AsObject())
+                            {
+                                var actualCount = finalSession.DrinkTimes.TryGetValue(dk, out var cnt) ? cnt : 0;
+                                Assert.Equal(dv!.GetValue<int>(), actualCount, $"{prefix}: session.drink_times[{dk}]");
+                            }
+                            break;
+                    }
+                }
+            }
+
+            if (expected["clicked_boxes"] is JsonArray expClicks)
+            {
+                Assert.Equal(expClicks.Count, ctx.ClickedBoxes.Count, $"{prefix}: clicked_boxes.Count");
+                for (var idx = 0; idx < expClicks.Count; idx++)
+                {
+                    var expRect = ParseRectOrNull(expClicks[idx] as JsonArray)!.Value;
+                    Assert.Equal(expRect, ctx.ClickedBoxes[idx], $"{prefix}: clicked_boxes[{idx}]");
+                }
+            }
+
+            if (expected["executed_tasks"] is JsonArray expTasks)
+                AssertStringListEqual(ReadStringArray(expTasks), ctx.ExecutedTasks, $"{prefix}: executed_tasks");
+
+            if (expected["executed_actions"] is JsonArray expActions)
+                AssertStringListEqual(ReadStringArray(expActions), ctx.ExecutedActions, $"{prefix}: executed_actions");
+
+            if (expected["log_contains"] is JsonArray expLogs)
+            {
+                foreach (var needle in ReadStringArray(expLogs))
+                    Assert.True(logs.Any(l => l.Contains(needle, StringComparison.Ordinal)),
+                        $"{prefix}: callback logs missing '{needle}'.");
+                foreach (var line in logs)
+                    Assert.False(line.Contains('\u00b7'), $"{prefix}: emitted log must not contain middle dot.");
+            }
+        }
+
+        sessions.EndRun(sessionKey);
+    }
+
     private static void RunWave2BRecognizerCase(string prefix, string handlerName, JsonObject testCase)
     {
         var framePreset = testCase["frame"]?.GetValue<string>() ?? "blank_720p";
@@ -1012,6 +1203,7 @@ internal static class GoldenReplayTests
                 case "completed_runs": s.CompletedRuns = v.GetValue<int>(); break;
                 case "stage_ap_cost": s.StageApCost = v.GetValue<int>(); break;
                 case "consumed_ap": s.ConsumedAp = v.GetValue<int>(); break;
+                case "remaining_ap": s.RemainingAp = v.GetValue<int>(); break;
                 case "ap_upper_limit": s.ApUpperLimit = v.GetValue<int>(); break;
                 case "last_loot_run_index": s.LastLootRunIndex = v.GetValue<int>(); break;
                 case "challenge_goal_value": s.ChallengeGoalValue = v.GetValue<int>(); break;

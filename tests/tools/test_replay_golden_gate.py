@@ -50,6 +50,8 @@ def _write_synthetic_legacy_repo(legacy_root: Path) -> None:
         "src/agent/custom/action/team_select.py": ("custom_action", ["TeamSelect", "CloseTeamSelect"]),
         "src/agent/custom/action/quest_select.py": ("custom_action", ["QuestSelect"]),
         "src/agent/custom/reco/recutils.py": ("custom_recognition", ["TraverseMatch", "GroupAvatarInfo"]),
+        "src/agent/custom/action/combat_drink.py": ("custom_action", ["CombatDrink"]),
+        "src/agent/custom/action/auto_combat.py": ("custom_action", ["AutoCombat"]),
     }
     for rel, (decorator_kind, names) in handlers.items():
         body = "".join(
@@ -73,7 +75,9 @@ def test_real_repo_replay_and_wave1_gate_passes() -> None:
     assert ok, f"Replay gate failed: {errors}"
     assert errors == []
     assert summary["registered_handlers"] == [
+        "AutoCombat",
         "CloseTeamSelect",
+        "CombatDrink",
         "Counter",
         "Debug",
         "DungeonFail",
@@ -174,7 +178,9 @@ def test_capture_golden_manifest_against_synthetic_legacy_repo(tmp_path: Path) -
     assert manifest["legacy_repo"]["commit_sha"] == commit_sha
     assert manifest["legacy_repo"]["source"] == "legacy_checkout"
     assert set(manifest["legacy_repo"]["discovered_decorators"]) == {
+        "AutoCombat",
         "CloseTeamSelect",
+        "CombatDrink",
         "Counter",
         "Debug",
         "DungeonFail",
