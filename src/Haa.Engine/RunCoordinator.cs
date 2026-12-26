@@ -420,6 +420,16 @@ public sealed class RunCoordinator : IAsyncDisposable
         {
             // Ignore shutdown cancellation.
         }
+
+        if (_backend is IAsyncDisposable asyncBackend)
+        {
+            try { await asyncBackend.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+        else if (_backend is IDisposable disposableBackend)
+        {
+            try { disposableBackend.Dispose(); } catch { }
+        }
+
         _shutdownCts.Dispose();
         _submitGate.Dispose();
     }

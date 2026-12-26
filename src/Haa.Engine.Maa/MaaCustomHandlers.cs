@@ -78,10 +78,42 @@ public sealed record MaaRecognitionResult(
 /// </summary>
 public interface IMaaRunSessionLifecycle
 {
-    void BeginRun(string sessionKey, string sessionStateFilePath);
-    void BeginRun(string sessionKey, string sessionStateFilePath, BudgetV1Document? budget, string? budgetFilePath = null)
+    void BeginRun(string sessionKey, string? sessionStateFilePath);
+    void BeginRun(string sessionKey, string? sessionStateFilePath, BudgetV1Document? budget, string? budgetFilePath = null)
         => BeginRun(sessionKey, sessionStateFilePath);
     void EndRun(string sessionKey);
+}
+
+/// <summary>
+/// Lightweight ambient session scope propagated across in-process native custom handler callbacks
+/// so shared services (such as NativeTimeoutGuard) can resolve the active run's session key
+/// without coupling Haa.Engine.Maa to Haa.Engine.NativeAgent.
+/// </summary>
+public static class MaaActionContext
+{
+    private static readonly AsyncLocal<string?> AmbientSessionKey = new();
+
+    public static string? CurrentSessionKey => AmbientSessionKey.Value;
+
+    public static IDisposable PushSessionScope(string? sessionKey)
+    {
+        var previous = AmbientSessionKey.Value;
+        AmbientSessionKey.Value = string.IsNullOrWhiteSpace(sessionKey) ? null : sessionKey.Trim();
+        return new SessionScopeHandle(previous);
+    }
+
+    private sealed class SessionScopeHandle(string? previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                AmbientSessionKey.Value = previous;
+            }
+        }
+    }
 }
 
 /// <summary>

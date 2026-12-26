@@ -236,6 +236,7 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
     private readonly ConcurrentDictionary<string, string> _sessionFilePaths = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BudgetV1Document> _sessionBudgets = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionBudgetFilePaths = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<NativeTimeoutGuard, byte> _attachedTimeoutGuards = new(ReferenceEqualityComparer.Instance);
     private readonly NativeSessionState _singleSession = new();
     private BudgetV1Document? _singleBudget;
     private string? _singleBudgetFilePath;
@@ -278,29 +279,34 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
         return Path.GetFullPath(sessionStateFilePath) + ".lock";
     }
 
-    public void BeginRun(string sessionKey, string sessionStateFilePath)
+    public void AttachTimeoutGuard(NativeTimeoutGuard timeoutGuard)
+    {
+        ArgumentNullException.ThrowIfNull(timeoutGuard);
+        _attachedTimeoutGuards.TryAdd(timeoutGuard, 0);
+    }
+
+    public void BeginRun(string sessionKey, string? sessionStateFilePath)
         => BeginRun(sessionKey, sessionStateFilePath, budget: null, budgetFilePath: null);
 
     public void BeginRun(
         string sessionKey,
-        string sessionStateFilePath,
+        string? sessionStateFilePath,
         BudgetV1Document? budget,
         string? budgetFilePath = null)
     {
         if (budget is not null && budget.AllowPremium)
             throw new InvalidOperationException("allowPremium=true is permanently forbidden by budget.v1 safety policy.");
 
-        if (string.IsNullOrWhiteSpace(sessionKey) || string.IsNullOrWhiteSpace(sessionStateFilePath))
+        if (string.IsNullOrWhiteSpace(sessionKey))
             return;
 
         var key = sessionKey.Trim();
-        var fullPath = Path.GetFullPath(sessionStateFilePath);
+        var hasDiskFile = !string.IsNullOrWhiteSpace(sessionStateFilePath);
+        var fullPath = hasDiskFile ? Path.GetFullPath(sessionStateFilePath!) : null;
         var sessionLock = GetSessionLock(key);
 
         lock (sessionLock)
         {
-            _sessionFilePaths[key] = fullPath;
-
             if (budget is not null)
                 _sessionBudgets[key] = budget;
             else
@@ -323,8 +329,16 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
             var fresh = new NativeSessionState { IsFirstRun = DefaultIsFirstRun };
             _sessions[key] = fresh;
 
-            using var crossProcessLock = AcquireCrossProcessLock(fullPath);
-            PersistAtomicUnsafe(fullPath, fresh);
+            if (hasDiskFile && fullPath is not null)
+            {
+                _sessionFilePaths[key] = fullPath;
+                using var crossProcessLock = AcquireCrossProcessLock(fullPath);
+                PersistAtomicUnsafe(fullPath, fresh);
+            }
+            else
+            {
+                _sessionFilePaths.TryRemove(key, out _);
+            }
         }
     }
 
@@ -351,10 +365,14 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
 
             if (_sessionFilePaths.TryRemove(key, out var path) && !string.IsNullOrWhiteSpace(path))
             {
-                // Keep lock file on disk across releases to avoid POSIX unlink-inode lock races;
-                // remove only the session state JSON file on run completion.
                 TryDeleteFile(path);
+                TryDeleteFile(GetLockFilePath(path));
             }
+        }
+
+        foreach (var guard in _attachedTimeoutGuards.Keys)
+        {
+            try { guard.ClearSession(key); } catch { }
         }
 
         _sessionLocks.TryRemove(key, out _);
@@ -533,9 +551,16 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
         _sessionBudgets.Clear();
         _sessionBudgetFilePaths.Clear();
         foreach (var kv in _sessionFilePaths)
+        {
             TryDeleteFile(kv.Value);
+            TryDeleteFile(GetLockFilePath(kv.Value));
+        }
         _sessionFilePaths.Clear();
         _sessionLocks.Clear();
+        foreach (var guard in _attachedTimeoutGuards.Keys)
+        {
+            try { guard.ClearAll(); } catch { }
+        }
         lock (_singleSessionLock)
         {
             _singleSession.ResetAll();
@@ -778,13 +803,30 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
 }
 
 /// <summary>
-/// Thread-safe per-node timeout monitor matching Python TimeoutUtils.
+/// Thread-safe per-session, per-node timeout monitor matching Python TimeoutUtils.
+/// Isolates timeout windows by (SessionKey, NodeName) and supports run-teardown cleanup.
 /// </summary>
 public sealed class NativeTimeoutGuard
 {
     public const int DefaultTimeoutSeconds = 300;
+    public const string DefaultSessionKey = "__default__";
 
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _startedAt = new(StringComparer.Ordinal);
+    private sealed class SessionNodeKeyComparer : IEqualityComparer<(string SessionKey, string NodeName)>
+    {
+        public static readonly SessionNodeKeyComparer Instance = new();
+
+        public bool Equals((string SessionKey, string NodeName) x, (string SessionKey, string NodeName) y)
+            => StringComparer.Ordinal.Equals(x.SessionKey, y.SessionKey)
+               && StringComparer.Ordinal.Equals(x.NodeName, y.NodeName);
+
+        public int GetHashCode((string SessionKey, string NodeName) obj)
+            => HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(obj.SessionKey),
+                StringComparer.Ordinal.GetHashCode(obj.NodeName));
+    }
+
+    private readonly ConcurrentDictionary<(string SessionKey, string NodeName), DateTimeOffset> _startedAt =
+        new(SessionNodeKeyComparer.Instance);
     private readonly Func<DateTimeOffset> _clock;
 
     public NativeTimeoutGuard(Func<DateTimeOffset>? clock = null)
@@ -792,16 +834,49 @@ public sealed class NativeTimeoutGuard
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
+    public int ActiveEntryCount => _startedAt.Count;
+
     public bool CheckTimeout(string nodeName, int timeoutSeconds = DefaultTimeoutSeconds)
+        => CheckTimeout(MaaActionContext.CurrentSessionKey, nodeName, timeoutSeconds);
+
+    public bool CheckTimeout(string? sessionKey, string nodeName, int timeoutSeconds = DefaultTimeoutSeconds)
     {
-        var key = nodeName ?? "";
+        var key = (NormalizeSessionKey(sessionKey), nodeName ?? "");
         var now = _clock();
         var start = _startedAt.GetOrAdd(key, now);
         return (now - start).TotalSeconds > timeoutSeconds;
     }
 
     public void StopMonitoring(string nodeName)
+        => StopMonitoring(MaaActionContext.CurrentSessionKey, nodeName);
+
+    public void StopMonitoring(string? sessionKey, string nodeName)
     {
-        _startedAt.TryRemove(nodeName ?? "", out _);
+        _startedAt.TryRemove((NormalizeSessionKey(sessionKey), nodeName ?? ""), out _);
     }
+
+    public int ClearSession(string? sessionKey)
+    {
+        var normalized = NormalizeSessionKey(sessionKey);
+        var removed = 0;
+        foreach (var kv in _startedAt)
+        {
+            if (StringComparer.Ordinal.Equals(kv.Key.SessionKey, normalized) &&
+                _startedAt.TryRemove(kv.Key, out _))
+            {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    public int ClearAll()
+    {
+        var count = _startedAt.Count;
+        _startedAt.Clear();
+        return count;
+    }
+
+    private static string NormalizeSessionKey(string? sessionKey)
+        => string.IsNullOrWhiteSpace(sessionKey) ? DefaultSessionKey : sessionKey.Trim();
 }

@@ -67,15 +67,16 @@ public sealed class CliEngineClient : IAsyncDisposable
         var fullRoot = Path.GetFullPath(rootDirectory);
         var normalizedBackend = NormalizeBackendMode(backendMode);
         var (normalizedNativeMode, _) = NativeAgentCatalog.Default.ParseNativeHandlersMode(maaOptions?.NativeHandlersMode);
-        var sessionStore = new NativeSessionStore();
-        var nativeRegistry = NativeAgentCatalog.Default.CreateRegistry(
-            fullRoot,
-            normalizedNativeMode,
-            new NativeAgentOptions(SessionStore: sessionStore));
-        var nativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(nativeRegistry, normalizedNativeMode, fullRoot);
 
         if (string.Equals(normalizedBackend, "maa", StringComparison.Ordinal))
         {
+            var sessionStore = new NativeSessionStore();
+            var nativeRegistry = NativeAgentCatalog.Default.CreateRegistry(
+                fullRoot,
+                normalizedNativeMode,
+                new NativeAgentOptions(SessionStore: sessionStore));
+            var nativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(nativeRegistry, normalizedNativeMode, fullRoot);
+
             var effectiveAssets = string.IsNullOrWhiteSpace(assetsDirectory)
                 ? Path.Combine(fullRoot, "assets")
                 : Path.GetFullPath(assetsDirectory);
@@ -110,6 +111,8 @@ public sealed class CliEngineClient : IAsyncDisposable
                 });
         }
 
+        var dryRunNativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(normalizedNativeMode, fullRoot);
+
         DeviceService? deviceService = null;
         if (includeDemoDevices)
         {
@@ -140,7 +143,7 @@ public sealed class CliEngineClient : IAsyncDisposable
                     Detail: onlineCount > 0
                         ? string.Join(", ", discovered.Devices.Where(d => d.Online).Select(d => d.DeviceId))
                         : null));
-                checks.Add(nativeDiagCheck);
+                checks.Add(dryRunNativeDiagCheck);
                 return checks;
             });
     }

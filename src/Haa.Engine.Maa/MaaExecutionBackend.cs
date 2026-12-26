@@ -113,10 +113,13 @@ public sealed class NativeMaaSessionFactory : IMaaNativeSessionFactory
 
 public sealed class NativeMaaSessionAdapter : IMaaNativeSession
 {
-    internal sealed class TaskerEventSinkState(Action<MaaNativeEvent> onEvent)
+    internal sealed class TaskerEventSinkState(
+        Action<MaaNativeEvent> onEvent,
+        Func<MaaNativeCallbackException, bool>? onException = null)
     {
         private int _active = 1;
         public bool IsActive => Volatile.Read(ref _active) != 0;
+        public Func<MaaNativeCallbackException, bool>? OnException { get; } = onException;
         public void Deactivate() => Interlocked.Exchange(ref _active, 0);
         public void Dispatch(MaaNativeEvent evt) => onEvent(evt);
     }
@@ -215,6 +218,16 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     }
 
     public event Action<MaaNativeEvent>? TaskerEvent;
+    public event Action<MaaNativeCallbackException>? CallbackException;
+
+    private bool TryDispatchCallbackException(MaaNativeCallbackException info)
+    {
+        var handler = CallbackException;
+        if (handler is null)
+            return false;
+        handler(info);
+        return true;
+    }
 
     public NativeMaaSessionAdapter()
     {
@@ -232,7 +245,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
             throw new InvalidOperationException("Failed to create MaaTasker.");
         }
 
-        _eventSinkState = new TaskerEventSinkState(evt => TaskerEvent?.Invoke(evt));
+        _eventSinkState = new TaskerEventSinkState(evt => TaskerEvent?.Invoke(evt), TryDispatchCallbackException);
         _eventSinkPin = GCHandle.Alloc(_eventSinkState, GCHandleType.Normal);
         try
         {
@@ -279,7 +292,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         _agentClient = agentClientHandle;
         _sinkId = sinkId;
         _customHandlerBinding = customHandlerBinding;
-        _eventSinkState = new TaskerEventSinkState(evt => TaskerEvent?.Invoke(evt));
+        _eventSinkState = new TaskerEventSinkState(evt => TaskerEvent?.Invoke(evt), TryDispatchCallbackException);
         _eventSinkPin = GCHandle.Alloc(_eventSinkState, GCHandleType.Normal);
     }
 
@@ -306,21 +319,36 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         nint detailsJsonUtf8,
         nint transArg)
     {
+        TaskerEventSinkState? state = null;
+        var msg = "";
+
         try
         {
             if (transArg == nint.Zero)
                 return;
 
             var pin = GCHandle.FromIntPtr(transArg);
-            if (!pin.IsAllocated || pin.Target is not TaskerEventSinkState state || !state.IsActive)
+            if (!pin.IsAllocated || pin.Target is not TaskerEventSinkState resolvedState || !resolvedState.IsActive)
                 return;
 
-            var msg = messageUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(messageUtf8) ?? "" : "";
+            state = resolvedState;
+            msg = messageUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(messageUtf8) ?? "" : "";
             var details = detailsJsonUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(detailsJsonUtf8) ?? "{}" : "{}";
             state.Dispatch(new MaaNativeEvent(msg, details));
         }
-        catch
+        catch (Exception ex)
         {
+            MaaCustomHandlerRegistry.ReportNativeCallbackException(
+                state?.OnException,
+                new MaaNativeCallbackException(
+                    CallbackKind: "tasker_event",
+                    HandlerName: msg,
+                    NodeName: msg,
+                    TaskId: 0,
+                    SessionKey: null,
+                    ExceptionType: ex.GetType().FullName ?? ex.GetType().Name,
+                    Message: ex.Message,
+                    Exception: ex));
             // Never let managed exceptions cross native callback boundary.
         }
     }
@@ -1043,7 +1071,7 @@ public sealed class JobObjectAgentProcessLauncher : IAgentChildProcessLauncher
 /// to native MaaFramework.dll + Job-Object-wrapped Python Agent child process with two-stage cancellation
 /// (force=false graceful PostStop -> force=true tree kill) and structured EngineEvent forwarding.
 /// </summary>
-public sealed class MaaExecutionBackend : IExecutionBackend
+public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
 {
     private sealed class ActiveRunHandle
     {
@@ -1065,6 +1093,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
     private readonly IMaaRunSessionLifecycle? _sessionLifecycle;
     private readonly TimeSpan _forceStopDrainTimeout;
     private readonly ConcurrentDictionary<string, ActiveRunHandle> _activeRuns = new(StringComparer.Ordinal);
+    private int _disposed;
 
     public event Action<EngineEvent>? EventEmitted;
 
@@ -1121,8 +1150,6 @@ public sealed class MaaExecutionBackend : IExecutionBackend
         }
 
         var budgetDoc = MaaBudgetPayloadBuilder.CreateDocument(intentId, commitment);
-        var budgetFilePath = MaaBudgetPayloadBuilder.PersistBudgetV1File(context.WorkspaceRoot, budgetDoc);
-        Emit("maa.budget_injected", "preflight", "BUDGET_V1_READY", $"Persisted budget.v1 policy to '{budgetFilePath}'.");
 
         // 2. Locate MaaFramework native runtime cleanly.
         var runtimeProbe = _sessionFactory.ProbeRuntime(_options.MaaRuntimeDirectory, context.WorkspaceRoot);
@@ -1276,19 +1303,65 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             runtimeProbe.RuntimeDirectory,
             _options.AgentBinaryDirectory);
 
-        var sessionStatePath = BuildSessionStateFilePath(context.WorkspaceRoot, intentId);
+        var usesPythonAgent = !string.IsNullOrWhiteSpace(agentScript) && !string.IsNullOrWhiteSpace(pythonExe);
+        string? budgetFilePath = null;
+        string? sessionStatePath = null;
         var handle = new ActiveRunHandle();
         _activeRuns[intentId] = handle;
 
         IMaaNativeSession? session = null;
+        NativeMaaSessionAdapter? nativeSession = null;
         IAgentChildProcess? agentProc = null;
+
+        Action<MaaNativeCallbackException>? onRegistryCallbackException = null;
+        Action<MaaNativeCallbackException>? onSessionCallbackException = null;
+
+        void EmitCallbackException(MaaNativeCallbackException cbEx)
+        {
+            Emit(
+                "maa.native_callback_error",
+                "running",
+                "NATIVE_CALLBACK_EXCEPTION",
+                $"[{cbEx.CallbackKind}] handler='{cbEx.HandlerName}' node='{cbEx.NodeName}' taskId={cbEx.TaskId} {cbEx.ExceptionType}: {cbEx.Message}");
+        }
 
         try
         {
+            if (usesPythonAgent)
+            {
+                budgetFilePath = MaaBudgetPayloadBuilder.PersistBudgetV1File(context.WorkspaceRoot, budgetDoc);
+                sessionStatePath = BuildSessionStateFilePath(context.WorkspaceRoot, intentId);
+                Emit("maa.budget_injected", "preflight", "BUDGET_V1_READY", $"Persisted budget.v1 policy to '{budgetFilePath}'.");
+            }
+            else
+            {
+                Emit("maa.budget_injected", "preflight", "BUDGET_V1_READY", "Bound in-memory budget.v1 policy (zero-Python run).");
+            }
+
             _sessionLifecycle?.BeginRun(intentId, sessionStatePath, budgetDoc, budgetFilePath);
+
+            if (_customHandlers is not null)
+            {
+                onRegistryCallbackException = cbEx =>
+                {
+                    if (string.IsNullOrEmpty(cbEx.SessionKey) ||
+                        string.Equals(cbEx.SessionKey, intentId, StringComparison.Ordinal))
+                    {
+                        EmitCallbackException(cbEx);
+                    }
+                };
+                _customHandlers.CallbackException += onRegistryCallbackException;
+            }
 
             session = _sessionFactory.CreateSession(runtimeProbe.RuntimeDirectory);
             handle.Session = session;
+
+            if (session is NativeMaaSessionAdapter adapter)
+            {
+                nativeSession = adapter;
+                onSessionCallbackException = EmitCallbackException;
+                nativeSession.CallbackException += onSessionCallbackException;
+            }
 
             session.TaskerEvent += nativeEvt =>
             {
@@ -1317,7 +1390,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend
             // 7. Start Python Agent child process inside Windows Job Object if required/active.
             // Connect agent BEFORE registering native handlers so in-process native handlers always retain
             // precedence on MaaResource even if a legacy Python script ignores HAA_AGENT_SKIP_HANDLERS.
-            if (!string.IsNullOrWhiteSpace(agentScript) && !string.IsNullOrWhiteSpace(pythonExe))
+            if (usesPythonAgent)
             {
                 var agentTimeout = _options.AgentConnectTimeout ?? TimeSpan.FromSeconds(20);
                 var identifier = session.PrepareAgentClient(
@@ -1327,8 +1400,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 var env = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
                     ["HAA_INTENT_ID"] = intentId,
-                    ["HAA_BUDGET_V1_PATH"] = budgetFilePath,
-                    ["HAA_SESSION_STATE_PATH"] = sessionStatePath,
+                    ["HAA_BUDGET_V1_PATH"] = budgetFilePath!,
+                    ["HAA_SESSION_STATE_PATH"] = sessionStatePath!,
                     ["MAAFW_BINARY_PATH"] = runtimeProbe.RuntimeDirectory
                 };
                 if (!string.IsNullOrWhiteSpace(skipHandlersCsv))
@@ -1337,8 +1410,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 }
 
                 agentProc = _agentLauncher.Start(
-                    pythonExe,
-                    agentScript,
+                    pythonExe!,
+                    agentScript!,
                     identifier,
                     Path.GetDirectoryName(agentScript) ?? context.WorkspaceRoot,
                     env,
@@ -1489,22 +1562,61 @@ public sealed class MaaExecutionBackend : IExecutionBackend
                 try { session.Dispose(); } catch { }
             }
 
+            if (nativeSession is not null && onSessionCallbackException is not null)
+            {
+                nativeSession.CallbackException -= onSessionCallbackException;
+            }
+
+            if (_customHandlers is not null && onRegistryCallbackException is not null)
+            {
+                _customHandlers.CallbackException -= onRegistryCallbackException;
+            }
+
             if (_sessionLifecycle is not null)
             {
                 try { _sessionLifecycle.EndRun(intentId); } catch { }
             }
 
-            try
+            if (!string.IsNullOrWhiteSpace(sessionStatePath))
             {
-                if (File.Exists(sessionStatePath))
-                    File.Delete(sessionStatePath);
+                try
+                {
+                    if (File.Exists(sessionStatePath))
+                        File.Delete(sessionStatePath);
+                }
+                catch { }
+
+                try
+                {
+                    var lockPath = sessionStatePath + ".lock";
+                    if (File.Exists(lockPath))
+                        File.Delete(lockPath);
+                }
+                catch { }
             }
-            catch { }
+
+            if (!string.IsNullOrWhiteSpace(budgetFilePath))
+            {
+                try
+                {
+                    if (File.Exists(budgetFilePath))
+                        File.Delete(budgetFilePath);
+                }
+                catch { }
+            }
 
             try { handle.ForceStopCts.Dispose(); } catch { }
 
             Emit("maa.teardown", "teardown", "TEARDOWN_COMPLETE", "Released MaaFramework native handles and agent resources.");
         }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        try { _customHandlers?.Dispose(); } catch { }
     }
 
     public Task ForceStopAsync(string intentId, CancellationToken cancellationToken = default)

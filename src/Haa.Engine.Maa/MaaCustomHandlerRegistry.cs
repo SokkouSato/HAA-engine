@@ -153,24 +153,52 @@ public sealed class MaaNativeCustomHandlerBinding : IDisposable
 }
 
 /// <summary>
+/// NativeAOT-safe structured diagnostic payload for managed exceptions caught at [UnmanagedCallersOnly] C-ABI boundaries.
+/// </summary>
+public sealed record MaaNativeCallbackException(
+    string CallbackKind,
+    string HandlerName,
+    string NodeName,
+    long TaskId,
+    string? SessionKey,
+    string ExceptionType,
+    string Message,
+    Exception Exception);
+
+/// <summary>
 /// In-process NativeAOT-safe registry for MaaFramework custom actions and custom recognizers.
 /// Supports:
 /// - [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])] registration onto MaaResource
 /// - Safe GCHandle pin lifetime tracking and teardown cleanup (zero leaks)
 /// - HAA_AGENT_SKIP_HANDLERS generation for dual-track Strangler-Fig coexistence with Python AgentServer
+/// - Owned IDisposable resource tracking and deterministic teardown
 /// </summary>
-public sealed class MaaCustomHandlerRegistry
+public sealed class MaaCustomHandlerRegistry : IDisposable
 {
-    internal sealed class ActionSlot(IMaaCustomAction action, string? sessionKey = null)
+    internal sealed class ActionSlot(
+        IMaaCustomAction action,
+        string? sessionKey = null,
+        Func<MaaNativeCallbackException, bool>? onException = null,
+        Func<nint, string?, IMaaActionContext>? contextFactory = null)
     {
         public IMaaCustomAction Action { get; } = action;
         public string? SessionKey { get; } = sessionKey;
+        public Func<MaaNativeCallbackException, bool>? OnException { get; } = onException;
+        public Func<nint, string?, IMaaActionContext>? ContextFactory { get; } = contextFactory;
     }
 
-    internal sealed class RecognitionSlot(IMaaCustomRecognizer recognizer, string? sessionKey = null)
+    internal sealed class RecognitionSlot(
+        IMaaCustomRecognizer recognizer,
+        string? sessionKey = null,
+        Func<MaaNativeCallbackException, bool>? onException = null,
+        Func<nint, string?, IMaaActionContext>? contextFactory = null,
+        Func<nint, MaaBgrFrame?>? imageCopyFunc = null)
     {
         public IMaaCustomRecognizer Recognizer { get; } = recognizer;
         public string? SessionKey { get; } = sessionKey;
+        public Func<MaaNativeCallbackException, bool>? OnException { get; } = onException;
+        public Func<nint, string?, IMaaActionContext>? ContextFactory { get; } = contextFactory;
+        public Func<nint, MaaBgrFrame?>? ImageCopyFunc { get; } = imageCopyFunc;
     }
 
     private readonly object _lock = new();
@@ -178,6 +206,88 @@ public sealed class MaaCustomHandlerRegistry
     private readonly Dictionary<string, IMaaCustomRecognizer> _recognizers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, MaaHandlerDependencyMetadata> _actionDependencies = new(StringComparer.Ordinal);
     private readonly Dictionary<string, MaaHandlerDependencyMetadata> _recognitionDependencies = new(StringComparer.Ordinal);
+    private readonly List<IDisposable> _ownedResources = [];
+    private bool _disposed;
+
+    public event Action<MaaNativeCallbackException>? CallbackException;
+
+    public int OwnedResourceCount
+    {
+        get
+        {
+            lock (_lock)
+                return _ownedResources.Count;
+        }
+    }
+
+    public void RegisterOwnedResource(IDisposable resource)
+    {
+        ArgumentNullException.ThrowIfNull(resource);
+        lock (_lock)
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(MaaCustomHandlerRegistry));
+
+            foreach (var existing in _ownedResources)
+            {
+                if (ReferenceEquals(existing, resource))
+                    return;
+            }
+            _ownedResources.Add(resource);
+        }
+    }
+
+    public void Dispose()
+    {
+        List<IDisposable> resources;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            resources = [.. _ownedResources];
+            _ownedResources.Clear();
+        }
+
+        for (var i = resources.Count - 1; i >= 0; i--)
+        {
+            try { resources[i].Dispose(); } catch { }
+        }
+    }
+
+    private bool TryDispatchCallbackException(MaaNativeCallbackException info)
+    {
+        var handler = CallbackException;
+        if (handler is null)
+            return false;
+        handler(info);
+        return true;
+    }
+
+    internal static void ReportNativeCallbackException(
+        Func<MaaNativeCallbackException, bool>? sink,
+        MaaNativeCallbackException info)
+    {
+        try
+        {
+            if (sink is not null && sink(info))
+                return;
+        }
+        catch
+        {
+            // Fall back to stderr if diagnostic sink throws; never escape unmanaged boundary.
+        }
+
+        try
+        {
+            Console.Error.WriteLine(
+                $"[HAA][C-ABI][{info.CallbackKind}] handler='{info.HandlerName}' node='{info.NodeName}' taskId={info.TaskId} session='{info.SessionKey ?? ""}' {info.ExceptionType}: {info.Message}");
+        }
+        catch
+        {
+            // Never let managed exceptions cross unmanaged C-ABI boundary.
+        }
+    }
 
     public int Count
     {
@@ -379,7 +489,7 @@ public sealed class MaaCustomHandlerRegistry
             var actionCbPtr = GetActionCallbackPointer();
             foreach (var (name, action) in actionsSnapshot)
             {
-                var pin = GCHandle.Alloc(new ActionSlot(action, sessionKey), GCHandleType.Normal);
+                var pin = GCHandle.Alloc(new ActionSlot(action, sessionKey, TryDispatchCallbackException), GCHandleType.Normal);
                 var ok = false;
                 try
                 {
@@ -400,7 +510,7 @@ public sealed class MaaCustomHandlerRegistry
             var recoCbPtr = GetRecognitionCallbackPointer();
             foreach (var (name, recognizer) in recognizersSnapshot)
             {
-                var pin = GCHandle.Alloc(new RecognitionSlot(recognizer, sessionKey), GCHandleType.Normal);
+                var pin = GCHandle.Alloc(new RecognitionSlot(recognizer, sessionKey, TryDispatchCallbackException), GCHandleType.Normal);
                 var ok = false;
                 try
                 {
@@ -453,6 +563,46 @@ public sealed class MaaCustomHandlerRegistry
         return (nint)ptr;
     }
 
+    internal static unsafe byte InvokeCustomActionForTesting(
+        nint contextHandle,
+        long taskId,
+        nint nodeNameUtf8,
+        nint customActionNameUtf8,
+        nint customActionParamUtf8,
+        long recoId,
+        nint boxRectHandle,
+        nint transArg)
+    {
+        var fn = (delegate* unmanaged[Cdecl]<nint, long, nint, nint, nint, long, nint, nint, byte>)GetActionCallbackPointer();
+        return fn(contextHandle, taskId, nodeNameUtf8, customActionNameUtf8, customActionParamUtf8, recoId, boxRectHandle, transArg);
+    }
+
+    internal static unsafe byte InvokeCustomRecognitionForTesting(
+        nint contextHandle,
+        long taskId,
+        nint nodeNameUtf8,
+        nint customRecoNameUtf8,
+        nint customRecoParamUtf8,
+        nint imageBufferHandle,
+        nint roiRectHandle,
+        nint transArg,
+        nint outBoxRectHandle,
+        nint outDetailStringBuffer)
+    {
+        var fn = (delegate* unmanaged[Cdecl]<nint, long, nint, nint, nint, nint, nint, nint, nint, nint, byte>)GetRecognitionCallbackPointer();
+        return fn(
+            contextHandle,
+            taskId,
+            nodeNameUtf8,
+            customRecoNameUtf8,
+            customRecoParamUtf8,
+            imageBufferHandle,
+            roiRectHandle,
+            transArg,
+            outBoxRectHandle,
+            outDetailStringBuffer);
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static byte OnNativeCustomAction(
         nint contextHandle,
@@ -464,27 +614,55 @@ public sealed class MaaCustomHandlerRegistry
         nint boxRectHandle,
         nint transArg)
     {
+        ActionSlot? slot = null;
+        var nodeName = "";
+        var actionName = "";
+        string? sessionKey = null;
+
         try
         {
             if (contextHandle == nint.Zero || transArg == nint.Zero)
                 return 0;
 
             var pin = GCHandle.FromIntPtr(transArg);
-            if (!pin.IsAllocated || pin.Target is not ActionSlot slot)
+            if (!pin.IsAllocated || pin.Target is not ActionSlot resolvedSlot)
                 return 0;
 
-            var context = new NativeMaaActionContext(contextHandle, slot.SessionKey);
-            var nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
-            var actionName = customActionNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customActionNameUtf8) ?? "" : slot.Action.Name;
+            slot = resolvedSlot;
+            sessionKey = slot.SessionKey;
+            actionName = slot.Action.Name;
+            nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
+            if (customActionNameUtf8 != nint.Zero)
+            {
+                var marshaledActionName = Marshal.PtrToStringUTF8(customActionNameUtf8);
+                if (!string.IsNullOrEmpty(marshaledActionName))
+                    actionName = marshaledActionName;
+            }
             var actionParam = customActionParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customActionParamUtf8) ?? "" : "";
+            var context = slot.ContextFactory is not null
+                ? slot.ContextFactory(contextHandle, slot.SessionKey)
+                : new NativeMaaActionContext(contextHandle, slot.SessionKey);
+            sessionKey = context.SessionKey;
             var box = boxRectHandle != nint.Zero ? MaaNativeInterop.ReadRect(boxRectHandle) : default;
             var recoDetail = recoId != 0 ? context.GetRecognitionDetail(recoId) : null;
 
             var param = new MaaActionParam(taskId, nodeName, actionName, actionParam, recoId, box, recoDetail);
+            using var _ = MaaActionContext.PushSessionScope(context.SessionKey);
             return slot.Action.Run(context, param) ? (byte)1 : (byte)0;
         }
-        catch
+        catch (Exception ex)
         {
+            ReportNativeCallbackException(
+                slot?.OnException,
+                new MaaNativeCallbackException(
+                    CallbackKind: "custom_action",
+                    HandlerName: !string.IsNullOrEmpty(actionName) ? actionName : (slot?.Action.Name ?? ""),
+                    NodeName: nodeName,
+                    TaskId: taskId,
+                    SessionKey: sessionKey,
+                    ExceptionType: ex.GetType().FullName ?? ex.GetType().Name,
+                    Message: ex.Message,
+                    Exception: ex));
             // Never let managed exceptions cross unmanaged C-ABI boundary.
             return 0;
         }
@@ -503,28 +681,51 @@ public sealed class MaaCustomHandlerRegistry
         nint outBoxRectHandle,
         nint outDetailStringBuffer)
     {
+        RecognitionSlot? slot = null;
+        var nodeName = "";
+        var recoName = "";
+        string? sessionKey = null;
+
         try
         {
             if (contextHandle == nint.Zero || transArg == nint.Zero)
                 return 0;
 
             var pin = GCHandle.FromIntPtr(transArg);
-            if (!pin.IsAllocated || pin.Target is not RecognitionSlot slot)
+            if (!pin.IsAllocated || pin.Target is not RecognitionSlot resolvedSlot)
                 return 0;
 
-            var frame = NativeMaaActionContext.CopyImageBuffer(imageBufferHandle);
+            slot = resolvedSlot;
+            sessionKey = slot.SessionKey;
+            recoName = slot.Recognizer.Name;
+            nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
+            if (customRecoNameUtf8 != nint.Zero)
+            {
+                var marshaledRecoName = Marshal.PtrToStringUTF8(customRecoNameUtf8);
+                if (!string.IsNullOrEmpty(marshaledRecoName))
+                    recoName = marshaledRecoName;
+            }
+            var recoParam = customRecoParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoParamUtf8) ?? "" : "";
+
+            var frame = slot.ImageCopyFunc is not null
+                ? slot.ImageCopyFunc(imageBufferHandle)
+                : NativeMaaActionContext.CopyImageBuffer(imageBufferHandle);
             if (frame is null)
                 return 0;
 
-            var context = new NativeMaaActionContext(contextHandle, slot.SessionKey);
-            var nodeName = nodeNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(nodeNameUtf8) ?? "" : "";
-            var recoName = customRecoNameUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoNameUtf8) ?? "" : slot.Recognizer.Name;
-            var recoParam = customRecoParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoParamUtf8) ?? "" : "";
+            var context = slot.ContextFactory is not null
+                ? slot.ContextFactory(contextHandle, slot.SessionKey)
+                : new NativeMaaActionContext(contextHandle, slot.SessionKey);
+            sessionKey = context.SessionKey;
             var roi = roiRectHandle != nint.Zero ? MaaNativeInterop.ReadRect(roiRectHandle) : default;
 
-            var result = slot.Recognizer.Analyze(
-                context,
-                new MaaRecognitionParam(taskId, nodeName, recoName, recoParam, frame, roi));
+            MaaRecognitionResult result;
+            using (MaaActionContext.PushSessionScope(context.SessionKey))
+            {
+                result = slot.Recognizer.Analyze(
+                    context,
+                    new MaaRecognitionParam(taskId, nodeName, recoName, recoParam, frame, roi));
+            }
 
             if (outDetailStringBuffer != nint.Zero && !string.IsNullOrEmpty(result.DetailJson))
                 MaaNativeInterop.MaaStringBufferSet(outDetailStringBuffer, result.DetailJson);
@@ -534,8 +735,19 @@ public sealed class MaaCustomHandlerRegistry
 
             return result.Matched ? (byte)1 : (byte)0;
         }
-        catch
+        catch (Exception ex)
         {
+            ReportNativeCallbackException(
+                slot?.OnException,
+                new MaaNativeCallbackException(
+                    CallbackKind: "custom_recognition",
+                    HandlerName: !string.IsNullOrEmpty(recoName) ? recoName : (slot?.Recognizer.Name ?? ""),
+                    NodeName: nodeName,
+                    TaskId: taskId,
+                    SessionKey: sessionKey,
+                    ExceptionType: ex.GetType().FullName ?? ex.GetType().Name,
+                    Message: ex.Message,
+                    Exception: ex));
             // Never let managed exceptions cross unmanaged C-ABI boundary.
             return 0;
         }
