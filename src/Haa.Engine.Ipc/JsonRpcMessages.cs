@@ -1,7 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
-using Haa.Engine.Abstractions;
 
 namespace Haa.Engine.Ipc;
 
@@ -41,24 +40,4 @@ public sealed record PingResult(
 [JsonSerializable(typeof(PipeRpcError))]
 [JsonSerializable(typeof(CatalogDescribeParams))]
 [JsonSerializable(typeof(PingResult))]
-[JsonSerializable(typeof(CatalogDescribeResult))]
-[JsonSerializable(typeof(EngineStateSnapshot))]
-[JsonSerializable(typeof(DeviceDiscoverResult))]
-[JsonSerializable(typeof(ScreenCaptureRequest))]
-[JsonSerializable(typeof(ScreenCaptureResult))]
-[JsonSerializable(typeof(RunDraft))]
-[JsonSerializable(typeof(RunPreviewResult))]
-[JsonSerializable(typeof(RunSubmitRequest))]
-[JsonSerializable(typeof(RunSubmitResult))]
-[JsonSerializable(typeof(RunCancelRequest))]
-[JsonSerializable(typeof(RunCancelResult))]
-[JsonSerializable(typeof(EventsReadRequest))]
-[JsonSerializable(typeof(EventsReadResult))]
-[JsonSerializable(typeof(InventorySnapshotV1))]
-[JsonSerializable(typeof(InventoryImportResult))]
-[JsonSerializable(typeof(InventoryQueryRequest))]
-[JsonSerializable(typeof(InventoryQueryResult))]
-[JsonSerializable(typeof(DiagnosticCheck))]
-[JsonSerializable(typeof(LedgerDiagnosticSummary))]
-[JsonSerializable(typeof(DiagnosticReport))]
 public sealed partial class EngineIpcJsonContext : JsonSerializerContext;
