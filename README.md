@@ -117,6 +117,14 @@ haa serve --root <workspace-dir> --assets <assets-dir> --backend dry-run
 haa serve --root <workspace-dir> --assets <assets-dir> --backend maa --adb <adb.exe> --maa-dir <maa-bin-dir>
 ```
 
+Run standalone preview + submit (without `haa serve`, compiled commitments persist atomically under `data/execution/previews/` and standalone `haa submit` waits for terminal completion with graceful `Ctrl-C` cancellation; use `--timeout <seconds>` for bounded waiting or `--wait` when attached to `haa serve`):
+
+```powershell
+haa preview --root <workspace-dir> --assets <assets-dir> --draft draft.json
+haa submit --root <workspace-dir> --assets <assets-dir> --digest <sha256> --key <idempotency-key> --backend dry-run --timeout 120
+haa submit --root <workspace-dir> --digest <sha256> --key <idempotency-key> --wait --timeout 120
+```
+
 Run stdio MCP server (attaches to active `haa serve` pipe if listening, or runs standalone headless):
 
 ```powershell

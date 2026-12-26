@@ -70,6 +70,7 @@ public sealed class RunCoordinator : IAsyncDisposable
     {
         _rootDirectory = Path.GetFullPath(rootDirectory);
         _previewService = previewService;
+        _previewService.BindWorkspaceRoot(_rootDirectory);
         _ledger = ledger;
         _backend = backend ?? new DryRunExecutionBackend();
         _workerTask = Task.Run(RunWorkerLoopAsync);
@@ -98,7 +99,8 @@ public sealed class RunCoordinator : IAsyncDisposable
         await _submitGate.WaitAsync(cancellationToken);
         try
         {
-            if (!_previewService.TryGetCommitment(request.PreviewDigest.Trim(), out var commitment))
+            var requestedDigest = request.PreviewDigest.Trim();
+            if (!_previewService.TryGetCommitment(requestedDigest, out var commitment))
             {
                 return new RunSubmitResult(
                     Ok: false,
@@ -113,7 +115,8 @@ public sealed class RunCoordinator : IAsyncDisposable
 
             // Re-verify commitment digest integrity before ledger creation.
             var recomputed = RunPreviewService.ComputeCommitmentDigest(commitment);
-            if (!string.Equals(recomputed, commitment.ContentDigest, StringComparison.Ordinal))
+            if (!string.Equals(recomputed, commitment.ContentDigest, StringComparison.Ordinal) ||
+                !string.Equals(recomputed, requestedDigest, StringComparison.Ordinal))
             {
                 return new RunSubmitResult(
                     Ok: false,
@@ -267,17 +270,30 @@ public sealed class RunCoordinator : IAsyncDisposable
 
     public RunIntentRecord? GetIntent(string intentId) => _ledger.GetIntent(intentId);
 
-    public async Task<RunIntentRecord?> WaitForTerminalAsync(string intentId, TimeSpan timeout)
+    public Task<RunIntentRecord?> WaitForTerminalAsync(string intentId, TimeSpan timeout)
+        => WaitForTerminalAsync(intentId, timeout, CancellationToken.None);
+
+    public async Task<RunIntentRecord?> WaitForTerminalAsync(
+        string intentId,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken)
     {
-        var deadline = DateTimeOffset.UtcNow + timeout;
-        while (DateTimeOffset.UtcNow < deadline)
+        DateTimeOffset? deadline = timeout.HasValue && timeout.Value != Timeout.InfiniteTimeSpan
+            ? DateTimeOffset.UtcNow + timeout.Value
+            : null;
+
+        while (true)
         {
             var intent = _ledger.GetIntent(intentId);
             if (intent is not null && intent.State.IsTerminal())
                 return intent;
-            await Task.Delay(15);
+
+            if (deadline.HasValue && DateTimeOffset.UtcNow >= deadline.Value)
+                return intent;
+
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.Delay(15, cancellationToken).ConfigureAwait(false);
         }
-        return _ledger.GetIntent(intentId);
     }
 
     private async Task RunWorkerLoopAsync()
