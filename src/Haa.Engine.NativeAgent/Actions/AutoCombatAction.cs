@@ -191,7 +191,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
         _stateStore = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
         _tinyOcr = tinyOcr;
-        _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard();
+        _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard(clock);
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _log = log;
         _randomInt = randomInt;
@@ -887,7 +887,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
         var (baseSteps, loopSteps) = AnalyzeActionData(actionObj);
 
         var currentPosData = baseSteps.Count > 0
-            ? ExecuteCombatSequence(context, param.NodeName, baseSteps, battleOrigin, posData, runState, out timedOut)
+            ? ExecuteCombatSequence(context, param.NodeName, baseSteps, battleOrigin, posData, runState, out timedOut, out _)
             : posData;
 
         if (timedOut || runState.IsFailed || runState.DetectCompleteError || context.IsStopping)
@@ -984,9 +984,11 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
         IReadOnlyList<int> posL,
         Dictionary<string, int[]> posData,
         CombatRunState runState,
-        out bool timedOut)
+        out bool timedOut,
+        out bool anyStepExecuted)
     {
         timedOut = false;
+        anyStepExecuted = false;
         var currentPos = ClonePosData(posData);
 
         for (var i = 0; i < steps.Count; i++)
@@ -1024,6 +1026,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
             var freezeTime = skillDisabled ? 0 : 1000;
             var swipeOverride = BuildCombatSwipeOverride(absPos.Value, endPoints, freezeTime);
             context.RunAction("UtilsSwipe", absPos.Value, "", swipeOverride);
+            anyStepExecuted = true;
 
             if (CheckStopping(context, runState))
                 return currentPos;
@@ -1047,6 +1050,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
     {
         timedOut = false;
         var start = _clock();
+        var probeAttempt = 0;
 
         while (!runState.IsComplete && !runState.IsFailed)
         {
@@ -1060,7 +1064,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
             if (runState.DetectCompleteError || runState.IsFailed || CheckStopping(context, runState))
                 return false;
 
-            currentPos = ExecuteCombatSequence(context, nodeName, loopSteps, posL, currentPos, runState, out timedOut);
+            currentPos = ExecuteCombatSequence(context, nodeName, loopSteps, posL, currentPos, runState, out timedOut, out var anyStepExecuted);
             if (timedOut || runState.IsComplete || runState.IsFailed)
                 break;
 
@@ -1068,6 +1072,17 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
             {
                 timedOut = true;
                 return false;
+            }
+
+            if (anyStepExecuted)
+            {
+                probeAttempt = 0;
+            }
+            else
+            {
+                if (!Wave2ActionHelpers.SleepProbe(context, probeAttempt))
+                    return false;
+                probeAttempt++;
             }
         }
 
@@ -1112,9 +1127,10 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
     private bool EnableOptions(IMaaActionContext context, string nodeName, CombatRunState runState, out bool timedOut)
     {
         timedOut = false;
+        const double OptionRetryCooldownSec = 1.5;
         var deadline = _clock().AddSeconds(_optionsDeadlineSec);
         var closing = false;
-        var clickedOptions = new HashSet<int>();
+        var clickedOptionsAt = new Dictionary<int, DateTimeOffset>();
         var probeAttempt = 0;
 
         bool Running()
@@ -1197,10 +1213,13 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
                         }
                         else
                         {
+                            var now = _clock();
                             foreach (var (idx, item) in offItems)
                             {
-                                if (clickedOptions.Add(idx))
+                                if (!clickedOptionsAt.TryGetValue(idx, out var lastClickAt) ||
+                                    (now - lastClickAt).TotalSeconds >= OptionRetryCooldownSec)
                                 {
+                                    clickedOptionsAt[idx] = now;
                                     if (!ClickOptionBox(item.Box))
                                         return false;
                                     break;

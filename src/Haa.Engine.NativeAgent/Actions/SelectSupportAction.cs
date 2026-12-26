@@ -2232,12 +2232,15 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                     cChar = hit.CharacterName.Trim().ToLowerInvariant();
                     cCid = hit.CharacterId;
                 }
-                if (!string.IsNullOrEmpty(targetAr) && string.IsNullOrEmpty(cAr) && avatarIndex.ArCount > 0)
-                {
-                    var arHit = AvatarIdentifierV2.IdentifyArRegion(curImg, new MaaRect(611, bandY0, 104, bandY1 - bandY0), avatarIndex);
-                    if (arHit.Matched && !string.IsNullOrEmpty(arHit.ArKey))
-                        cAr = arHit.ArKey;
-                }
+            }
+
+            if (!string.IsNullOrEmpty(targetAr) && string.IsNullOrEmpty(cAr) &&
+                avatarIndex is not null && avatarIndex.ArCount > 0 && bandY1 > bandY0 &&
+                !IsEmptyArSlot(curImg, bandY0, bandY1))
+            {
+                var arHit = AvatarIdentifierV2.IdentifyArRegion(curImg, new MaaRect(611, bandY0, 104, bandY1 - bandY0), avatarIndex);
+                if (arHit.Matched && !string.IsNullOrEmpty(arHit.ArKey))
+                    cAr = arHit.ArKey;
             }
 
             var isNonBlank = ComputeFrameStdSampled(curImg) >= 5.0;
@@ -2252,6 +2255,17 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                     cChar = targetChar;
                     cCid = target.CharacterId;
                 }
+            }
+
+            if (!string.IsNullOrEmpty(targetAr) && string.IsNullOrEmpty(cAr) && isNonBlank && bandY1 > bandY0 &&
+                !IsEmptyArSlot(curImg, bandY0, bandY1))
+            {
+                var arReco = context.RunRecognition(
+                    "TraverseMatch",
+                    curImg,
+                    BuildTraverseArOverride(targetAr, new MaaRect(595, bandY0, 145, Math.Max(40, bandY1 - bandY0))));
+                if (Wave2ActionHelpers.IsRecognitionHit(arReco))
+                    cAr = targetAr;
             }
 
             if (!string.IsNullOrEmpty(targetChar))
@@ -2269,10 +2283,17 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 }
             }
 
-            if (!string.IsNullOrEmpty(targetAr) && !string.IsNullOrEmpty(cAr) &&
-                !string.Equals(cAr, targetAr, StringComparison.Ordinal))
+            if (!string.IsNullOrEmpty(targetAr))
             {
-                return false;
+                if (!string.IsNullOrEmpty(cAr))
+                {
+                    if (!string.Equals(cAr, targetAr, StringComparison.Ordinal))
+                        return false;
+                }
+                else if (isNonBlank)
+                {
+                    return false;
+                }
             }
         }
 

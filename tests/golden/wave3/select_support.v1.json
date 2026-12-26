@@ -203,6 +203,141 @@
         "clicked_points_in_boxes": [],
         "executed_tasks": ["Global.GoBackToHomePage"]
       }
+    },
+    {
+      "id": "v2_rule_negated_is_friend_filter_and_lv_sort_alias",
+      "description": "Excludes friend cards via is_friend != true and ranks remaining candidates using short sort alias 'lv' instead of falling back to composite score.",
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "FriendExcluded", "box": [60, 195, 140, 24], "score": 0.98 },
+            { "text": "战友", "box": [220, 195, 60, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "95/95", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "16000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "9500", "box": [820, 268, 60, 20], "score": 0.98 },
+
+            { "text": "StrangerHighLv", "box": [60, 365, 150, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 402, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 355, 65, 20], "score": 0.98 },
+            { "text": "85/85", "box": [820, 355, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 410, 45, 20], "score": 0.98 },
+            { "text": "9000", "box": [820, 410, 60, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 438, 50, 20], "score": 0.98 },
+            { "text": "4200", "box": [820, 438, 60, 20], "score": 0.98 },
+
+            { "text": "StrangerHighAtkLowLv", "box": [60, 535, 180, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 572, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 525, 65, 20], "score": 0.98 },
+            { "text": "70/70", "box": [820, 525, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 580, 45, 20], "score": 0.98 },
+            { "text": "15000", "box": [820, 580, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 608, 50, 20], "score": 0.98 },
+            { "text": "8900", "box": [820, 608, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":1,\"filters\":[{\"field\":\"is_friend\",\"op\":\"!=\",\"value\":true}],\"sort\":{\"mode\":\"lv\",\"descending\":true},\"fallback\":\"fail\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [730, 362, 220, 95]
+        ],
+        "log_contains": [
+          "Lv.85"
+        ]
+      }
+    },
+    {
+      "id": "v2_rule_weighted_is_friend_scoring_prefers_friend_over_higher_atk",
+      "description": "Weighted sort mode scores is_friend weight alongside ATK so a friend card with lower ATK wins when is_friend weight dominates.",
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "StrangerHighAtk", "box": [60, 195, 160, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "11000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "7500", "box": [820, 268, 60, 20], "score": 0.98 },
+
+            { "text": "FriendLowerAtk", "box": [60, 365, 150, 24], "score": 0.98 },
+            { "text": "战友", "box": [220, 365, 60, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 402, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 355, 65, 20], "score": 0.98 },
+            { "text": "75/75", "box": [820, 355, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 410, 45, 20], "score": 0.98 },
+            { "text": "10000", "box": [820, 410, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 438, 50, 20], "score": 0.98 },
+            { "text": "6000", "box": [820, 438, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":1,\"friend_mode\":\"ignore\",\"sort\":{\"mode\":\"weighted\",\"weights\":{\"ATK\":1.0,\"is_friend\":5000.0},\"descending\":true},\"fallback\":\"fail\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [730, 362, 220, 95]
+        ],
+        "log_contains": [
+          "ATK 6000"
+        ]
+      }
     }
   ]
 }

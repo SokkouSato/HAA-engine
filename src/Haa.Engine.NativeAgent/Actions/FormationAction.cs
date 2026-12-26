@@ -605,7 +605,7 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
             return false;
         }
 
-        var arList = new List<(int SlotX, string? ArName)>();
+        var arAssignments = new List<(int FinalPos, string ArName)>();
         for (var idx = 0; idx < titleResults.Count; idx++)
         {
             if (context.IsStopping || _timeoutGuard.CheckTimeout(param.NodeName))
@@ -700,7 +700,8 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                 return false;
             }
 
-            arList.Add((title.Box.X, string.IsNullOrEmpty(charAr) ? null : charAr));
+            if (!string.IsNullOrEmpty(charAr))
+                arAssignments.Add((planned.FinalPos, charAr));
         }
 
         // Reposition SUPPORT slot if needed
@@ -744,8 +745,21 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         if (!string.IsNullOrEmpty(teamCommunity) && !SelectCommunity(context, metadata, teamCommunity))
             return false;
 
-        if (arList.Count > 0 && !SelectArCards(context, param.NodeName, metadata, arList))
-            return false;
+        if (arAssignments.Count > 0)
+        {
+            var resolvedArList = new List<(int SlotX, int FinalPos, string ArName)>(arAssignments.Count);
+            foreach (var (finalPos, arName) in arAssignments)
+            {
+                if (finalPos < 1 || finalPos > supportResults.Count)
+                {
+                    _log?.Invoke($"[Formation] post-shift AR slot {finalPos} out of range (slots={supportResults.Count}, ar='{arName}').");
+                    return false;
+                }
+                resolvedArList.Add((supportResults[finalPos - 1].Box.X, finalPos, arName));
+            }
+            if (!SelectArCards(context, param.NodeName, metadata, resolvedArList))
+                return false;
+        }
 
         EnsureAutoCombatDisabled(context);
         _log?.Invoke($"[Formation] formation completed ({targetName}).");
@@ -865,9 +879,6 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                 arSlots.Add((pos, arName));
         }
 
-        if (string.IsNullOrEmpty(teamCommunity) && arSlots.Count == 0)
-            return true;
-
         var formImage = context.CaptureScreen();
         if (!IsRealNonBlankImage(formImage) || formImage is null)
             return false;
@@ -883,28 +894,28 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                 return false;
         }
 
+        var rawTitle = context.RunRecognition("UtilsOCR", formImage, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
+        var rawItems = rawTitle is null
+            ? []
+            : (rawTitle.FilteredResults.Count > 0 ? rawTitle.FilteredResults : rawTitle.AllResults);
+        var titleResults = NormalizeTitleBoxes(rawItems, minSlots: 6);
+        if (titleResults.Count < 6)
+            return false;
+
+        int? supPos = null;
+        for (var i = 0; i < titleResults.Count; i++)
+        {
+            if (FuzzyContainsToken(titleResults[i].Text, "SUPPORT"))
+            {
+                supPos = i + 1;
+                break;
+            }
+        }
+        if (supPos != supportTargetPos)
+            return false;
+
         if (arSlots.Count > 0)
         {
-            var rawTitle = context.RunRecognition("UtilsOCR", formImage, Wave2ActionHelpers.BuildUtilsOcrOverride(TitleRoi));
-            var rawItems = rawTitle is null
-                ? []
-                : (rawTitle.FilteredResults.Count > 0 ? rawTitle.FilteredResults : rawTitle.AllResults);
-            var titleResults = NormalizeTitleBoxes(rawItems, minSlots: 6);
-            if (titleResults.Count < 6)
-                return false;
-
-            int? supPos = null;
-            for (var i = 0; i < titleResults.Count; i++)
-            {
-                if (FuzzyContainsToken(titleResults[i].Text, "SUPPORT"))
-                {
-                    supPos = i + 1;
-                    break;
-                }
-            }
-            if (supPos != supportTargetPos)
-                return false;
-
             foreach (var (pos, arName) in arSlots)
             {
                 var title = titleResults[pos - 1];
@@ -1432,7 +1443,7 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         IMaaActionContext context,
         string nodeName,
         TraverseMetadataCatalog metadata,
-        List<(int SlotX, string? ArName)> arList)
+        List<(int SlotX, int FinalPos, string ArName)> arList)
     {
         var frame = context.CaptureScreen() ?? context.GetCachedImage();
         if (frame is null)
@@ -1444,8 +1455,11 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
             : (arSelect.FilteredResults.Count > 0 ? arSelect.FilteredResults : arSelect.AllResults);
         var used = new HashSet<int>();
 
-        foreach (var (slotX, arName) in arList)
+        foreach (var (slotX, finalPos, arName) in arList)
         {
+            if (string.IsNullOrEmpty(arName))
+                continue;
+
             var bestIdx = -1;
             var bestDist = int.MaxValue;
             for (var i = 0; i < arResults.Count; i++)
@@ -1459,12 +1473,12 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                     bestIdx = i;
                 }
             }
-            if (bestIdx < 0 || bestDist > 180)
-                continue;
+            if (bestIdx < 0 || bestDist > 90)
+            {
+                _log?.Invoke($"[Formation] failed to match AR button for final slot {finalPos} (ar='{arName}', expectedX={slotX}, bestDist={bestDist}).");
+                return false;
+            }
             used.Add(bestIdx);
-
-            if (string.IsNullOrEmpty(arName))
-                continue;
 
             if (!metadata.ArEntries.TryGetValue(arName, out var arEntry) || string.IsNullOrWhiteSpace(arEntry.Path))
                 continue;

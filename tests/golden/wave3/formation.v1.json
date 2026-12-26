@@ -89,6 +89,19 @@
         },
         {
           "entry": "UtilsOCR",
+          "roi_x": 20,
+          "hit": true,
+          "results": [
+            { "text": "LEADER", "box": [80, 102, 95, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [252, 102, 95, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [424, 102, 95, 30], "score": 0.98 },
+            { "text": "SUB", "box": [596, 102, 80, 30], "score": 0.98 },
+            { "text": "SUB", "box": [768, 102, 80, 30], "score": 0.98 },
+            { "text": "SUPPORT", "box": [940, 102, 105, 30], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
           "roi_x": 863,
           "hit": true,
           "box": [880, 18, 90, 40],
@@ -204,6 +217,286 @@
         ],
         "log_contains": [
           "TOTAL COST overload"
+        ]
+      }
+    },
+    {
+      "id": "rebuild_post_shift_ar_binds_to_final_slot_after_support_drag",
+      "description": "When SUPPORT moves from slot 2 to slot 6, character placed at pre-shift slot 3 shifts to final slot 2 and equips its AR card onto the post-shift slot 2 AR button without AR-free LEADER consuming an AR button.",
+      "ar_entries": {
+        "ar_coin_master": {
+          "path": "ar/ar_coin_master.png",
+          "rarity": 0,
+          "effects": ["coin"]
+        }
+      },
+      "combat_configs": {
+        "shift_ar_team.json": {
+          "team": {
+            "LEADER": { "name": "cthugha", "id": 1 },
+            "2": { "name": "leannan", "id": 1, "AR": "ar_coin_master" },
+            "SUPPORT": { "position": 6 }
+          }
+        }
+      },
+      "initial_session": {
+        "current_lang": "cn",
+        "auto_combat_mode": false
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "0/80", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 20,
+          "hit": true,
+          "results": [
+            { "text": "LEADER", "box": [80, 102, 95, 30], "score": 0.98 },
+            { "text": "SUPPORT", "box": [252, 102, 105, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [424, 102, 95, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [596, 102, 95, 30], "score": 0.98 },
+            { "text": "SUB", "box": [768, 102, 80, 30], "score": 0.98 },
+            { "text": "SUB", "box": [940, 102, 80, 30], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [180, 220, 92, 92],
+          "results": [
+            { "text": "", "box": [180, 220, 92, 92], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "20/80", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [310, 220, 92, 92],
+          "results": [
+            { "text": "", "box": [310, 220, 92, 92], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "40/80", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 20,
+          "hit": true,
+          "results": [
+            { "text": "LEADER", "box": [80, 102, 95, 30], "score": 0.98 },
+            { "text": "SUPPORT", "box": [252, 102, 105, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [424, 102, 95, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [596, 102, 95, 30], "score": 0.98 },
+            { "text": "SUB", "box": [768, 102, 80, 30], "score": 0.98 },
+            { "text": "SUB", "box": [940, 102, 80, 30], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 21,
+          "hit": true,
+          "results": [
+            { "text": "AR", "box": [85, 620, 70, 40], "score": 0.98 },
+            { "text": "AR", "box": [257, 620, 70, 40], "score": 0.98 },
+            { "text": "AR", "box": [429, 620, 70, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsFeatureMatch",
+          "roi_x": 15,
+          "hit": true,
+          "box": [240, 260, 100, 100],
+          "results": [
+            { "text": "", "box": [240, 260, 100, 100], "score": 0.96 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Formation",
+          "custom_action_param": "shift_ar_team.json",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [45, 207, 120, 120],
+          [180, 220, 92, 92],
+          [389, 207, 120, 120],
+          [310, 220, 92, 92],
+          [257, 620, 70, 40],
+          [240, 260, 100, 100],
+          [240, 260, 100, 100]
+        ],
+        "log_contains": [
+          "formation completed"
+        ]
+      }
+    },
+    {
+      "id": "ar_free_fast_verify_rejects_wrong_support_slot_and_rebuilds",
+      "description": "When an AR-free preset matches own characters in the modal but TitleRoi shows SUPPORT at slot 2 instead of target slot 6, IsCurrentTeamMatching returns false and triggers disband/rebuild.",
+      "combat_configs": {
+        "ar_free_slot6.json": {
+          "team": {
+            "LEADER": { "name": "cthugha", "id": 1 },
+            "SUPPORT": { "position": 6 }
+          }
+        }
+      },
+      "initial_session": {
+        "current_lang": "cn",
+        "auto_combat_mode": false
+      },
+      "frames": [
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p",
+        "settlement_720p"
+      ],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "45/80", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": true,
+          "box": [1120, 40, 44, 44],
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1015,
+          "hit": true,
+          "box": [1035, 202, 168, 82],
+          "results": [
+            { "text": "选择中", "box": [1035, 202, 168, 82], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [543, 199, 88, 88],
+          "results": [
+            { "text": "", "box": [543, 199, 88, 88], "score": 0.97 }
+          ]
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": true,
+          "box": [1120, 40, 44, 44],
+          "results": []
+        },
+        {
+          "entry": "Global.TeamSelectClose",
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 20,
+          "hit": true,
+          "results": [
+            { "text": "LEADER", "box": [80, 102, 95, 30], "score": 0.98 },
+            { "text": "SUPPORT", "box": [252, 102, 105, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [424, 102, 95, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [596, 102, 95, 30], "score": 0.98 },
+            { "text": "SUB", "box": [768, 102, 80, 30], "score": 0.98 },
+            { "text": "SUB", "box": [940, 102, 80, 30], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "0/80", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 20,
+          "hit": true,
+          "results": [
+            { "text": "LEADER", "box": [80, 102, 95, 30], "score": 0.98 },
+            { "text": "SUPPORT", "box": [252, 102, 105, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [424, 102, 95, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [596, 102, 95, 30], "score": 0.98 },
+            { "text": "SUB", "box": [768, 102, 80, 30], "score": 0.98 },
+            { "text": "SUB", "box": [940, 102, 80, 30], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "TraverseMatch",
+          "hit": true,
+          "box": [180, 220, 92, 92],
+          "results": [
+            { "text": "", "box": [180, 220, 92, 92], "score": 0.96 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1120,
+          "hit": true,
+          "results": [
+            { "text": "20/80", "box": [1140, 520, 90, 32], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 20,
+          "hit": true,
+          "results": [
+            { "text": "LEADER", "box": [80, 102, 95, 30], "score": 0.98 },
+            { "text": "SUPPORT", "box": [252, 102, 105, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [424, 102, 95, 30], "score": 0.98 },
+            { "text": "MEMBER", "box": [596, 102, 95, 30], "score": 0.98 },
+            { "text": "SUB", "box": [768, 102, 80, 30], "score": 0.98 },
+            { "text": "SUB", "box": [940, 102, 80, 30], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Formation",
+          "custom_action_param": "ar_free_slot6.json",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "log_contains": [
+          "formation completed"
         ]
       }
     }
