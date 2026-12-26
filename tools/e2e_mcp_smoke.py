@@ -223,12 +223,15 @@ async def run_e2e(
     dotnet_exe: str,
     assets_dir: Path | None,
     haa_bin: Path | None = None,
+    agent_mode: str | None = None,
+    child_env: dict[str, str] | None = None,
 ) -> dict:
     _bootstrap_sdk()
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     cmd_exe, cmd_prefix, launch_mode = resolve_cli_invocation(repo_root, dotnet_exe, haa_bin)
+    agent_mode_args = ["--agent-mode", agent_mode] if agent_mode else []
 
     with tempfile.TemporaryDirectory(prefix="haa_engine_e2e_") as tmp:
         tmp_path = Path(tmp)
@@ -257,11 +260,13 @@ async def run_e2e(
                 "--pipe",
                 pipe_name,
                 "--demo-devices",
+                *agent_mode_args,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            env=child_env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
@@ -286,7 +291,9 @@ async def run_e2e(
                     "--allow-run",
                     "--allow-config-write",
                     "--allow-screen",
+                    *agent_mode_args,
                 ],
+                env=child_env,
                 cwd=str(repo_root),
             )
 
@@ -521,7 +528,9 @@ async def run_e2e(
                     "--allow-config-write",
                     "--allow-screen",
                     "--read-only",
+                    *agent_mode_args,
                 ],
+                env=child_env,
                 cwd=str(repo_root),
             )
             async with stdio_client(params_ro) as (rx, tx):
@@ -586,6 +595,7 @@ async def run_e2e(
 
             return {
                 "launchMode": launch_mode,
+                "agentMode": agent_mode or "auto",
                 "assetsSource": assets_source,
                 "mcpSdkVersion": version("mcp"),
                 "negotiatedProtocol": _protocol_version(init_res),
@@ -621,6 +631,12 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("HAA_ASSETS_DIR", r"D:\agywork\HAA-wt-exp-lite\assets"),
         help="Path to HAA assets directory (falls back to synthetic assets if missing).",
     )
+    parser.add_argument(
+        "--agent-mode",
+        choices=["auto", "required", "disabled"],
+        default=None,
+        help="Optional --agent-mode value passed to haa serve and haa mcp (e.g. disabled).",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -629,7 +645,16 @@ def main(argv: list[str] | None = None) -> int:
     assets_dir = Path(args.assets) if args.assets else None
 
     summary = asyncio.run(
-        asyncio.wait_for(run_e2e(repo_root, dotnet_exe, assets_dir, haa_bin=haa_bin), timeout=60)
+        asyncio.wait_for(
+            run_e2e(
+                repo_root,
+                dotnet_exe,
+                assets_dir,
+                haa_bin=haa_bin,
+                agent_mode=args.agent_mode,
+            ),
+            timeout=60,
+        )
     )
     print(json.dumps(summary, indent=2))
     return 0
