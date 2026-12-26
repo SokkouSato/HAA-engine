@@ -81,6 +81,19 @@ public sealed class ExecutionLedger
         }
     }
 
+    public RunIntentRecord? FindByIdempotencyKey(string idempotencyKey)
+    {
+        if (string.IsNullOrWhiteSpace(idempotencyKey))
+            return null;
+
+        lock (_lock)
+        {
+            if (!_doc.IdempotencyIndex.TryGetValue(idempotencyKey, out var existingId))
+                return null;
+            return _doc.Intents.FirstOrDefault(i => string.Equals(i.IntentId, existingId, StringComparison.Ordinal));
+        }
+    }
+
     public RunIntentRecord? GetIntent(string intentId)
     {
         lock (_lock)

@@ -13,7 +13,10 @@ public static class SupportRuleVocabulary
     ];
 
     public static readonly string[] MajorSupportTabs =
-        ["fire", "water", "wood", "light", "dark"];
+    [
+        "default", "fire", "water", "wood", "light", "dark",
+        "all", "world", "hero", "evil"
+    ];
 
     public static readonly Dictionary<string, string> SortModeAliases =
         new(StringComparer.OrdinalIgnoreCase)

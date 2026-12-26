@@ -619,6 +619,7 @@ def validate_maa_doctor_checks(
     *,
     strict_native_assets: bool = False,
     require_maa_runtime: bool = False,
+    require_eager_load_detail: bool = False,
 ) -> dict[str, str]:
     """Validate `haa doctor --backend maa` checks array.
 
@@ -626,6 +627,8 @@ def validate_maa_doctor_checks(
     present, requires zero checks to have status `error`. By default accepts `ok` or `warn`
     on `native_agent.handlers`; when `strict_native_assets=True`, requires `native_agent.handlers`
     to report `ok`. When `require_maa_runtime=True`, requires `maa.runtime` to report `ok`.
+    When `require_eager_load_detail=True`, requires `native_agent.handlers` detail to contain
+    `eager_load=true`.
     """
     checks = doc_report.get("checks")
     if not isinstance(checks, list):
@@ -634,14 +637,17 @@ def validate_maa_doctor_checks(
         )
 
     status_by_id: dict[str, str] = {}
+    detail_by_id: dict[str, str] = {}
     error_checks: list[str] = []
     for chk in checks:
         if not isinstance(chk, dict):
             continue
         cid = str(chk.get("id", "")).strip()
         status = str(chk.get("status", "")).strip().lower()
+        detail = str(chk.get("detail", "") or "")
         if cid:
             status_by_id[cid] = status
+            detail_by_id[cid] = detail
         if status == "error":
             error_checks.append(cid or "<unnamed>")
 
@@ -669,6 +675,14 @@ def validate_maa_doctor_checks(
             f"haa doctor --backend maa expected 'native_agent.handlers' status in {{'ok', 'warn'}}, "
             f"got {native_status!r}"
         )
+
+    if require_eager_load_detail:
+        native_detail = detail_by_id.get("native_agent.handlers", "")
+        if "eager_load=true" not in native_detail:
+            raise RuntimeError(
+                "haa doctor eager-load pass expected 'native_agent.handlers' detail to contain "
+                f"'eager_load=true', got {native_detail!r}"
+            )
 
     if require_maa_runtime:
         runtime_status = status_by_id["maa.runtime"]
@@ -843,8 +857,9 @@ def verify_aot_release(
                 eager_doc_report,
                 strict_native_assets=eager_strict,
                 require_maa_runtime=require_maa_runtime,
+                require_eager_load_detail=True,
             )
-        eager_load_verified = True
+            eager_load_verified = True
 
     if help_median_ms > max_cold_start_ms:
         raise RuntimeError(
@@ -855,6 +870,10 @@ def verify_aot_release(
             f"Cold-start median latency for doctor ({doc_median_ms:.2f} ms) exceeds limit {max_cold_start_ms:.2f} ms."
         )
 
+    if eager_doc_rss_mb is None:
+        raise RuntimeError(
+            "Failed to measure peak RSS (resident memory) for eager-loaded doctor pass."
+        )
     rss_samples = [v for v in (help_rss_mb, ver_rss_mb, doc_rss_mb, eager_doc_rss_mb) if v is not None]
     peak_rss_mb = round(max(rss_samples), 3) if rss_samples else None
     if peak_rss_mb is None:

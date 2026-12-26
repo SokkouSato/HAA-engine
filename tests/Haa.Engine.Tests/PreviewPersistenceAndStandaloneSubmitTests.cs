@@ -413,5 +413,106 @@ public static class PreviewPersistenceAndStandaloneSubmitTests
             Assert.True(waitRes.Ok);
             Assert.Equal(RunState.Succeeded, waitRes.State);
         });
+
+        runner.AddAsync("PreviewPersistence: idempotent replay succeeds even after expired preview file is pruned from disk", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var t0 = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+
+            string digest1;
+            string intentId1;
+            await using (var runtime1 = new EngineRuntime(ws.Root, assets))
+            {
+                var p1 = runtime1.Coordinator.Preview(ValidDraft(3), nowUtc: t0);
+                Assert.True(p1.Ok);
+                digest1 = p1.Commitment!.ContentDigest;
+
+                var submit = await runtime1.Coordinator.SubmitAsync(
+                    new RunSubmitRequest(digest1, "pruned-replay-key", "test"),
+                    nowUtc: t0.AddMinutes(5));
+                Assert.True(submit.Ok);
+                intentId1 = submit.IntentId!;
+
+                var terminal = await runtime1.Coordinator.WaitForTerminalAsync(intentId1, TimeSpan.FromSeconds(5));
+                Assert.NotNull(terminal);
+                Assert.Equal(RunState.Succeeded, terminal!.State);
+
+                // Opportunistically prune the expired preview file from disk.
+                var p2 = runtime1.Coordinator.Preview(ValidDraft(4), nowUtc: t0.AddMinutes(45));
+                Assert.True(p2.Ok);
+                Assert.False(File.Exists(PreviewFilePath(ws.Root, digest1)), "Expired preview file must be pruned from disk.");
+            }
+
+            // Fresh runtime with empty memory cache and pruned preview file must still replay idempotently.
+            await using (var runtime2 = new EngineRuntime(ws.Root, assets))
+            {
+                var replay = await runtime2.Coordinator.SubmitAsync(
+                    new RunSubmitRequest(digest1, "pruned-replay-key", "test"),
+                    nowUtc: t0.AddMinutes(50));
+                Assert.True(replay.Ok, $"Expected idempotent replay after prune, got {replay.ErrorCode}: {replay.Message}");
+                Assert.True(replay.IdempotentReplay);
+                Assert.Equal(intentId1, replay.IntentId);
+                Assert.Equal(RunState.Succeeded, replay.State);
+
+                // A brand-new idempotency key for the pruned digest still fails with PREVIEW_NOT_FOUND.
+                var missing = await runtime2.Coordinator.SubmitAsync(
+                    new RunSubmitRequest(digest1, "brand-new-key-after-prune", "test"),
+                    nowUtc: t0.AddMinutes(50));
+                Assert.False(missing.Ok);
+                Assert.Equal("PREVIEW_NOT_FOUND", missing.ErrorCode);
+            }
+        });
+
+        runner.Add("StandaloneCLI: BuildSubmitWaitOutput returns ok=false, WAIT_INTERRUPTED, and exit code 130 when interrupted", () =>
+        {
+            var now = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+            var initial = new RunSubmitResult(
+                Ok: true,
+                ErrorCode: null,
+                Message: "Run intent submitted.",
+                IntentId: "run_interrupted_test",
+                State: RunState.Pending,
+                IdempotentReplay: false,
+                ContentDigest: "sha256:" + new string('a', 64),
+                CreatedAtUtc: now);
+
+            var stoppedReceipt = new RunReceipt(
+                IntentId: "run_interrupted_test",
+                ContentDigest: initial.ContentDigest!,
+                TerminalState: RunState.Stopped,
+                StartedAtUtc: now,
+                FinishedAtUtc: now.AddSeconds(1),
+                ReasonCode: "GRACEFUL_STOPPED",
+                Message: "Graceful stop observed.",
+                GracefulStopRequested: true,
+                ForceStopInvoked: false,
+                Budget: new RunBudget());
+            var stoppedSummary = new RunIntentSummary(
+                "run_interrupted_test",
+                initial.ContentDigest!,
+                RunState.Stopped,
+                now,
+                now.AddSeconds(1),
+                stoppedReceipt);
+
+            var (standaloneOut, standaloneExit) = Haa.Cli.Program.BuildSubmitWaitOutput(
+                initial,
+                new SubmitWaitOutcome(stoppedSummary, TimedOut: false, Interrupted: true),
+                waitTimeout: TimeSpan.FromSeconds(30));
+            Assert.False(standaloneOut.Ok);
+            Assert.Equal("WAIT_INTERRUPTED", standaloneOut.ErrorCode);
+            Assert.Equal(RunState.Stopped, standaloneOut.State);
+            Assert.Equal(130, standaloneExit);
+
+            var (pipeOut, pipeExit) = Haa.Cli.Program.BuildSubmitWaitOutput(
+                initial,
+                new SubmitWaitOutcome(Intent: null, TimedOut: false, Interrupted: true),
+                waitTimeout: null);
+            Assert.False(pipeOut.Ok);
+            Assert.Equal("WAIT_INTERRUPTED", pipeOut.ErrorCode);
+            Assert.Equal(RunState.Pending, pipeOut.State);
+            Assert.Equal(130, pipeExit);
+        });
     }
 }

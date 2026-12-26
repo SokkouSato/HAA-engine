@@ -125,7 +125,11 @@ def _sample_maa_checks(
     *,
     native_status: str = "ok",
     maa_runtime_status: str = "warn",
+    eager_load: bool = False,
 ) -> list[dict[str, str]]:
+    detail = "mode=auto; modules=wave1,wave2,wave2b,wave3"
+    if eager_load:
+        detail += "; eager_load=true"
     return [
         {"id": "runtime.identity", "category": "runtime", "status": "ok", "message": "identity ok"},
         {"id": "maa.runtime", "category": "maa", "status": maa_runtime_status, "message": "MaaFramework.dll not found"},
@@ -136,6 +140,7 @@ def _sample_maa_checks(
             "category": "native_agent",
             "status": native_status,
             "message": "Registered 17 native handler(s).",
+            "detail": detail,
         },
     ]
 
@@ -151,11 +156,12 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
         elif "version" in args:
             stdout = "haa-engine 0.1.0\n"
         elif "doctor" in args:
+            is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
             stdout = json.dumps(
                 {
                     "ok": True,
                     "catalogLoaded": True,
-                    "checks": _sample_maa_checks(),
+                    "checks": _sample_maa_checks(eager_load=is_eager),
                 }
             )
         else:
@@ -270,6 +276,7 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
 
     assert optout_result["zeroPythonVerified"] is False
     assert optout_result["maaBackendVerified"] is False
+    assert optout_result["eagerLoadVerified"] is False
     assert optout_result["doctorBackend"] == "dry-run"
     doctor_optout = [args for args, _ in recorded_runs if "doctor" in args]
     assert doctor_optout
@@ -314,7 +321,8 @@ def test_verify_aot_release_fails_when_peak_rss_exceeds_limit(monkeypatch: pytes
             stdout = "haa-engine 0.1.0\n"
             rss_bytes = 20 * 1024 * 1024
         else:
-            stdout = json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+            is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+            stdout = json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)})
             rss_bytes = 50 * 1024 * 1024  # 50 MiB > 46 MiB default limit
         return 0, stdout, "", rss_bytes
 
@@ -336,7 +344,8 @@ def test_verify_aot_release_fails_closed_when_rss_measurement_returns_none(
         elif "version" in args:
             stdout = "haa-engine 0.1.0\n"
         else:
-            stdout = json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+            is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+            stdout = json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)})
         return 0, stdout, "", None
 
     monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_no_rss)
@@ -354,7 +363,8 @@ def test_verify_aot_release_fails_when_doctor_latency_exceeds_limit(monkeypatch:
             return 120.0, 100.0, 10.0, "haa - HAA-engine CLI\n"
         if "version" in args:
             return 90.0, 80.0, 10.0, "haa-engine 0.1.0\n"
-        return 1700.0, 1600.0, 15.0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+        is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+        return 1700.0, 1600.0, 15.0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)})
 
     monkeypatch.setattr(aot_gate, "measure_command_with_rss", fake_measure)
 
@@ -401,7 +411,8 @@ def test_verify_aot_release_rejects_forbidden_bloat_in_publish_dir_and_zip(monke
             return 50.0, 40.0, 10.0, "haa - HAA-engine CLI\n"
         if "version" in args:
             return 40.0, 35.0, 10.0, "haa-engine 0.1.0\n"
-        return 80.0, 75.0, 12.0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+        is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+        return 80.0, 75.0, 12.0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)})
 
     monkeypatch.setattr(aot_gate, "measure_command_with_rss", fake_measure)
 
@@ -593,7 +604,8 @@ def test_verify_aot_release_accepts_linux_elf_and_rejects_managed_companions(
             return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
         if "version" in args:
             return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
-        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()}), "", 18 * 1024 * 1024
+        is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)}), "", 18 * 1024 * 1024
 
     monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_ok)
 
@@ -663,7 +675,7 @@ def test_verify_aot_release_fails_when_eager_load_rss_exceeds_limit(
             return 0, "haa-engine 0.1.0\n", "", 12 * 1024 * 1024
         is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
         rss_bytes = (49 if is_eager else 16) * 1024 * 1024  # eager spikes over 46 MiB
-        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()}), "", rss_bytes
+        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)}), "", rss_bytes
 
     monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_eager_spike)
 
@@ -702,7 +714,8 @@ def test_verify_aot_release_checks_required_zip_bundle_entries(
             return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
         if "version" in args:
             return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
-        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()}), "", 15 * 1024 * 1024
+        is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)}), "", 15 * 1024 * 1024
 
     monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_ok)
 
@@ -732,5 +745,56 @@ def test_verify_aot_release_checks_required_zip_bundle_entries(
                 skip_mcp=True,
                 required_zip_entries=["README.md", "assets/index/avatar_descriptors_v2.npz"],
             )
+
+
+def test_verify_aot_release_fails_closed_when_eager_rss_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run_eager_rss_none(args, env=None, timeout=15.0):
+        if "--help" in args:
+            return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
+        if "version" in args:
+            return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
+        is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+        rss_bytes = None if is_eager else 14 * 1024 * 1024
+        return (
+            0,
+            json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=is_eager)}),
+            "",
+            rss_bytes,
+        )
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_eager_rss_none)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_eager_rss_none_") as tmp:
+        exe = Path(tmp) / "haa.exe"
+        exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 1024)
+        with pytest.raises(RuntimeError, match="Failed to measure peak RSS .* eager-loaded"):
+            aot_gate.verify_aot_release(exe, skip_mcp=True)
+
+
+def test_verify_aot_release_fails_when_eager_doctor_missing_eager_load_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run_missing_detail(args, env=None, timeout=15.0):
+        if "--help" in args:
+            return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
+        if "version" in args:
+            return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
+        # Never includes eager_load=true even on eager pass
+        return (
+            0,
+            json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(eager_load=False)}),
+            "",
+            14 * 1024 * 1024,
+        )
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_missing_detail)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_eager_detail_") as tmp:
+        exe = Path(tmp) / "haa.exe"
+        exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 1024)
+        with pytest.raises(RuntimeError, match="eager_load=true"):
+            aot_gate.verify_aot_release(exe, skip_mcp=True)
 
 

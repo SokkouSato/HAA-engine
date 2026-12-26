@@ -100,8 +100,24 @@ public sealed class RunCoordinator : IAsyncDisposable
         try
         {
             var requestedDigest = request.PreviewDigest.Trim();
+            var idempotencyKey = request.IdempotencyKey.Trim();
             if (!_previewService.TryGetCommitment(requestedDigest, out var commitment))
             {
+                var existing = _ledger.FindByIdempotencyKey(idempotencyKey);
+                if (existing is not null &&
+                    string.Equals(existing.ContentDigest, requestedDigest, StringComparison.Ordinal))
+                {
+                    return new RunSubmitResult(
+                        Ok: true,
+                        ErrorCode: null,
+                        Message: "Idempotent replay of previously submitted run.",
+                        IntentId: existing.IntentId,
+                        State: existing.State,
+                        IdempotentReplay: true,
+                        ContentDigest: existing.ContentDigest,
+                        CreatedAtUtc: existing.CreatedAtUtc);
+                }
+
                 return new RunSubmitResult(
                     Ok: false,
                     ErrorCode: "PREVIEW_NOT_FOUND",

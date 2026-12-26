@@ -106,6 +106,9 @@ jobs:
           $tag = "${{ steps.ver.outputs.tag }}"
           $stage = "release/stage"
           $outDir = "release/out"
+          if (Test-Path $stage) {
+            Remove-Item -Path $stage -Recurse -Force
+          }
           New-Item -ItemType Directory -Force -Path $stage, "$stage/skills/haa-operator", $outDir | Out-Null
 
           Copy-Item "release/bin/haa.exe" "$stage/haa.exe"
@@ -136,12 +139,29 @@ jobs:
                 Copy-Item $srcFile (Join-Path $stageAssets $relFile) -Force
               }
             }
-            foreach ($relDir in @("index", "resource", "model/ocr_tiny", "data")) {
+            foreach ($relDir in @("index", "resource", "data")) {
               $srcDir = Join-Path $assetSource $relDir
               if (Test-Path $srcDir -PathType Container) {
                 $dstDir = Join-Path $stageAssets $relDir
                 New-Item -ItemType Directory -Force -Path (Split-Path $dstDir -Parent) | Out-Null
                 Copy-Item $srcDir $dstDir -Recurse -Force
+              }
+            }
+            $srcTinyDir = Join-Path $assetSource "model/ocr_tiny"
+            if (Test-Path $srcTinyDir -PathType Container) {
+              $dstTinyDir = Join-Path $stageAssets "model/ocr_tiny"
+              $tinyWhitelist = @("haa_ocr_tiny.dll", "rec_v6_tiny.f16.bin", "keys_v6_tiny.txt")
+              $copiedTiny = 0
+              foreach ($tinyFile in $tinyWhitelist) {
+                $srcTiny = Join-Path $srcTinyDir $tinyFile
+                if (Test-Path $srcTiny -PathType Leaf) {
+                  New-Item -ItemType Directory -Force -Path $dstTinyDir | Out-Null
+                  Copy-Item $srcTiny (Join-Path $dstTinyDir $tinyFile) -Force
+                  $copiedTiny++
+                }
+              }
+              if ($copiedTiny -gt 0) {
+                Write-Host "Staged $copiedTiny whitelisted TinyOCR file(s) from $srcTinyDir"
               }
             }
             Write-Host "Staged vision/runtime assets from $assetSource"

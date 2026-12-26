@@ -1476,44 +1476,52 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
     {
         if (!context.TryCaptureScreenPooled(out var imgLease))
             return (0, default, null);
-        if (!IsRealImage(imgLease.Frame) || imgLease.Frame is null)
+        try
         {
-            imgLease.Dispose();
-            return (0, default, null);
-        }
-
-        var curMode = 0;
-        MaaRect? btnBox = null;
-        for (var i = 0; i < 2; i++)
-        {
-            var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
-            curMode = m;
-            if (detected.HasValue) btnBox = detected;
-            if (curMode == targetMode)
-                return (curMode, imgLease, btnBox);
-            if (btnBox.HasValue)
+            if (!IsRealImage(imgLease.Frame) || imgLease.Frame is null)
             {
                 imgLease.Dispose();
-                context.Click(btnBox.Value.X + btnBox.Value.Width / 2, btnBox.Value.Y + btnBox.Value.Height / 2);
-                context.SleepMs(350);
-                if (!context.TryCaptureScreenPooled(out imgLease) || !IsRealImage(imgLease.Frame) || imgLease.Frame is null)
+                return (0, default, null);
+            }
+
+            var curMode = 0;
+            MaaRect? btnBox = null;
+            for (var i = 0; i < 2; i++)
+            {
+                var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
+                curMode = m;
+                if (detected.HasValue) btnBox = detected;
+                if (curMode == targetMode)
+                    return (curMode, imgLease, btnBox);
+                if (btnBox.HasValue)
                 {
                     imgLease.Dispose();
-                    return (0, default, btnBox);
+                    context.Click(btnBox.Value.X + btnBox.Value.Width / 2, btnBox.Value.Y + btnBox.Value.Height / 2);
+                    context.SleepMs(350);
+                    if (!context.TryCaptureScreenPooled(out imgLease) || !IsRealImage(imgLease.Frame) || imgLease.Frame is null)
+                    {
+                        imgLease.Dispose();
+                        return (0, default, btnBox);
+                    }
+                }
+                else
+                {
+                    break;
                 }
             }
-            else
+            if (IsRealImage(imgLease.Frame) && imgLease.Frame is not null)
             {
-                break;
+                var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
+                curMode = m;
+                if (detected.HasValue) btnBox = detected;
             }
+            return (curMode, imgLease, btnBox);
         }
-        if (IsRealImage(imgLease.Frame) && imgLease.Frame is not null)
+        catch
         {
-            var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
-            curMode = m;
-            if (detected.HasValue) btnBox = detected;
+            imgLease.Dispose();
+            throw;
         }
-        return (curMode, imgLease, btnBox);
     }
 
     private static (int VerifiedMode, PooledFrameLease FrameLease, MaaRect? ToggleBox) ToggleInfoViewWithFrame(
@@ -1527,28 +1535,36 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         var box = toggleBox.Value;
         var curMode = 0;
         PooledFrameLease imgLease = default;
-        for (var i = 0; i < 2; i++)
+        try
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                imgLease.Dispose();
+                context.Click(box.X + box.Width / 2, box.Y + box.Height / 2);
+                context.SleepMs(350);
+                if (!context.TryCaptureScreenPooled(out imgLease) || !IsRealImage(imgLease.Frame) || imgLease.Frame is null)
+                {
+                    imgLease.Dispose();
+                    return (0, default, box);
+                }
+                var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
+                curMode = m;
+                if (detected.HasValue) box = detected.Value;
+                if (curMode == targetMode)
+                    return (curMode, imgLease, box);
+                if (curMode == 0 && !detected.HasValue)
+                {
+                    imgLease.Dispose();
+                    return EnsureInfoViewWithFrame(context, targetMode);
+                }
+            }
+            return (curMode, imgLease, box);
+        }
+        catch
         {
             imgLease.Dispose();
-            context.Click(box.X + box.Width / 2, box.Y + box.Height / 2);
-            context.SleepMs(350);
-            if (!context.TryCaptureScreenPooled(out imgLease) || !IsRealImage(imgLease.Frame) || imgLease.Frame is null)
-            {
-                imgLease.Dispose();
-                return (0, default, box);
-            }
-            var (m, detected) = DetectInfoViewOnFrame(context, imgLease.Frame);
-            curMode = m;
-            if (detected.HasValue) box = detected.Value;
-            if (curMode == targetMode)
-                return (curMode, imgLease, box);
-            if (curMode == 0 && !detected.HasValue)
-            {
-                imgLease.Dispose();
-                return EnsureInfoViewWithFrame(context, targetMode);
-            }
+            throw;
         }
-        return (curMode, imgLease, box);
     }
 
     private static void MergeInfo1OntoInfo2(List<SupportCandidateCard> info2Cards, List<SupportCandidateCard> info1Cards)

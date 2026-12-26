@@ -151,17 +151,7 @@ public sealed record SupportSelectionResult(
 /// </summary>
 public static class SupportRuleEngine
 {
-    public static readonly string[] AllSupportTabs =
-    [
-        "default", "fire", "water", "wood", "light", "dark",
-        "evil", "hero", "world", "all", "zero", "infinity"
-    ];
-
-    public static readonly string[] MajorSupportTabs =
-    [
-        "default", "fire", "water", "wood", "light", "dark",
-        "all", "world", "hero", "evil"
-    ];
+    public static readonly string[] AllSupportTabs = SupportRuleVocabulary.AllSupportTabs;
 
     private static readonly HashSet<string> AllSupportTabSet = new(AllSupportTabs, StringComparer.Ordinal);
 
@@ -868,7 +858,7 @@ public static class SupportRuleEngine
             AddTab("default");
             foreach (var e in targetElems) AddTab(e);
             if (pref is not null) AddTab(pref);
-            foreach (var e in MajorSupportTabs) AddTab(e);
+            foreach (var e in SupportRuleVocabulary.MajorSupportTabs) AddTab(e);
         }
         else // "all"
         {

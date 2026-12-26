@@ -263,12 +263,12 @@ public static class Program
             if (Interlocked.Increment(ref interruptCount) == 1)
             {
                 Console.Error.WriteLine("[haa-submit] Interrupt received; requesting graceful cancellation...");
-                interruptCts.Cancel();
+                try { interruptCts.Cancel(); } catch (ObjectDisposedException) { }
             }
             else
             {
                 Console.Error.WriteLine("[haa-submit] Second interrupt received; requesting force stop...");
-                forceInterruptCts.Cancel();
+                try { forceInterruptCts.Cancel(); } catch (ObjectDisposedException) { }
             }
         };
 
@@ -289,44 +289,66 @@ public static class Program
             Console.CancelKeyPress -= onCancelKeyPress;
         }
 
-        var finalState = waitOutcome.Intent?.State ?? res.State;
+        var (finalResult, exitCode) = BuildSubmitWaitOutput(res, waitOutcome, waitTimeout);
+        Console.WriteLine(JsonSerializer.Serialize(finalResult, EngineJsonContext.Default.RunSubmitResult));
+        return exitCode;
+    }
+
+    public static (RunSubmitResult Result, int ExitCode) BuildSubmitWaitOutput(
+        RunSubmitResult initialSubmit,
+        SubmitWaitOutcome waitOutcome,
+        TimeSpan? waitTimeout)
+    {
+        var finalState = waitOutcome.Intent?.State ?? initialSubmit.State;
         var receipt = waitOutcome.Intent?.Receipt;
 
         if (waitOutcome.TimedOut)
         {
-            var timedOutResult = res with
+            var timeoutSuffix = waitTimeout.HasValue
+                ? $" after {waitTimeout.Value.TotalSeconds:0.###}s"
+                : "";
+            var timedOutResult = initialSubmit with
             {
                 Ok = false,
                 ErrorCode = "WAIT_TIMEOUT",
-                Message = $"Timed out waiting for run intent '{res.IntentId}' after {waitTimeout!.Value.TotalSeconds:0.###}s (state={finalState}).",
+                Message = $"Timed out waiting for run intent '{initialSubmit.IntentId}'{timeoutSuffix} (state={finalState}).",
                 State = finalState
             };
-            Console.WriteLine(JsonSerializer.Serialize(timedOutResult, EngineJsonContext.Default.RunSubmitResult));
-            return 2;
+            return (timedOutResult, 2);
+        }
+
+        if (waitOutcome.Interrupted)
+        {
+            var interruptedResult = initialSubmit with
+            {
+                Ok = false,
+                ErrorCode = "WAIT_INTERRUPTED",
+                Message = receipt?.Message ?? $"Interrupted while waiting for run intent '{initialSubmit.IntentId}' (state={finalState}).",
+                State = finalState
+            };
+            return (interruptedResult, 130);
         }
 
         if (finalState is RunState.Failed or RunState.OutcomeUnknown)
         {
-            var failedResult = res with
+            var failedResult = initialSubmit with
             {
                 Ok = false,
                 ErrorCode = receipt?.ReasonCode ?? (finalState == RunState.OutcomeUnknown ? "OUTCOME_UNKNOWN" : "RUN_FAILED"),
-                Message = receipt?.Message ?? res.Message,
+                Message = receipt?.Message ?? initialSubmit.Message,
                 State = finalState
             };
-            Console.WriteLine(JsonSerializer.Serialize(failedResult, EngineJsonContext.Default.RunSubmitResult));
-            return 2;
+            return (failedResult, 2);
         }
 
-        var finalResult = res with
+        var okResult = initialSubmit with
         {
             Ok = true,
             ErrorCode = null,
-            Message = receipt?.Message ?? res.Message,
+            Message = receipt?.Message ?? initialSubmit.Message,
             State = finalState
         };
-        Console.WriteLine(JsonSerializer.Serialize(finalResult, EngineJsonContext.Default.RunSubmitResult));
-        return 0;
+        return (okResult, 0);
     }
 
     private static async Task<int> RunCancelAsync(string[] args)

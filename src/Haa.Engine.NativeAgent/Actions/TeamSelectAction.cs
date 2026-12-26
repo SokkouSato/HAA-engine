@@ -319,38 +319,46 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
         if (!Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out var imageLease))
             return (false, default);
 
-        var image = imageLease.Frame;
-        if (image is null)
+        try
+        {
+            var image = imageLease.Frame;
+            if (image is null)
+            {
+                imageLease.Dispose();
+                return (false, default);
+            }
+
+            var closeRes = context.RunRecognition("Global.TeamSelectClose", image);
+            if (closeRes is not null && closeRes.Hit)
+                return (true, imageLease);
+
+            var xRes = context.RunRecognition(
+                "UtilsTemplateMatch",
+                image,
+                Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/team_exist.png", 0.8, TeamCloseRoi));
+            if (Wave2ActionHelpers.IsRecognitionHit(xRes))
+                return (true, imageLease);
+
+            var rowRes = context.RunRecognition(
+                "UtilsOCR",
+                image,
+                Wave2ActionHelpers.BuildUtilsOcrOverride(TeamListRoi, TeamRowExpected));
+            if (rowRes is not null)
+            {
+                foreach (var r in rowRes.FilteredResults)
+                {
+                    if (TeamNumberRegex().IsMatch(r.Text ?? ""))
+                        return (true, imageLease);
+                }
+            }
+
+            return (false, imageLease);
+        }
+        catch
         {
             imageLease.Dispose();
-            return (false, default);
+            throw;
         }
-
-        var closeRes = context.RunRecognition("Global.TeamSelectClose", image);
-        if (closeRes is not null && closeRes.Hit)
-            return (true, imageLease);
-
-        var xRes = context.RunRecognition(
-            "UtilsTemplateMatch",
-            image,
-            Wave2ActionHelpers.BuildUtilsTemplateMatchOverride("fight/team_exist.png", 0.8, TeamCloseRoi));
-        if (Wave2ActionHelpers.IsRecognitionHit(xRes))
-            return (true, imageLease);
-
-        var rowRes = context.RunRecognition(
-            "UtilsOCR",
-            image,
-            Wave2ActionHelpers.BuildUtilsOcrOverride(TeamListRoi, TeamRowExpected));
-        if (rowRes is not null)
-        {
-            foreach (var r in rowRes.FilteredResults)
-            {
-                if (TeamNumberRegex().IsMatch(r.Text ?? ""))
-                    return (true, imageLease);
-            }
-        }
-
-        return (false, imageLease);
     }
 
     private static bool OpenTeamModal(

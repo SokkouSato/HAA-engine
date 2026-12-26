@@ -60,13 +60,27 @@ public static class AtomicFileWriter
                 fs.Flush(flushToDisk: true);
             }
 
-            if (File.Exists(fullTarget))
+            const int maxReplaceAttempts = 5;
+            for (var attempt = 1; ; attempt++)
             {
-                File.Replace(tmpPath, fullTarget, bakPath, ignoreMetadataErrors: true);
-            }
-            else
-            {
-                File.Move(tmpPath, fullTarget, overwrite: true);
+                try
+                {
+                    if (File.Exists(fullTarget))
+                    {
+                        File.Replace(tmpPath, fullTarget, bakPath, ignoreMetadataErrors: true);
+                    }
+                    else
+                    {
+                        File.Move(tmpPath, fullTarget, overwrite: true);
+                    }
+                    break;
+                }
+                catch (Exception ex) when (
+                    attempt < maxReplaceAttempts &&
+                    (ex is IOException or UnauthorizedAccessException))
+                {
+                    Thread.Sleep(15 * attempt);
+                }
             }
         }
         catch
