@@ -53,7 +53,7 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
 
         var templateType = DetermineTemplateType(parsed);
 
-        var charName = ReadNonEmptyString(parsed["name"]) ?? DefaultCharName;
+        var charName = ReadNonEmptyString(parsed["name"]);
         var charIdKey = ReadIdKey(parsed["id"], out var charIdInt);
         var charElement = ReadNonEmptyString(parsed["element"])?.ToLowerInvariant();
 
@@ -64,6 +64,9 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
 
         if (!avatarBox.HasValue)
             return NoMatch();
+
+        var (outerNameKey, outerIdKey) = ResolveOuterKeys(
+            parsed, detailDict, isMulti, charName, charIdKey, charElement);
 
         // 2. Multi-result mode (box == [0, 0, 1, 1])
         if (isMulti)
@@ -85,9 +88,9 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
 
             var wrapped = new JsonObject
             {
-                [charName] = new JsonObject
+                [outerNameKey] = new JsonObject
                 {
-                    [charIdKey] = multiOutput
+                    [outerIdKey] = multiOutput
                 }
             };
             return new MaaRecognitionResult(true, new MaaRect(0, 0, 1, 1), wrapped.ToJsonString());
@@ -109,9 +112,9 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
 
         var singleOutput = new JsonObject
         {
-            [charName] = new JsonObject
+            [outerNameKey] = new JsonObject
             {
-                [charIdKey] = new JsonObject
+                [outerIdKey] = new JsonObject
                 {
                     ["res_0"] = singleEntry
                 }
@@ -124,13 +127,13 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
         IMaaActionContext context,
         MaaBgrFrame frame,
         JsonObject parsed,
-        string charName,
-        int charIdInt,
+        string? charName,
+        int? charIdInt,
         string? charElement)
     {
-        // Fast path: when slot_boxes are supplied and AvatarIndexV2 is loaded, run pure C# SIMD v2 identification
-        // directly (zero UtilsFeatureMatch calls), falling back to TraverseMatch if no slot matches.
-        if (parsed["slot_boxes"] is JsonArray slotBoxesArr && slotBoxesArr.Count > 0)
+        // Fast path: when charName and slot_boxes are supplied and AvatarIndexV2 is loaded, run pure C# SIMD v2
+        // identification directly (zero UtilsFeatureMatch calls), falling back to TraverseMatch if no slot matches.
+        if (!string.IsNullOrEmpty(charName) && parsed["slot_boxes"] is JsonArray slotBoxesArr && slotBoxesArr.Count > 0)
         {
             var idx = _avatarIndex.Value;
             if (idx is not null && idx.CharCount > 0)
@@ -157,7 +160,7 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
                         ["skin"] = hit.Skin ?? "default",
                         ["path"] = hit.Template,
                         ["name"] = charName,
-                        ["id"] = charIdInt > 0 ? charIdInt.ToString("D2") : null,
+                        ["id"] = charIdInt.HasValue && charIdInt.Value > 0 ? charIdInt.Value.ToString("D2") : null,
                         ["iffriend"] = false
                     };
                     return (box, det, false);
@@ -175,7 +178,7 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
                             ["path"] = hit.Template,
                             ["box"] = new JsonArray(box.X, box.Y, box.Width, box.Height),
                             ["name"] = charName,
-                            ["id"] = charIdInt > 0 ? charIdInt.ToString("D2") : null,
+                            ["id"] = charIdInt.HasValue && charIdInt.Value > 0 ? charIdInt.Value.ToString("D2") : null,
                             ["iffriend"] = false
                         };
                     }
@@ -184,15 +187,18 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
             }
         }
 
-        // Template fallback: invoke TraverseMatch through MaaContext
-        var traverseParam = new JsonObject
-        {
-            ["name"] = charName
-        };
-        if (parsed["id"] is not null)
-            traverseParam["id"] = parsed["id"]!.DeepClone();
-        else
-            traverseParam["id"] = DefaultCharId;
+        // Template fallback: invoke TraverseMatch through MaaContext forwarding only present query fields
+        var traverseParam = new JsonObject();
+        if (!string.IsNullOrEmpty(charName))
+            traverseParam["name"] = charName;
+        if (parsed["id"] is JsonNode idNode && !(idNode is JsonValue idVal && idVal.GetValueKind() == JsonValueKind.String && string.IsNullOrWhiteSpace(idVal.GetValue<string>())))
+            traverseParam["id"] = idNode.DeepClone();
+        if (parsed["element"] is JsonNode elemNode)
+            traverseParam["element"] = elemNode.DeepClone();
+        if (parsed["roi"] is JsonNode roiNode)
+            traverseParam["roi"] = roiNode.DeepClone();
+        if (parsed["AR"] is JsonNode arNode)
+            traverseParam["AR"] = arNode.DeepClone();
 
         var traverseOverride = new JsonObject
         {
@@ -223,13 +229,13 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
     private static bool MatchesTargetCharacter(
         AvatarIdentifyResult hit,
         string targetName,
-        int targetId,
+        int? targetId,
         string? targetElement)
     {
         if (!string.Equals(hit.CharacterName, targetName, StringComparison.OrdinalIgnoreCase))
             return false;
-        if (targetId > 0)
-            return hit.CharacterId == targetId;
+        if (targetId.HasValue && targetId.Value > 0)
+            return hit.CharacterId == targetId.Value;
         if (!string.IsNullOrEmpty(targetElement))
             return string.Equals(hit.Element, targetElement, StringComparison.OrdinalIgnoreCase);
         return true;
@@ -680,11 +686,50 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
         return false;
     }
 
-    private static string ReadIdKey(JsonNode? node, out int idInt)
+    private static (string NameKey, string IdKey) ResolveOuterKeys(
+        JsonObject parsed,
+        JsonObject detailDict,
+        bool isMulti,
+        string? charName,
+        string? charIdKey,
+        string? charElement)
     {
-        idInt = DefaultCharId;
+        JsonObject? firstEntry = null;
+        if (isMulti)
+        {
+            foreach (var (resKey, resNode) in detailDict)
+            {
+                if (resKey.StartsWith("res_", StringComparison.Ordinal) && resNode is JsonObject resObj)
+                {
+                    firstEntry = resObj;
+                    break;
+                }
+            }
+        }
+
+        var detailName = ReadNonEmptyString(detailDict["name"])
+            ?? (firstEntry is not null ? ReadNonEmptyString(firstEntry["name"]) : null);
+        var arName = parsed["AR"] is JsonObject arObj
+            ? ReadNonEmptyString(arObj["name"])
+            : ReadNonEmptyString(parsed["AR"]);
+        var nameKey = !string.IsNullOrEmpty(charName)
+            ? charName
+            : detailName ?? arName ?? "unknown";
+
+        var detailId = ReadIdKey(detailDict["id"], out _)
+            ?? (firstEntry is not null ? ReadIdKey(firstEntry["id"], out _) : null);
+        var idKey = !string.IsNullOrEmpty(charIdKey)
+            ? charIdKey
+            : detailId ?? (!string.IsNullOrEmpty(charElement) ? charElement : "0");
+
+        return (nameKey, idKey);
+    }
+
+    private static string? ReadIdKey(JsonNode? node, out int? idInt)
+    {
+        idInt = null;
         if (node is null)
-            return DefaultCharId.ToString();
+            return null;
 
         if (node is JsonValue jv)
         {
@@ -696,14 +741,14 @@ public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
             if (jv.GetValueKind() == JsonValueKind.String)
             {
                 var s = jv.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(s))
+                    return null;
                 if (int.TryParse(s.Trim(), out var parsed))
                     idInt = parsed;
-                else
-                    idInt = 0;
-                return string.IsNullOrEmpty(s) ? DefaultCharId.ToString() : s;
+                return s;
             }
         }
-        return DefaultCharId.ToString();
+        return null;
     }
 
     private static string? ReadNonEmptyString(JsonNode? node)

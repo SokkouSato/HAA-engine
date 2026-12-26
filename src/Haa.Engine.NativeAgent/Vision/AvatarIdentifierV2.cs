@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Haa.Engine.Maa;
@@ -55,14 +54,31 @@ public static class AvatarIdentifierV2
     private static readonly bool[] CharMask16;
     private static readonly int CharMask16Count;
 
-    private sealed class BilinearKernel(float[] weights, int[] starts, int[] ends)
+    public const int BilinearKernelCacheCapacity = 256;
+    private const int MaxStackChromaPoints = 256;
+
+    private sealed class BilinearKernel(int srcLen, int dstLen, float[] compactWeights, int[] rowOffsets, int[] starts, int[] ends)
     {
-        public float[] Weights { get; } = weights;
+        public int SrcLen { get; } = srcLen;
+        public int DstLen { get; } = dstLen;
+        public float[] CompactWeights { get; } = compactWeights;
+        public int[] RowOffsets { get; } = rowOffsets;
         public int[] Starts { get; } = starts;
         public int[] Ends { get; } = ends;
     }
 
-    private static readonly ConcurrentDictionary<(int Src, int Dst), BilinearKernel> BilinearKernelCache = new();
+    private static readonly object BilinearKernelCacheLock = new();
+    private static readonly Dictionary<(int Src, int Dst), LinkedListNode<((int Src, int Dst) Key, BilinearKernel Kernel)>> BilinearKernelMap = new();
+    private static readonly LinkedList<((int Src, int Dst) Key, BilinearKernel Kernel)> BilinearKernelLru = new();
+
+    public static int BilinearKernelCacheCount
+    {
+        get
+        {
+            lock (BilinearKernelCacheLock)
+                return BilinearKernelMap.Count;
+        }
+    }
 
     static AvatarIdentifierV2()
     {
@@ -490,39 +506,56 @@ public static class AvatarIdentifierV2
                             ExtractChroma16Rgb(alignedRgb, alignedW, alignedH, c16);
 
                             var nPts = bank.PointCount;
-                            Span<float> zPts = stackalloc float[nPts * 2];
-                            for (var p = 0; p < nPts; p++)
+                            if (nPts <= 0)
+                                return FamilyOnly(index, bestIdx, bestScore, familyMargin, "no_bank");
+
+                            float[]? rentedZPts = null;
+                            Span<float> zPts = nPts <= MaxStackChromaPoints
+                                ? stackalloc float[nPts * 2]
+                                : (rentedZPts = ArrayPool<float>.Shared.Rent(checked(nPts * 2))).AsSpan(0, nPts * 2);
+                            int bestMemberLocal;
+                            float bestDist1;
+                            float bestDist2;
+                            try
                             {
-                                var idx16 = (bank.Ys[p] * 16 + bank.Xs[p]) * 2;
-                                zPts[p * 2] = c16[idx16];
-                                zPts[p * 2 + 1] = c16[idx16 + 1];
+                                for (var p = 0; p < nPts; p++)
+                                {
+                                    var idx16 = (bank.Ys[p] * 16 + bank.Xs[p]) * 2;
+                                    zPts[p * 2] = c16[idx16];
+                                    zPts[p * 2 + 1] = c16[idx16 + 1];
+                                }
+
+                                bestDist1 = float.PositiveInfinity;
+                                bestDist2 = float.PositiveInfinity;
+                                bestMemberLocal = -1;
+                                var invDenom = 1.0f / (nPts * 2);
+
+                                foreach (var mi in validMembers)
+                                {
+                                    var protoBase = mi * nPts * 2;
+                                    var sumSq = 0.0f;
+                                    for (var k = 0; k < nPts * 2; k++)
+                                    {
+                                        var diff = bank.MemberProtos[protoBase + k] - zPts[k];
+                                        sumSq += diff * diff;
+                                    }
+                                    var rms = MathF.Sqrt(sumSq * invDenom);
+                                    if (rms < bestDist1)
+                                    {
+                                        bestDist2 = bestDist1;
+                                        bestDist1 = rms;
+                                        bestMemberLocal = mi;
+                                    }
+                                    else if (rms < bestDist2)
+                                    {
+                                        bestDist2 = rms;
+                                    }
+                                }
                             }
-
-                            var bestDist1 = float.PositiveInfinity;
-                            var bestDist2 = float.PositiveInfinity;
-                            var bestMemberLocal = -1;
-                            var invDenom = 1.0f / (nPts * 2);
-
-                            foreach (var mi in validMembers)
+                            finally
                             {
-                                var protoBase = mi * nPts * 2;
-                                var sumSq = 0.0f;
-                                for (var k = 0; k < nPts * 2; k++)
-                                {
-                                    var diff = bank.MemberProtos[protoBase + k] - zPts[k];
-                                    sumSq += diff * diff;
-                                }
-                                var rms = MathF.Sqrt(sumSq * invDenom);
-                                if (rms < bestDist1)
-                                {
-                                    bestDist2 = bestDist1;
-                                    bestDist1 = rms;
-                                    bestMemberLocal = mi;
-                                }
-                                else if (rms < bestDist2)
-                                {
-                                    bestDist2 = rms;
-                                }
+                                if (rentedZPts is not null)
+                                    ArrayPool<float>.Shared.Return(rentedZPts);
                             }
 
                             if (bestMemberLocal < 0 ||
@@ -1408,46 +1441,114 @@ public static class AvatarIdentifierV2
     }
 
     public static float[] GetBilinearWeights(int srcLen, int dstLen)
-        => GetBilinearKernel(srcLen, dstLen).Weights;
+    {
+        var kernel = GetBilinearKernel(srcLen, dstLen);
+        var dense = new float[checked(dstLen * srcLen)];
+        for (var d = 0; d < dstLen; d++)
+        {
+            var s0 = kernel.Starts[d];
+            var len = kernel.Ends[d] - s0;
+            if (len > 0)
+            {
+                Array.Copy(kernel.CompactWeights, kernel.RowOffsets[d], dense, d * srcLen + s0, len);
+            }
+        }
+        return dense;
+    }
 
     private static BilinearKernel GetBilinearKernel(int srcLen, int dstLen)
     {
-        return BilinearKernelCache.GetOrAdd((srcLen, dstLen), static key =>
+        var key = (srcLen, dstLen);
+        lock (BilinearKernelCacheLock)
         {
-            var (sLen, dLen) = key;
-            var scale = sLen / (float)dLen;
-            var support = MathF.Max(scale, 1.0f);
-            var w = new float[dLen * sLen];
-            var starts = new int[dLen];
-            var ends = new int[dLen];
-            for (var d = 0; d < dLen; d++)
+            if (BilinearKernelMap.TryGetValue(key, out var existingNode))
             {
-                var center = (d + 0.5f) * scale;
-                var rowOff = d * sLen;
-                var sum = 0.0f;
-                var first = sLen;
-                var last = 0;
-                for (var s = 0; s < sLen; s++)
+                if (!ReferenceEquals(existingNode, BilinearKernelLru.First))
                 {
-                    var dist = MathF.Abs((s + 0.5f) - center) / support;
-                    var val = MathF.Max(0.0f, 1.0f - dist);
-                    w[rowOff + s] = val;
-                    if (val > 0.0f)
-                    {
-                        if (s < first) first = s;
-                        last = s + 1;
-                    }
-                    sum += val;
+                    BilinearKernelLru.Remove(existingNode);
+                    BilinearKernelLru.AddFirst(existingNode);
                 }
-                var denom = MathF.Max(sum, 1e-8f);
-                var inv = 1.0f / denom;
-                for (var s = first; s < last; s++)
-                    w[rowOff + s] *= inv;
-                starts[d] = first < last ? first : 0;
-                ends[d] = first < last ? last : 0;
+                return existingNode.Value.Kernel;
             }
-            return new BilinearKernel(w, starts, ends);
-        });
+        }
+
+        var built = BuildBilinearKernel(srcLen, dstLen);
+
+        lock (BilinearKernelCacheLock)
+        {
+            if (BilinearKernelMap.TryGetValue(key, out var existingNode))
+            {
+                if (!ReferenceEquals(existingNode, BilinearKernelLru.First))
+                {
+                    BilinearKernelLru.Remove(existingNode);
+                    BilinearKernelLru.AddFirst(existingNode);
+                }
+                return existingNode.Value.Kernel;
+            }
+
+            var node = new LinkedListNode<((int Src, int Dst) Key, BilinearKernel Kernel)>((key, built));
+            BilinearKernelLru.AddFirst(node);
+            BilinearKernelMap[key] = node;
+
+            while (BilinearKernelMap.Count > BilinearKernelCacheCapacity)
+            {
+                var tail = BilinearKernelLru.Last;
+                if (tail is null)
+                    break;
+                BilinearKernelLru.RemoveLast();
+                BilinearKernelMap.Remove(tail.Value.Key);
+            }
+
+            return built;
+        }
+    }
+
+    private static BilinearKernel BuildBilinearKernel(int srcLen, int dstLen)
+    {
+        var scale = srcLen / (float)dstLen;
+        var support = MathF.Max(scale, 1.0f);
+        var rowOffsets = new int[dstLen];
+        var starts = new int[dstLen];
+        var ends = new int[dstLen];
+        var compact = new List<float>(dstLen * Math.Max(2, (int)MathF.Ceiling(2.0f * support) + 1));
+        var rowBuf = srcLen <= 256 ? stackalloc float[srcLen] : new float[srcLen];
+
+        for (var d = 0; d < dstLen; d++)
+        {
+            var center = (d + 0.5f) * scale;
+            var sum = 0.0f;
+            var first = srcLen;
+            var last = 0;
+            for (var s = 0; s < srcLen; s++)
+            {
+                var dist = MathF.Abs((s + 0.5f) - center) / support;
+                var val = MathF.Max(0.0f, 1.0f - dist);
+                rowBuf[s] = val;
+                if (val > 0.0f)
+                {
+                    if (s < first) first = s;
+                    last = s + 1;
+                }
+                sum += val;
+            }
+
+            rowOffsets[d] = compact.Count;
+            if (first < last)
+            {
+                var inv = 1.0f / MathF.Max(sum, 1e-8f);
+                starts[d] = first;
+                ends[d] = last;
+                for (var s = first; s < last; s++)
+                    compact.Add(rowBuf[s] * inv);
+            }
+            else
+            {
+                starts[d] = 0;
+                ends[d] = 0;
+            }
+        }
+
+        return new BilinearKernel(srcLen, dstLen, compact.ToArray(), rowOffsets, starts, ends);
     }
 
     private static void VerticalPass(
@@ -1459,20 +1560,22 @@ public static class AvatarIdentifierV2
         int dstH,
         Span<float> outRows)
     {
+        _ = srcH;
         outRows.Clear();
         var step = Vector<float>.Count;
-        var weights = wy.Weights;
+        var weights = wy.CompactWeights;
+        var rowOffsets = wy.RowOffsets;
         var starts = wy.Starts;
         var ends = wy.Ends;
         for (var dy = 0; dy < dstH; dy++)
         {
             var dstRow = outRows.Slice(dy * padW, padW);
-            var wRowOff = dy * srcH;
+            var wBase = rowOffsets[dy];
             var s0 = starts[dy];
             var s1 = ends[dy];
             for (var sy = s0; sy < s1; sy++)
             {
-                var weight = weights[wRowOff + sy];
+                var weight = weights[wBase + (sy - s0)];
                 var srcRow = padded.Slice((yStart + sy) * padW, padW);
                 var vw = new Vector<float>(weight);
                 var x = 0;
@@ -1498,7 +1601,8 @@ public static class AvatarIdentifierV2
         int dstW,
         Span<float> dst)
     {
-        var weights = wx.Weights;
+        var weights = wx.CompactWeights;
+        var rowOffsets = wx.RowOffsets;
         var starts = wx.Starts;
         var ends = wx.Ends;
         for (var dy = 0; dy < dstH; dy++)
@@ -1509,7 +1613,7 @@ public static class AvatarIdentifierV2
             {
                 var s0 = starts[dx];
                 var len = ends[dx] - s0;
-                var wRow = weights.AsSpan(dx * srcW + s0, len);
+                var wRow = weights.AsSpan(rowOffsets[dx], len);
                 var sSlice = srcRow.Slice(s0, len);
                 dst[dstRowOff + dx] = DotSimd(sSlice, wRow);
             }
@@ -1552,24 +1656,26 @@ public static class AvatarIdentifierV2
         int dstW,
         Span<float> dst)
     {
+        _ = srcH;
         var tmp = ArrayPool<float>.Shared.Rent(dstH * srcW);
         try
         {
             var tmpSpan = tmp.AsSpan(0, dstH * srcW);
             tmpSpan.Clear();
             var step = Vector<float>.Count;
-            var weights = wy.Weights;
+            var weights = wy.CompactWeights;
+            var rowOffsets = wy.RowOffsets;
             var starts = wy.Starts;
             var ends = wy.Ends;
             for (var dy = 0; dy < dstH; dy++)
             {
                 var dstRow = tmpSpan.Slice(dy * srcW, srcW);
-                var wRowOff = dy * srcH;
+                var wBase = rowOffsets[dy];
                 var s0 = starts[dy];
                 var s1 = ends[dy];
                 for (var sy = s0; sy < s1; sy++)
                 {
-                    var weight = weights[wRowOff + sy];
+                    var weight = weights[wBase + (sy - s0)];
                     var srcRow = padded.Slice((yStart + sy) * padW + xStart, srcW);
                     var vw = new Vector<float>(weight);
                     var x = 0;

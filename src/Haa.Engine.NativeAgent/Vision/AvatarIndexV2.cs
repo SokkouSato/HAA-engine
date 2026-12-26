@@ -28,7 +28,18 @@ public sealed class AvatarChromaBank
         ArgumentNullException.ThrowIfNull(memberProtos);
         if (ys.Length != xs.Length)
             throw new ArgumentException("Ys and Xs must have equal length.");
-        if (memberProtos.Length < memberCharIndices.Length * ys.Length * 2)
+        for (var p = 0; p < ys.Length; p++)
+        {
+            if (ys[p] >= 16 || xs[p] >= 16)
+                throw new ArgumentOutOfRangeException(nameof(ys), $"Chroma bank coordinate ({ys[p]}, {xs[p]}) must be < 16.");
+        }
+        for (var m = 0; m < memberCharIndices.Length; m++)
+        {
+            if (memberCharIndices[m] < 0)
+                throw new ArgumentOutOfRangeException(nameof(memberCharIndices), $"Member char index {memberCharIndices[m]} must be non-negative.");
+        }
+        var requiredProtoLen = checked((long)memberCharIndices.Length * ys.Length * 2);
+        if (memberProtos.Length < requiredProtoLen)
             throw new ArgumentException("MemberProtos buffer is too small.");
 
         Ys = ys;
@@ -266,9 +277,14 @@ public sealed partial class AvatarIndexV2
         if (arrays.Count == 0)
             throw new InvalidDataException("NPZ archive contains no .npy arrays.");
 
-        var formatVersion = arrays.TryGetValue("format_version", out var fvArr)
-            ? ReadInt16Array(fvArr)[0]
-            : (short)2;
+        short formatVersion = 2;
+        if (arrays.TryGetValue("format_version", out var fvArr))
+        {
+            var fvValues = ReadInt16Array(fvArr);
+            if (fvValues.Length < 1)
+                throw new InvalidDataException("Array 'format_version' must contain at least 1 element.");
+            formatVersion = fvValues[0];
+        }
 
         var charY24Arr = Require(arrays, "char_y24");
         Validate2DShape(charY24Arr, "char_y24", expectedCols: Y24Dim);
@@ -328,6 +344,11 @@ public sealed partial class AvatarIndexV2
         var charNameVocab = ReadStringArray(Require(arrays, "char_name_vocab"), lower: false);
         var charNameIdx = ReadUInt16Array(Require(arrays, "char_name_idx"));
         ValidateLength(charNameIdx.Length, charCount, "char_name_idx");
+        for (var i = 0; i < charCount; i++)
+        {
+            if (charNameIdx[i] >= charNameVocab.Length)
+                throw new InvalidDataException($"char_name_idx[{i}]={charNameIdx[i]} out of range [0, {charNameVocab.Length}).");
+        }
 
         var charIds = ReadInt16Array(Require(arrays, "char_ids"));
         ValidateLength(charIds.Length, charCount, "char_ids");
@@ -335,10 +356,20 @@ public sealed partial class AvatarIndexV2
         var charElemVocab = ReadStringArray(Require(arrays, "char_elem_vocab"), lower: true);
         var charElemIdx = ReadUInt8Array(Require(arrays, "char_elem_idx"));
         ValidateLength(charElemIdx.Length, charCount, "char_elem_idx");
+        for (var i = 0; i < charCount; i++)
+        {
+            if (charElemIdx[i] >= charElemVocab.Length)
+                throw new InvalidDataException($"char_elem_idx[{i}]={charElemIdx[i]} out of range [0, {charElemVocab.Length}).");
+        }
 
         var charSkinVocab = ReadStringArray(Require(arrays, "char_skin_vocab"), lower: false);
         var charSkinIdx = ReadUInt8Array(Require(arrays, "char_skin_idx"));
         ValidateLength(charSkinIdx.Length, charCount, "char_skin_idx");
+        for (var i = 0; i < charCount; i++)
+        {
+            if (charSkinIdx[i] >= charSkinVocab.Length)
+                throw new InvalidDataException($"char_skin_idx[{i}]={charSkinIdx[i]} out of range [0, {charSkinVocab.Length}).");
+        }
 
         var charIsLowstar = ReadBoolArray(Require(arrays, "char_is_lowstar"));
         ValidateLength(charIsLowstar.Length, charCount, "char_is_lowstar");
@@ -360,48 +391,106 @@ public sealed partial class AvatarIndexV2
         var groupKeys = ReadStringArray(Require(arrays, "group_keys"), lower: false);
         var familyKeys = ReadStringArray(Require(arrays, "family_keys"), lower: false);
 
+        if (groupMemberOffsets.Length < 1)
+            throw new InvalidDataException("Array 'group_member_offsets' must have length >= 1.");
+        if (groupKeys.Length > 0 && groupMemberOffsets.Length != groupKeys.Length + 1)
+            throw new InvalidDataException($"Array 'group_member_offsets' expected length {groupKeys.Length + 1}, got {groupMemberOffsets.Length}.");
+        for (var g = 0; g < groupMemberOffsets.Length; g++)
+        {
+            var off = groupMemberOffsets[g];
+            if (off < 0 || off > groupMemberIndices.Length)
+                throw new InvalidDataException($"group_member_offsets[{g}]={off} out of range [0, {groupMemberIndices.Length}].");
+            if (g > 0 && off < groupMemberOffsets[g - 1])
+                throw new InvalidDataException($"group_member_offsets is not monotonic at index {g}: {groupMemberOffsets[g - 1]} > {off}.");
+        }
+        for (var p = 0; p < groupMemberIndices.Length; p++)
+        {
+            if ((uint)groupMemberIndices[p] >= (uint)charCount)
+                throw new InvalidDataException($"group_member_indices[{p}]={groupMemberIndices[p]} out of range [0, {charCount}).");
+        }
+        var maxValidGroupId = groupMemberOffsets.Length - 1;
+        for (var i = 0; i < charCount; i++)
+        {
+            if (charGroupIds[i] < 0 || charGroupIds[i] >= maxValidGroupId)
+                throw new InvalidDataException($"char_group_ids[{i}]={charGroupIds[i]} out of range [0, {maxValidGroupId}).");
+        }
+
         // Local chroma banks
         var bankByGroup = new Dictionary<int, AvatarChromaBank>();
         var bankGroupIds = ReadInt32Array(Require(arrays, "bank_group_ids"));
+        var bankCount = bankGroupIds.Length;
         var bankYxArr = Require(arrays, "bank_yx");
+        if (bankYxArr.Shape.Length != 3 || bankYxArr.Shape[0] != bankCount || bankYxArr.Shape[2] != 2)
+            throw new InvalidDataException($"Array 'bank_yx' expected 3D shape [{bankCount}, maxPts, 2], got [{string.Join(", ", bankYxArr.Shape)}].");
         var bankYx = ReadUInt8Array(bankYxArr);
-        var bankNPts = ReadUInt8Array(Require(arrays, "bank_n_pts"));
+        var bankNPts = ReadInt32Array(Require(arrays, "bank_n_pts"));
+        ValidateLength(bankNPts.Length, bankCount, "bank_n_pts");
         var bankMemberOffsets = ReadInt32Array(Require(arrays, "bank_member_offsets"));
+        ValidateLength(bankMemberOffsets.Length, bankCount + 1, "bank_member_offsets");
         var bankMemberCharIdx = ReadInt32Array(Require(arrays, "bank_member_char_idx"));
         var bankProtosArr = Require(arrays, "bank_member_protos");
+        if (bankProtosArr.Shape.Length != 3 || bankProtosArr.Shape[0] != bankMemberCharIdx.Length || bankProtosArr.Shape[2] != 2)
+            throw new InvalidDataException($"Array 'bank_member_protos' expected 3D shape [{bankMemberCharIdx.Length}, protoMaxPts, 2], got [{string.Join(", ", bankProtosArr.Shape)}].");
         var bankProtos = ReadInt8Array(bankProtosArr);
 
-        var maxPts = bankYxArr.Shape.Length >= 2 ? bankYxArr.Shape[1] : 0;
-        var protoMaxPts = bankProtosArr.Shape.Length >= 2 ? bankProtosArr.Shape[1] : maxPts;
-
-        for (var bi = 0; bi < bankGroupIds.Length; bi++)
+        for (var m = 0; m < bankMemberCharIdx.Length; m++)
         {
-            var nPts = (int)bankNPts[bi];
-            if (nPts <= 0)
+            if ((uint)bankMemberCharIdx[m] >= (uint)charCount)
+                throw new InvalidDataException($"bank_member_char_idx[{m}]={bankMemberCharIdx[m]} out of range [0, {charCount}).");
+        }
+        for (var bi = 0; bi < bankMemberOffsets.Length; bi++)
+        {
+            var off = bankMemberOffsets[bi];
+            if (off < 0 || off > bankMemberCharIdx.Length)
+                throw new InvalidDataException($"bank_member_offsets[{bi}]={off} out of range [0, {bankMemberCharIdx.Length}].");
+            if (bi > 0 && off < bankMemberOffsets[bi - 1])
+                throw new InvalidDataException($"bank_member_offsets is not monotonic at index {bi}: {bankMemberOffsets[bi - 1]} > {off}.");
+        }
+
+        var maxPts = bankYxArr.Shape[1];
+        var protoMaxPts = bankProtosArr.Shape[1];
+
+        for (var bi = 0; bi < bankCount; bi++)
+        {
+            var nPts = bankNPts[bi];
+            if (nPts < 0)
+                throw new InvalidDataException($"bank_n_pts[{bi}]={nPts} must be non-negative.");
+            if (nPts > maxPts)
+                throw new InvalidDataException($"bank_n_pts[{bi}]={nPts} exceeds bank_yx maxPts={maxPts}.");
+            if (nPts > protoMaxPts)
+                throw new InvalidDataException($"bank_n_pts[{bi}]={nPts} exceeds bank_member_protos protoMaxPts={protoMaxPts}.");
+            if (nPts > 256)
+                throw new InvalidDataException($"bank_n_pts[{bi}]={nPts} exceeds maximum 256 chroma points.");
+            if (nPts == 0)
                 continue;
+
             var s0 = bankMemberOffsets[bi];
             var s1 = bankMemberOffsets[bi + 1];
             var memberCount = s1 - s0;
-            if (memberCount <= 0 || s0 < 0 || s1 > bankMemberCharIdx.Length)
+            if (memberCount <= 0)
                 continue;
 
             var ys = new byte[nPts];
             var xs = new byte[nPts];
-            var yxBase = bi * maxPts * 2;
+            var yxBase = checked(bi * maxPts * 2);
             for (var p = 0; p < nPts; p++)
             {
-                ys[p] = bankYx[yxBase + p * 2];
-                xs[p] = bankYx[yxBase + p * 2 + 1];
+                var y = bankYx[yxBase + p * 2];
+                var x = bankYx[yxBase + p * 2 + 1];
+                if (y >= 16 || x >= 16)
+                    throw new InvalidDataException($"bank_yx[{bi},{p}] coordinate ({y},{x}) out of 16x16 bounds.");
+                ys[p] = y;
+                xs[p] = x;
             }
 
             var memberIndices = new int[memberCount];
             Array.Copy(bankMemberCharIdx, s0, memberIndices, 0, memberCount);
 
-            var protos = new sbyte[memberCount * nPts * 2];
+            var protos = new sbyte[checked(memberCount * nPts * 2)];
             for (var m = 0; m < memberCount; m++)
             {
-                var srcBase = (s0 + m) * protoMaxPts * 2;
-                var dstBase = m * nPts * 2;
+                var srcBase = checked((s0 + m) * protoMaxPts * 2);
+                var dstBase = checked(m * nPts * 2);
                 Array.Copy(bankProtos, srcBase, protos, dstBase, nPts * 2);
             }
 
@@ -410,15 +499,21 @@ public sealed partial class AvatarIndexV2
 
         // Colorcheck table
         var ccCharIdx = ReadInt32Array(Require(arrays, "colorcheck_char_idx"));
-        var ccMaskBits = ReadUInt8Array(Require(arrays, "colorcheck_mask_bits"));
+        if (ccCharIdx.Length > short.MaxValue)
+            throw new InvalidDataException($"Array 'colorcheck_char_idx' length {ccCharIdx.Length} exceeds Int16 capacity.");
+        var ccMaskBitsArr = Require(arrays, "colorcheck_mask_bits");
+        Validate2DShape(ccMaskBitsArr, "colorcheck_mask_bits", expectedRows: ccCharIdx.Length, expectedCols: 32);
+        var ccMaskBits = ReadUInt8Array(ccMaskBitsArr);
         var ccRefEnergy = ReadFloat32Array(Require(arrays, "colorcheck_ref_energy"));
+        ValidateLength(ccRefEnergy.Length, ccCharIdx.Length, "colorcheck_ref_energy");
         var ccCharToPos = new short[charCount];
         Array.Fill(ccCharToPos, (short)-1);
         for (var i = 0; i < ccCharIdx.Length; i++)
         {
             var ci = ccCharIdx[i];
-            if ((uint)ci < (uint)charCount)
-                ccCharToPos[ci] = (short)i;
+            if ((uint)ci >= (uint)charCount)
+                throw new InvalidDataException($"colorcheck_char_idx[{i}]={ci} out of range [0, {charCount}).");
+            ccCharToPos[ci] = (short)i;
         }
 
         var arKeys = ReadStringArray(Require(arrays, "ar_keys"), lower: false);
@@ -632,6 +727,9 @@ public sealed partial class AvatarIndexV2
 
     private static bool IsBigEndian(string descr) => descr.Length > 0 && descr[0] == '>';
 
+    private static char GetDtypeKind(string descr)
+        => descr.Length >= 2 && descr[0] is '<' or '>' or '|' or '=' ? descr[1] : descr[0];
+
     private static byte[] ReadUInt8Array(NpyArray arr)
     {
         if (arr.Descr is not ("|u1" or "u1" or "<u1" or ">u1" or "|b1"))
@@ -666,32 +764,71 @@ public sealed partial class AvatarIndexV2
         var dst = new ushort[arr.ElementCount];
         var span = arr.RawBytes.AsSpan(arr.DataOffset);
         var be = IsBigEndian(arr.Descr);
-        var kind = arr.Descr[1];
+        var kind = GetDtypeKind(arr.Descr);
 
-        if (kind == 'u' && arr.ItemSize == 2)
+        try
         {
-            for (var i = 0; i < dst.Length; i++)
+            if (kind == 'u')
             {
-                var slice = span.Slice(i * 2, 2);
-                dst[i] = be ? BinaryPrimitives.ReadUInt16BigEndian(slice) : BinaryPrimitives.ReadUInt16LittleEndian(slice);
+                switch (arr.ItemSize)
+                {
+                    case 1:
+                        for (var i = 0; i < dst.Length; i++) dst[i] = span[i];
+                        return dst;
+                    case 2:
+                        for (var i = 0; i < dst.Length; i++)
+                            dst[i] = be ? BinaryPrimitives.ReadUInt16BigEndian(span.Slice(i * 2, 2)) : BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(i * 2, 2));
+                        return dst;
+                    case 4:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadUInt32BigEndian(span.Slice(i * 4, 4)) : BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(i * 4, 4));
+                            dst[i] = checked((ushort)val);
+                        }
+                        return dst;
+                    case 8:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadUInt64BigEndian(span.Slice(i * 8, 8)) : BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(i * 8, 8));
+                            dst[i] = checked((ushort)val);
+                        }
+                        return dst;
+                }
             }
-            return dst;
-        }
-        if (kind == 'u' && arr.ItemSize == 1)
-        {
-            for (var i = 0; i < dst.Length; i++)
-                dst[i] = span[i];
-            return dst;
-        }
-        if (kind == 'i' && arr.ItemSize == 4)
-        {
-            for (var i = 0; i < dst.Length; i++)
+            else if (kind == 'i')
             {
-                var slice = span.Slice(i * 4, 4);
-                var val = be ? BinaryPrimitives.ReadInt32BigEndian(slice) : BinaryPrimitives.ReadInt32LittleEndian(slice);
-                dst[i] = checked((ushort)val);
+                switch (arr.ItemSize)
+                {
+                    case 1:
+                        for (var i = 0; i < dst.Length; i++) dst[i] = checked((ushort)(sbyte)span[i]);
+                        return dst;
+                    case 2:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadInt16BigEndian(span.Slice(i * 2, 2)) : BinaryPrimitives.ReadInt16LittleEndian(span.Slice(i * 2, 2));
+                            dst[i] = checked((ushort)val);
+                        }
+                        return dst;
+                    case 4:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadInt32BigEndian(span.Slice(i * 4, 4)) : BinaryPrimitives.ReadInt32LittleEndian(span.Slice(i * 4, 4));
+                            dst[i] = checked((ushort)val);
+                        }
+                        return dst;
+                    case 8:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadInt64BigEndian(span.Slice(i * 8, 8)) : BinaryPrimitives.ReadInt64LittleEndian(span.Slice(i * 8, 8));
+                            dst[i] = checked((ushort)val);
+                        }
+                        return dst;
+                }
             }
-            return dst;
+        }
+        catch (OverflowException ex)
+        {
+            throw new InvalidDataException($"Integer overflow narrowing '{arr.Descr}' to uint16.", ex);
         }
 
         throw new InvalidDataException($"Expected uint16-compatible dtype, got '{arr.Descr}'.");
@@ -702,26 +839,71 @@ public sealed partial class AvatarIndexV2
         var dst = new short[arr.ElementCount];
         var span = arr.RawBytes.AsSpan(arr.DataOffset);
         var be = IsBigEndian(arr.Descr);
-        var kind = arr.Descr[1];
+        var kind = GetDtypeKind(arr.Descr);
 
-        if (kind == 'i' && arr.ItemSize == 2)
+        try
         {
-            for (var i = 0; i < dst.Length; i++)
+            if (kind == 'i')
             {
-                var slice = span.Slice(i * 2, 2);
-                dst[i] = be ? BinaryPrimitives.ReadInt16BigEndian(slice) : BinaryPrimitives.ReadInt16LittleEndian(slice);
+                switch (arr.ItemSize)
+                {
+                    case 1:
+                        for (var i = 0; i < dst.Length; i++) dst[i] = (sbyte)span[i];
+                        return dst;
+                    case 2:
+                        for (var i = 0; i < dst.Length; i++)
+                            dst[i] = be ? BinaryPrimitives.ReadInt16BigEndian(span.Slice(i * 2, 2)) : BinaryPrimitives.ReadInt16LittleEndian(span.Slice(i * 2, 2));
+                        return dst;
+                    case 4:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadInt32BigEndian(span.Slice(i * 4, 4)) : BinaryPrimitives.ReadInt32LittleEndian(span.Slice(i * 4, 4));
+                            dst[i] = checked((short)val);
+                        }
+                        return dst;
+                    case 8:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadInt64BigEndian(span.Slice(i * 8, 8)) : BinaryPrimitives.ReadInt64LittleEndian(span.Slice(i * 8, 8));
+                            dst[i] = checked((short)val);
+                        }
+                        return dst;
+                }
             }
-            return dst;
+            else if (kind == 'u')
+            {
+                switch (arr.ItemSize)
+                {
+                    case 1:
+                        for (var i = 0; i < dst.Length; i++) dst[i] = span[i];
+                        return dst;
+                    case 2:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadUInt16BigEndian(span.Slice(i * 2, 2)) : BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(i * 2, 2));
+                            dst[i] = checked((short)val);
+                        }
+                        return dst;
+                    case 4:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadUInt32BigEndian(span.Slice(i * 4, 4)) : BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(i * 4, 4));
+                            dst[i] = checked((short)val);
+                        }
+                        return dst;
+                    case 8:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadUInt64BigEndian(span.Slice(i * 8, 8)) : BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(i * 8, 8));
+                            dst[i] = checked((short)val);
+                        }
+                        return dst;
+                }
+            }
         }
-        if (kind == 'i' && arr.ItemSize == 4)
+        catch (OverflowException ex)
         {
-            for (var i = 0; i < dst.Length; i++)
-            {
-                var slice = span.Slice(i * 4, 4);
-                var val = be ? BinaryPrimitives.ReadInt32BigEndian(slice) : BinaryPrimitives.ReadInt32LittleEndian(slice);
-                dst[i] = checked((short)val);
-            }
-            return dst;
+            throw new InvalidDataException($"Integer overflow narrowing '{arr.Descr}' to int16.", ex);
         }
 
         throw new InvalidDataException($"Expected int16-compatible dtype, got '{arr.Descr}'.");
@@ -732,25 +914,65 @@ public sealed partial class AvatarIndexV2
         var dst = new int[arr.ElementCount];
         var span = arr.RawBytes.AsSpan(arr.DataOffset);
         var be = IsBigEndian(arr.Descr);
-        var kind = arr.Descr[1];
+        var kind = GetDtypeKind(arr.Descr);
 
-        if (kind == 'i' && arr.ItemSize == 4)
+        try
         {
-            for (var i = 0; i < dst.Length; i++)
+            if (kind == 'i')
             {
-                var slice = span.Slice(i * 4, 4);
-                dst[i] = be ? BinaryPrimitives.ReadInt32BigEndian(slice) : BinaryPrimitives.ReadInt32LittleEndian(slice);
+                switch (arr.ItemSize)
+                {
+                    case 1:
+                        for (var i = 0; i < dst.Length; i++) dst[i] = (sbyte)span[i];
+                        return dst;
+                    case 2:
+                        for (var i = 0; i < dst.Length; i++)
+                            dst[i] = be ? BinaryPrimitives.ReadInt16BigEndian(span.Slice(i * 2, 2)) : BinaryPrimitives.ReadInt16LittleEndian(span.Slice(i * 2, 2));
+                        return dst;
+                    case 4:
+                        for (var i = 0; i < dst.Length; i++)
+                            dst[i] = be ? BinaryPrimitives.ReadInt32BigEndian(span.Slice(i * 4, 4)) : BinaryPrimitives.ReadInt32LittleEndian(span.Slice(i * 4, 4));
+                        return dst;
+                    case 8:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadInt64BigEndian(span.Slice(i * 8, 8)) : BinaryPrimitives.ReadInt64LittleEndian(span.Slice(i * 8, 8));
+                            dst[i] = checked((int)val);
+                        }
+                        return dst;
+                }
             }
-            return dst;
+            else if (kind == 'u')
+            {
+                switch (arr.ItemSize)
+                {
+                    case 1:
+                        for (var i = 0; i < dst.Length; i++) dst[i] = span[i];
+                        return dst;
+                    case 2:
+                        for (var i = 0; i < dst.Length; i++)
+                            dst[i] = be ? BinaryPrimitives.ReadUInt16BigEndian(span.Slice(i * 2, 2)) : BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(i * 2, 2));
+                        return dst;
+                    case 4:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadUInt32BigEndian(span.Slice(i * 4, 4)) : BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(i * 4, 4));
+                            dst[i] = checked((int)val);
+                        }
+                        return dst;
+                    case 8:
+                        for (var i = 0; i < dst.Length; i++)
+                        {
+                            var val = be ? BinaryPrimitives.ReadUInt64BigEndian(span.Slice(i * 8, 8)) : BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(i * 8, 8));
+                            dst[i] = checked((int)val);
+                        }
+                        return dst;
+                }
+            }
         }
-        if (kind == 'i' && arr.ItemSize == 2)
+        catch (OverflowException ex)
         {
-            for (var i = 0; i < dst.Length; i++)
-            {
-                var slice = span.Slice(i * 2, 2);
-                dst[i] = be ? BinaryPrimitives.ReadInt16BigEndian(slice) : BinaryPrimitives.ReadInt16LittleEndian(slice);
-            }
-            return dst;
+            throw new InvalidDataException($"Integer overflow narrowing '{arr.Descr}' to int32.", ex);
         }
 
         throw new InvalidDataException($"Expected int32-compatible dtype, got '{arr.Descr}'.");
