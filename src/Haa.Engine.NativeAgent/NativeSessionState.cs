@@ -340,6 +340,15 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
         {
             ClearSessionUnsafe(key);
 
+            if (SingleSessionMode)
+            {
+                lock (_singleSessionLock)
+                {
+                    _singleBudget = null;
+                    _singleBudgetFilePath = null;
+                }
+            }
+
             if (_sessionFilePaths.TryRemove(key, out var path) && !string.IsNullOrWhiteSpace(path))
             {
                 // Keep lock file on disk across releases to avoid POSIX unlink-inode lock races;

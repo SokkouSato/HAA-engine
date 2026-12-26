@@ -519,6 +519,53 @@ internal static class Wave2ActionTests
         Assert.False(team.Run(tsCtx, tsParam));
         Assert.Equal(2, tsCtx.ActionCallCount); // aborted in-loop after 2 swipes (400s > 300s), not 10
 
+        // 4. TeamSelectAction.OpenTeamModal in-loop timeout check aborts modal open retries immediately
+        var tsOpenParam = new MaaActionParam(4, "Team.OpenTimeout", "TeamSelect", "3", 0, default);
+        var tsOpenCtx = new ClockAdvancingWave2Context(
+            sessionKey: "tg-w2",
+            onAction: () => { },
+            onTask: () => now = now.AddSeconds(350));
+        tsOpenCtx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        Assert.False(team.Run(tsOpenCtx, tsOpenParam));
+        Assert.Equal(2, tsOpenCtx.TaskCallCount); // 1 UtilsOCR open click + 1 SafeGoBackHome, aborted before 2nd open try
+
+        // 5. CloseTeamSelectAction: non-timeout failure preserves monitoring across retries until timeout trips & resets
+        var close = new CloseTeamSelectAction(guard);
+        var closeParam = new MaaActionParam(5, "Team.CloseRetry", "CloseTeamSelect", "", 0, default);
+        var closeFailCtx = new ScriptedWave2ActionContext(); // no frames -> immediate non-timeout failure
+        Assert.False(close.Run(closeFailCtx, closeParam));
+        now = now.AddSeconds(350);
+        var closeSuccessCtx = new ScriptedWave2ActionContext();
+        closeSuccessCtx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        closeSuccessCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("Global.TeamSelectClose", null, false, null, [], []));
+        closeSuccessCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("Global.GoBackToHomePage", null, true, null,
+            [new MaaOcrItem("返回", new MaaRect(10, 15, 70, 35), 0.95)], []));
+        // Should trip timeout from prior retry and reset monitoring window
+        Assert.False(close.Run(closeSuccessCtx, closeParam));
+        // Now fresh window succeeds
+        Assert.True(close.Run(closeSuccessCtx, closeParam));
+
+        // 6. GoBackAction: non-timeout failure preserves monitoring across retries, trips & resets on timeout, and declares Global.* dependencies
+        var goBack = new GoBackAction(guard);
+        var goBackDeps = ((IMaaCustomHandlerDependencyProvider)goBack).Dependencies;
+        Assert.True(goBackDeps.EffectiveRunTaskTargets.Contains("Global.GetRidOfNetworkError"));
+        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.LoginReward"));
+        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.AnnouncementShutdown"));
+        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.NetworkError"));
+        Assert.True(goBackDeps.EffectiveRunRecognitionTargets.Contains("Global.AutoCombat.FirstClearBonus"));
+
+        var gbParam = new MaaActionParam(6, "GoBack.RetryTimeout", "GoBack", "\"返回\"", 0, default);
+        var gbFailCtx = new ScriptedWave2ActionContext();
+        gbFailCtx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        Assert.False(goBack.Run(gbFailCtx, gbParam)); // settleRechecks exhausted without timeout
+        now = now.AddSeconds(350);
+        var gbHomeCtx = new ScriptedWave2ActionContext();
+        gbHomeCtx.Frames.Add(ScriptedWave2ActionContext.CreateHomepageYellowFrame());
+        // Trips timeout from previous attempt and resets window
+        Assert.False(goBack.Run(gbHomeCtx, gbParam));
+        // Fresh window immediately succeeds on homepage frame
+        Assert.True(goBack.Run(gbHomeCtx, gbParam));
+
         sessions.EndRun("tg-w2");
         return Task.CompletedTask;
     }
@@ -526,22 +573,30 @@ internal static class Wave2ActionTests
     private sealed class ClockAdvancingWave2Context : IMaaActionContext
     {
         private readonly Action _onAction;
+        private readonly Action? _onTask;
         private int _recoIndex;
 
-        public ClockAdvancingWave2Context(string sessionKey, Action onAction)
+        public ClockAdvancingWave2Context(string sessionKey, Action onAction, Action? onTask = null)
         {
             SessionKey = sessionKey;
             _onAction = onAction;
+            _onTask = onTask;
         }
 
         public string SessionKey { get; }
         public bool IsStopping { get; set; }
         public bool AlwaysHitClose { get; set; }
         public int ActionCallCount { get; private set; }
+        public int TaskCallCount { get; private set; }
         public List<MaaBgrFrame> Frames { get; } = [];
         public List<ScriptedRecognitionEntry> ScriptedRecognitions { get; } = [];
 
-        public bool RunTask(string entry, string pipelineOverrideJson = "{}") => true;
+        public bool RunTask(string entry, string pipelineOverrideJson = "{}")
+        {
+            TaskCallCount++;
+            _onTask?.Invoke();
+            return true;
+        }
 
         public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}")
         {

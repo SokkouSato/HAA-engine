@@ -987,6 +987,16 @@ public static class Program
 
         sessions.EndRun("w3-ctx");
         Assert.Equal((BudgetV1Document?)null, ctx.GetBudget("w3-ctx"));
+
+        // SingleSessionMode EndRun must clear _singleBudget and _singleBudgetFilePath
+        var singleStore = new NativeSessionStore { SingleSessionMode = true };
+        var singleBudgetPath = Path.Combine(tmp.Root, "budget_single.json");
+        singleStore.BeginRun("single-1", Path.Combine(tmp.Root, "session_single.json"), budget, singleBudgetPath);
+        Assert.Equal(90, singleStore.GetBudget("single-1")!.MaxSpentAp);
+        Assert.Equal(singleBudgetPath, singleStore.GetBudgetFilePath("single-1"));
+        singleStore.EndRun("single-1");
+        Assert.Equal((BudgetV1Document?)null, singleStore.GetBudget("single-1"));
+        Assert.Equal((string?)null, singleStore.GetBudgetFilePath("single-1"));
         return Task.CompletedTask;
     }
 
@@ -1141,6 +1151,25 @@ public static class Program
         var evilRes = SupportRuleVm.EvaluateFilter($"char ~= '{slowPattern}'", evilCandidate);
         Assert.True(evilRes.IsValid, evilRes.Error);
         Assert.False(evilRes.Matched);
+
+        // 4. Deterministic RegexMatchTimeoutException MUST fail closed to false even under !~ and !(...)
+        var timeoutRegex = new Regex("(a+)+$", RegexOptions.None, TimeSpan.FromMilliseconds(1));
+        var timeoutCandidate = new SupportCardCandidate
+        {
+            Stats = candidate.Stats,
+            Character = new string('a', 35) + "!",
+            Element = "Fire",
+            ArNames = [new string('a', 35) + "!"],
+            ArEffects = []
+        };
+        foreach (var expr in new[] { "char ~= 'x'", "char !~ 'x'", "!(char ~= 'x')", "not (ar ~= 'x')", "!(char ~= 'x') || ATK > 0" })
+        {
+            var compiled = SupportRuleVm.CompileFilterExpression(expr);
+            Assert.True(compiled.IsValid && compiled.Program is not null, compiled.Error);
+            Assert.Equal(1, compiled.Program!.RegexPool.Length);
+            compiled.Program.RegexPool[0] = timeoutRegex;
+            Assert.False(compiled.Program.Evaluate(timeoutCandidate), $"Filter '{expr}' must fail closed to false on RegexMatchTimeoutException.");
+        }
         return Task.CompletedTask;
     }
 }

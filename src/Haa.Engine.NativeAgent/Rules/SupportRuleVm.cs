@@ -299,62 +299,70 @@ public sealed class CompiledFilterExpression
 
     public bool Evaluate(in SupportCardCandidate candidate)
     {
-        Span<bool> stack = MaxStackDepth <= 64
-            ? stackalloc bool[64]
-            : new bool[MaxStackDepth];
-        var sp = 0;
-        var code = Instructions;
-
-        for (var ip = 0; ip < code.Length; ip++)
+        try
         {
-            var inst = code[ip];
-            switch (inst.Opcode)
+            Span<bool> stack = MaxStackDepth <= 64
+                ? stackalloc bool[64]
+                : new bool[MaxStackDepth];
+            var sp = 0;
+            var code = Instructions;
+
+            for (var ip = 0; ip < code.Length; ip++)
             {
-                case FilterOpcode.PushTrue:
-                    stack[sp++] = true;
-                    break;
-                case FilterOpcode.PushFriendTruthy:
-                    stack[sp++] = candidate.Stats.IsFriend != 0.0;
-                    break;
-                case FilterOpcode.PushNumCmp:
+                var inst = code[ip];
+                switch (inst.Opcode)
                 {
-                    var actual = candidate.Stats.ReadSlot((StatSlot)inst.Slot);
-                    stack[sp++] = CompareNumeric(actual, (NumericCmpOp)inst.SubOp, inst.Target);
-                    break;
-                }
-                case FilterOpcode.PushStrEq:
-                {
-                    var expected = StringPool[inst.SubOp];
-                    var hit = MatchStringEq((StringFieldSlot)inst.Slot, candidate, expected);
-                    stack[sp++] = inst.Negate ? !hit : hit;
-                    break;
-                }
-                case FilterOpcode.PushStrRegex:
-                {
-                    var rx = RegexPool[inst.SubOp];
-                    var hit = MatchStringRegex((StringFieldSlot)inst.Slot, candidate, rx);
-                    stack[sp++] = inst.Negate ? !hit : hit;
-                    break;
-                }
-                case FilterOpcode.Not:
-                    stack[sp - 1] = !stack[sp - 1];
-                    break;
-                case FilterOpcode.And:
-                {
-                    var b = stack[--sp];
-                    stack[sp - 1] = stack[sp - 1] && b;
-                    break;
-                }
-                case FilterOpcode.Or:
-                {
-                    var b = stack[--sp];
-                    stack[sp - 1] = stack[sp - 1] || b;
-                    break;
+                    case FilterOpcode.PushTrue:
+                        stack[sp++] = true;
+                        break;
+                    case FilterOpcode.PushFriendTruthy:
+                        stack[sp++] = candidate.Stats.IsFriend != 0.0;
+                        break;
+                    case FilterOpcode.PushNumCmp:
+                    {
+                        var actual = candidate.Stats.ReadSlot((StatSlot)inst.Slot);
+                        stack[sp++] = CompareNumeric(actual, (NumericCmpOp)inst.SubOp, inst.Target);
+                        break;
+                    }
+                    case FilterOpcode.PushStrEq:
+                    {
+                        var expected = StringPool[inst.SubOp];
+                        var hit = MatchStringEq((StringFieldSlot)inst.Slot, candidate, expected);
+                        stack[sp++] = inst.Negate ? !hit : hit;
+                        break;
+                    }
+                    case FilterOpcode.PushStrRegex:
+                    {
+                        var rx = RegexPool[inst.SubOp];
+                        var hit = MatchStringRegex((StringFieldSlot)inst.Slot, candidate, rx);
+                        stack[sp++] = inst.Negate ? !hit : hit;
+                        break;
+                    }
+                    case FilterOpcode.Not:
+                        stack[sp - 1] = !stack[sp - 1];
+                        break;
+                    case FilterOpcode.And:
+                    {
+                        var b = stack[--sp];
+                        stack[sp - 1] = stack[sp - 1] && b;
+                        break;
+                    }
+                    case FilterOpcode.Or:
+                    {
+                        var b = stack[--sp];
+                        stack[sp - 1] = stack[sp - 1] || b;
+                        break;
+                    }
                 }
             }
-        }
 
-        return sp == 1 && stack[0];
+            return sp == 1 && stack[0];
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Fail closed at the root so negated predicates (!~ and !(...)) never fail open to true.
+            return false;
+        }
     }
 
     private static bool CompareNumeric(double actual, NumericCmpOp op, double target) => op switch
@@ -413,51 +421,44 @@ public sealed class CompiledFilterExpression
 
     private static bool MatchStringRegex(StringFieldSlot field, in SupportCardCandidate cand, Regex rx)
     {
-        try
+        switch (field)
         {
-            switch (field)
+            case StringFieldSlot.Character:
             {
-                case StringFieldSlot.Character:
-                {
-                    var c = (cand.Character ?? "").Trim();
-                    return c.Length > 0 && rx.IsMatch(c);
-                }
-                case StringFieldSlot.Element:
-                {
-                    var e = NormalizeElement(cand.Element);
-                    return e.Length > 0 && rx.IsMatch(e);
-                }
-                case StringFieldSlot.Ar:
-                {
-                    var list = cand.ArNames;
-                    if (list is null) return false;
-                    for (var i = 0; i < list.Count; i++)
-                    {
-                        var v = list[i];
-                        if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
-                            return true;
-                    }
-                    return false;
-                }
-                case StringFieldSlot.ArEffect:
-                {
-                    var list = cand.ArEffects;
-                    if (list is null) return false;
-                    for (var i = 0; i < list.Count; i++)
-                    {
-                        var v = list[i];
-                        if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
-                            return true;
-                    }
-                    return false;
-                }
-                default:
-                    return false;
+                var c = (cand.Character ?? "").Trim();
+                return c.Length > 0 && rx.IsMatch(c);
             }
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            return false;
+            case StringFieldSlot.Element:
+            {
+                var e = NormalizeElement(cand.Element);
+                return e.Length > 0 && rx.IsMatch(e);
+            }
+            case StringFieldSlot.Ar:
+            {
+                var list = cand.ArNames;
+                if (list is null) return false;
+                for (var i = 0; i < list.Count; i++)
+                {
+                    var v = list[i];
+                    if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
+                        return true;
+                }
+                return false;
+            }
+            case StringFieldSlot.ArEffect:
+            {
+                var list = cand.ArEffects;
+                if (list is null) return false;
+                for (var i = 0; i < list.Count; i++)
+                {
+                    var v = list[i];
+                    if (!string.IsNullOrEmpty(v) && rx.IsMatch(v))
+                        return true;
+                }
+                return false;
+            }
+            default:
+                return false;
         }
     }
 
@@ -978,6 +979,10 @@ public static class SupportRuleVm
                 list.Add(new FilterTok(FilterTokKind.String, sb.ToString()));
                 continue;
             }
+            // Intentional C# superset over legacy Python support_rules._tokenize_filter_expr
+            // (which only starts numbers with ch.isdigit()): accept signed (-5, -0.5) and
+            // leading-dot (.5, -.5) numeric literals while remaining 100% compatible with
+            // support_rules_golden.json and rejecting bare '-', '.', and '-.'.
             if (char.IsDigit(ch) || ch == '.' || ch == '-')
             {
                 var start = i;

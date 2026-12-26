@@ -33,23 +33,35 @@ public sealed class CloseTeamSelectAction : IMaaCustomAction, IMaaCustomHandlerD
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(param);
 
-        try
-        {
-            return ExecuteClose(context, param.NodeName, _timeoutGuard);
-        }
-        finally
+        if (_timeoutGuard.CheckTimeout(param.NodeName))
         {
             _timeoutGuard.StopMonitoring(param.NodeName);
+            return false;
         }
+
+        var succeeded = ExecuteClose(context, param.NodeName, _timeoutGuard, out var timedOut);
+        if (succeeded || timedOut)
+            _timeoutGuard.StopMonitoring(param.NodeName);
+        return succeeded;
     }
 
-    internal static bool ExecuteClose(IMaaActionContext context, string nodeName, NativeTimeoutGuard timeoutGuard)
+    internal static bool ExecuteClose(
+        IMaaActionContext context,
+        string nodeName,
+        NativeTimeoutGuard timeoutGuard,
+        out bool timedOut)
     {
+        timedOut = false;
         var clicks = 0;
         for (var attempt = 0; attempt < 20; attempt++)
         {
-            if (context.IsStopping || timeoutGuard.CheckTimeout(nodeName))
+            if (context.IsStopping)
                 return false;
+            if (timeoutGuard.CheckTimeout(nodeName))
+            {
+                timedOut = true;
+                return false;
+            }
 
             var image = context.CaptureScreen() ?? context.GetCachedImage();
             if (image is null)
@@ -177,8 +189,10 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
             return true;
         }
 
-        if (!OpenTeamModal(context))
+        if (!OpenTeamModal(context, param.NodeName, _timeoutGuard, out var openTimedOut))
         {
+            if (openTimedOut)
+                _timeoutGuard.StopMonitoring(param.NodeName);
             _log?.Invoke($"[TeamSelect] failed to open team modal for Team {teamNum}");
             SafeGoBackHome(context);
             return false;
@@ -239,9 +253,9 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
                     return false;
                 }
 
-                if (!CloseTeamSelectAction.ExecuteClose(context, param.NodeName, _timeoutGuard))
+                if (!CloseTeamSelectAction.ExecuteClose(context, param.NodeName, _timeoutGuard, out var closeTimedOut))
                 {
-                    if (_timeoutGuard.CheckTimeout(param.NodeName))
+                    if (closeTimedOut || _timeoutGuard.CheckTimeout(param.NodeName))
                         _timeoutGuard.StopMonitoring(param.NodeName);
                     SafeGoBackHome(context);
                     return false;
@@ -311,8 +325,19 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
         return (false, image);
     }
 
-    private static bool OpenTeamModal(IMaaActionContext context)
+    private static bool OpenTeamModal(
+        IMaaActionContext context,
+        string nodeName,
+        NativeTimeoutGuard timeoutGuard,
+        out bool timedOut)
     {
+        timedOut = false;
+        if (timeoutGuard.CheckTimeout(nodeName))
+        {
+            timedOut = true;
+            return false;
+        }
+
         var (alreadyOpen, image) = IsTeamModalOpen(context);
         if (alreadyOpen)
             return true;
@@ -321,6 +346,14 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
         {
             for (var waitIdx = 0; waitIdx < 4; waitIdx++)
             {
+                if (context.IsStopping)
+                    return false;
+                if (timeoutGuard.CheckTimeout(nodeName))
+                {
+                    timedOut = true;
+                    return false;
+                }
+
                 var loadRes = context.RunRecognition(
                     "UtilsOCR",
                     image!,
@@ -337,6 +370,14 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
 
         for (var clickTry = 0; clickTry < 2; clickTry++)
         {
+            if (context.IsStopping)
+                return false;
+            if (timeoutGuard.CheckTimeout(nodeName))
+            {
+                timedOut = true;
+                return false;
+            }
+
             var openedBtn = context.RunTask(
                 "UtilsOCR",
                 Wave2ActionHelpers.BuildUtilsOcrClickTaskOverride(TeamBtnRoi, TeamBtnExpected, timeoutMs: 8000));
@@ -363,6 +404,13 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
 
             for (var pollIdx = 0; pollIdx < 5; pollIdx++)
             {
+                if (context.IsStopping)
+                    return false;
+                if (timeoutGuard.CheckTimeout(nodeName))
+                {
+                    timedOut = true;
+                    return false;
+                }
                 if (!Wave2ActionHelpers.SleepProbe(context, pollIdx, OpenPollScheduleMs))
                     return false;
                 var (opened, _) = IsTeamModalOpen(context);
