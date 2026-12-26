@@ -18,37 +18,83 @@ public sealed record NativeHandlerDescriptor(
     NativeHandlerKind Kind,
     string Wave);
 
-public sealed class NativeHandlerRegistrationContext(
-    string workspaceRoot,
-    NativeSessionStore sessionStore,
-    AtomicStateStore stateStore,
-    ITinyOcrEngine tinyOcrEngine,
-    NativeTimeoutGuard timeoutGuard,
-    Func<DateTimeOffset>? clock = null,
-    Action<string>? log = null,
-    AvatarIndexV2? avatarIndex = null,
-    string? avatarIndexPath = null,
-    TraverseMetadataCatalog? traverseMetadata = null)
+public sealed class NativeHandlerRegistrationContext
 {
-    private readonly Lazy<AvatarIndexV2?> _lazyAvatarIndex = avatarIndex is not null
-        ? new Lazy<AvatarIndexV2?>(avatarIndex)
-        : new Lazy<AvatarIndexV2?>(() =>
-        {
-            var resolved = AvatarIndexV2.ResolveIndexPath(workspaceRoot, avatarIndexPath);
-            return resolved is not null ? AvatarIndexV2.TryLoad(resolved, out _) : null;
-        });
+    private readonly Lazy<ITinyOcrEngine> _lazyTinyOcr;
+    private readonly Lazy<AvatarIndexV2?> _lazyAvatarIndex;
+    private readonly Lazy<TraverseMetadataCatalog> _lazyTraverseMetadata;
 
-    private readonly Lazy<TraverseMetadataCatalog> _lazyTraverseMetadata = traverseMetadata is not null
-        ? new Lazy<TraverseMetadataCatalog>(traverseMetadata)
-        : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(workspaceRoot));
+    public NativeHandlerRegistrationContext(
+        string workspaceRoot,
+        NativeSessionStore sessionStore,
+        AtomicStateStore stateStore,
+        ITinyOcrEngine tinyOcrEngine,
+        NativeTimeoutGuard timeoutGuard,
+        Func<DateTimeOffset>? clock = null,
+        Action<string>? log = null,
+        AvatarIndexV2? avatarIndex = null,
+        string? avatarIndexPath = null,
+        TraverseMetadataCatalog? traverseMetadata = null)
+        : this(
+            workspaceRoot,
+            sessionStore,
+            stateStore,
+            tinyOcrFactory: tinyOcrEngine is not null
+                ? () => tinyOcrEngine
+                : throw new ArgumentNullException(nameof(tinyOcrEngine)),
+            timeoutGuard,
+            clock,
+            log,
+            avatarIndex,
+            avatarIndexPath,
+            traverseMetadata)
+    {
+    }
 
-    public string WorkspaceRoot { get; } = workspaceRoot;
-    public NativeSessionStore SessionStore { get; } = sessionStore ?? throw new ArgumentNullException(nameof(sessionStore));
-    public AtomicStateStore StateStore { get; } = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
-    public ITinyOcrEngine TinyOcrEngine { get; } = tinyOcrEngine ?? throw new ArgumentNullException(nameof(tinyOcrEngine));
-    public NativeTimeoutGuard TimeoutGuard { get; } = timeoutGuard ?? throw new ArgumentNullException(nameof(timeoutGuard));
-    public Func<DateTimeOffset>? Clock { get; } = clock;
-    public Action<string>? Log { get; } = log;
+    public NativeHandlerRegistrationContext(
+        string workspaceRoot,
+        NativeSessionStore sessionStore,
+        AtomicStateStore stateStore,
+        Func<ITinyOcrEngine> tinyOcrFactory,
+        NativeTimeoutGuard timeoutGuard,
+        Func<DateTimeOffset>? clock = null,
+        Action<string>? log = null,
+        AvatarIndexV2? avatarIndex = null,
+        string? avatarIndexPath = null,
+        TraverseMetadataCatalog? traverseMetadata = null)
+    {
+        ArgumentNullException.ThrowIfNull(tinyOcrFactory);
+        WorkspaceRoot = workspaceRoot;
+        SessionStore = sessionStore ?? throw new ArgumentNullException(nameof(sessionStore));
+        StateStore = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
+        TimeoutGuard = timeoutGuard ?? throw new ArgumentNullException(nameof(timeoutGuard));
+        Clock = clock;
+        Log = log;
+
+        _lazyTinyOcr = new Lazy<ITinyOcrEngine>(() =>
+            tinyOcrFactory() ?? throw new InvalidOperationException("TinyOcrEngine factory returned null."));
+
+        _lazyAvatarIndex = avatarIndex is not null
+            ? new Lazy<AvatarIndexV2?>(avatarIndex)
+            : new Lazy<AvatarIndexV2?>(() =>
+            {
+                var resolved = AvatarIndexV2.ResolveIndexPath(workspaceRoot, avatarIndexPath);
+                return resolved is not null ? AvatarIndexV2.TryLoad(resolved, out _) : null;
+            });
+
+        _lazyTraverseMetadata = traverseMetadata is not null
+            ? new Lazy<TraverseMetadataCatalog>(traverseMetadata)
+            : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(workspaceRoot));
+    }
+
+    public string WorkspaceRoot { get; }
+    public NativeSessionStore SessionStore { get; }
+    public AtomicStateStore StateStore { get; }
+    public ITinyOcrEngine TinyOcrEngine => _lazyTinyOcr.Value;
+    public bool IsTinyOcrCreated => _lazyTinyOcr.IsValueCreated;
+    public NativeTimeoutGuard TimeoutGuard { get; }
+    public Func<DateTimeOffset>? Clock { get; }
+    public Action<string>? Log { get; }
     public AvatarIndexV2? GetAvatarIndex() => _lazyAvatarIndex.Value;
     public TraverseMetadataCatalog GetTraverseMetadata() => _lazyTraverseMetadata.Value;
     public BudgetV1Document? GetBudget(string? sessionKey) => SessionStore.GetBudget(sessionKey);
@@ -212,6 +258,14 @@ public sealed class NativeAgentCatalog
         string workspaceRoot,
         string? nativeHandlersMode = "auto",
         NativeAgentOptions? options = null)
+        => Register(registry, workspaceRoot, nativeHandlersMode, options, tinyOcrFactory: null);
+
+    public int Register(
+        MaaCustomHandlerRegistry registry,
+        string workspaceRoot,
+        string? nativeHandlersMode,
+        NativeAgentOptions? options,
+        Func<ITinyOcrEngine>? tinyOcrFactory)
     {
         ArgumentNullException.ThrowIfNull(registry);
         var (_, selected) = ParseNativeHandlersMode(nativeHandlersMode);
@@ -219,12 +273,27 @@ public sealed class NativeAgentCatalog
             return 0;
 
         var opts = options ?? new NativeAgentOptions();
+        var sessionStore = opts.SessionStore ?? new NativeSessionStore();
+        var timeoutGuard = opts.TimeoutGuard ?? new NativeTimeoutGuard(opts.Clock);
+        sessionStore.AttachTimeoutGuard(timeoutGuard);
+
+        Func<ITinyOcrEngine> effectiveTinyOcrFactory = opts.TinyOcrEngine is not null
+            ? () => opts.TinyOcrEngine
+            : () =>
+            {
+                var created = tinyOcrFactory is not null
+                    ? tinyOcrFactory()
+                    : new TinyOcrBridge(workspaceRoot, opts.TinyOcrDirectory);
+                registry.RegisterOwnedResource(created);
+                return created;
+            };
+
         var ctx = new NativeHandlerRegistrationContext(
             workspaceRoot: workspaceRoot,
-            sessionStore: opts.SessionStore ?? new NativeSessionStore(),
+            sessionStore: sessionStore,
             stateStore: opts.StateStore ?? new AtomicStateStore(workspaceRoot),
-            tinyOcrEngine: opts.TinyOcrEngine ?? new TinyOcrBridge(workspaceRoot, opts.TinyOcrDirectory),
-            timeoutGuard: opts.TimeoutGuard ?? new NativeTimeoutGuard(opts.Clock),
+            tinyOcrFactory: effectiveTinyOcrFactory,
+            timeoutGuard: timeoutGuard,
             clock: opts.Clock,
             log: opts.Log,
             avatarIndex: opts.AvatarIndex,
@@ -267,10 +336,59 @@ public sealed class NativeAgentCatalog
         string? tinyOcrDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
-        var names = registry.AllRegisteredNames;
-        var actions = registry.RegisteredActionNames;
-        var recognizers = registry.RegisteredRecognitionNames;
-        var skipEnv = registry.BuildSkipHandlersEnvValue();
+        return BuildDiagnosticCheckCore(
+            names: registry.AllRegisteredNames,
+            actions: registry.RegisteredActionNames,
+            recognizers: registry.RegisteredRecognitionNames,
+            skipEnv: registry.BuildSkipHandlersEnvValue(),
+            requestedMode: requestedMode,
+            workspaceRoot: workspaceRoot,
+            tinyOcrDirectory: tinyOcrDirectory);
+    }
+
+    /// <summary>
+    /// Metadata-only diagnostic check for dry-run mode that computes identical native_agent.handlers
+    /// diagnostics without instantiating any handlers or loading TinyOcrBridge / haa_ocr_tiny.dll.
+    /// </summary>
+    public DiagnosticCheck BuildDiagnosticCheck(
+        string? requestedMode,
+        string workspaceRoot,
+        string? tinyOcrDirectory = null)
+    {
+        var (normalizedMode, selected) = ParseNativeHandlersMode(requestedMode);
+        var selectedSet = new HashSet<string>(selected, StringComparer.Ordinal);
+        var actions = new List<string>();
+        var recognizers = new List<string>();
+        foreach (var descriptor in _allHandlers)
+        {
+            if (!selectedSet.Contains(descriptor.Name))
+                continue;
+            if (descriptor.Kind == NativeHandlerKind.Action)
+                actions.Add(descriptor.Name);
+            else
+                recognizers.Add(descriptor.Name);
+        }
+
+        var skipEnv = selected.Count == 0 ? "" : string.Join(",", selected);
+        return BuildDiagnosticCheckCore(
+            names: selected,
+            actions: actions,
+            recognizers: recognizers,
+            skipEnv: skipEnv,
+            requestedMode: normalizedMode,
+            workspaceRoot: workspaceRoot,
+            tinyOcrDirectory: tinyOcrDirectory);
+    }
+
+    private DiagnosticCheck BuildDiagnosticCheckCore(
+        IReadOnlyList<string> names,
+        IReadOnlyList<string> actions,
+        IReadOnlyList<string> recognizers,
+        string skipEnv,
+        string requestedMode,
+        string workspaceRoot,
+        string? tinyOcrDirectory)
+    {
         var tinyPaths = TinyOcrBridge.ResolveAssetPaths(workspaceRoot, tinyOcrDirectory);
         var tinyStatus = tinyPaths.Found ? $"available ({tinyPaths.DllPath})" : "fallback (haa_ocr_tiny.dll not found)";
 

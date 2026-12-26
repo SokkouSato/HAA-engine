@@ -242,7 +242,11 @@ public static class Program
             ("Wave1: InfoShareAction remaining_ap int/null sync and ResourceRecordAction AP session sync", TestRemainingApSyncAsync),
             ("Wave1: MissionLogic and ResourceRecord timeout guard persists across retries and resets after timeout abort", TestWave1TimeoutGuardLifecycleAsync),
             ("Wave2A: WeeklyMission, QuestSelect, and TeamSelect in-loop and cross-retry timeout guard enforcement", Wave2ActionTests.TestWave2TimeoutGuardInLoopAndCrossRetryAsync),
-            ("SupportRuleVm: negative/leading-dot numeric literals and RegexMatchTimeoutException fail-closed handling", TestSupportRuleVmFilterHardeningAsync)
+            ("SupportRuleVm: negative/leading-dot numeric literals and RegexMatchTimeoutException fail-closed handling", TestSupportRuleVmFilterHardeningAsync),
+            ("RuntimeHardening: NativeTimeoutGuard session isolation, MaaActionContext scope, and EndRun cleanup", TestTimeoutGuardSessionIsolationAndCleanupAsync),
+            ("RuntimeHardening: NativeSessionStore in-memory BeginRun binds budget/state without disk I/O", TestInMemorySessionStoreLifecycleAsync),
+            ("RuntimeHardening: TinyOcrBridge 64-bit crop bounds, InitializedMaxWidth, and SafeHandle disposal/finalization", TestTinyOcrBridgeSafetyAndSafeHandleAsync),
+            ("RuntimeHardening: NativeAgentCatalog lazy TinyOcrBridge disposal via EngineRuntime and dry-run zero-instantiation", TestLazyTinyOcrDisposalAndDryRunDiagnosticsAsync)
         };
 
         var passed = 0;
@@ -1179,5 +1183,268 @@ public static class Program
             Assert.False(compiled.Program.Evaluate(timeoutCandidate), $"Filter '{expr}' must fail closed to false on RegexMatchTimeoutException.");
         }
         return Task.CompletedTask;
+    }
+
+    private static Task TestTimeoutGuardSessionIsolationAndCleanupAsync()
+    {
+        var now = new DateTimeOffset(2026, 2, 1, 0, 0, 0, TimeSpan.Zero);
+        var guard = new NativeTimeoutGuard(clock: () => now);
+        var sessions = new NativeSessionStore();
+        sessions.AttachTimeoutGuard(guard);
+
+        // 1. Leaking a timestamp in intent-a and advancing 301s must NOT trigger timeout in intent-b
+        Assert.False(guard.CheckTimeout("intent-a", "Combat.Node"));
+        now = now.AddSeconds(301);
+        Assert.True(guard.CheckTimeout("intent-a", "Combat.Node"), "intent-a must time out after 301s.");
+        Assert.False(guard.CheckTimeout("intent-b", "Combat.Node"), "intent-b must start a fresh window.");
+
+        // 2. Intra-run retries within intent-b still trip after >300s
+        now = now.AddSeconds(150);
+        Assert.False(guard.CheckTimeout("intent-b", "Combat.Node"));
+        now = now.AddSeconds(151);
+        Assert.True(guard.CheckTimeout("intent-b", "Combat.Node"), "intent-b must time out after 301s.");
+
+        // 3. Ambient MaaActionContext.PushSessionScope routes single-arg CheckTimeout/StopMonitoring by session
+        using (MaaActionContext.PushSessionScope("intent-c"))
+        {
+            Assert.False(guard.CheckTimeout("Ambient.Node"));
+        }
+        now = now.AddSeconds(305);
+        using (MaaActionContext.PushSessionScope("intent-d"))
+        {
+            Assert.False(guard.CheckTimeout("Ambient.Node"), "Ambient scope intent-d must not collide with intent-c.");
+        }
+        using (MaaActionContext.PushSessionScope("intent-c"))
+        {
+            Assert.True(guard.CheckTimeout("Ambient.Node"), "Ambient scope intent-c must time out after 305s.");
+            guard.StopMonitoring("Ambient.Node");
+            Assert.False(guard.CheckTimeout("Ambient.Node"), "StopMonitoring must reset intent-c's entry.");
+        }
+
+        // 4. NativeSessionStore.EndRun clears ONLY the finished session's entries, leaving other active sessions intact
+        sessions.BeginRun("intent-a", sessionStateFilePath: null);
+        sessions.BeginRun("intent-b", sessionStateFilePath: null);
+        sessions.EndRun("intent-a");
+
+        // intent-a now starts fresh even without advancing clock, while intent-b remains timed out
+        Assert.False(guard.CheckTimeout("intent-a", "Combat.Node"), "EndRun(intent-a) must clear intent-a timeout entries.");
+        Assert.True(guard.CheckTimeout("intent-b", "Combat.Node"), "EndRun(intent-a) must not affect intent-b.");
+
+        sessions.EndRun("intent-b");
+        guard.ClearAll();
+        Assert.Equal(0, guard.ActiveEntryCount);
+        return Task.CompletedTask;
+    }
+
+    private static Task TestInMemorySessionStoreLifecycleAsync()
+    {
+        using var tmp = new TempDir();
+        var store = new NativeSessionStore();
+        var budget = new BudgetV1Document("budget.v1", "mem-run-1", "digest-mem", false, 80, 3, 2, 1, 0, true, false, DateTimeOffset.UtcNow);
+
+        // 1. AllowPremium=true is still rejected even when sessionStateFilePath is null
+        var threwPremium = false;
+        try
+        {
+            store.BeginRun("mem-premium", sessionStateFilePath: null, budget with { AllowPremium = true });
+        }
+        catch (InvalidOperationException)
+        {
+            threwPremium = true;
+        }
+        Assert.True(threwPremium, "AllowPremium=true must be rejected for in-memory runs.");
+
+        // 2. In-memory BeginRun binds budget and fresh state with zero disk files
+        store.BeginRun("mem-run-1", sessionStateFilePath: null, budget, budgetFilePath: null);
+        Assert.Equal((string?)null, store.GetSessionFilePath("mem-run-1"));
+        Assert.Equal(80, store.GetBudget("mem-run-1")!.MaxSpentAp);
+        Assert.Equal((string?)null, store.GetBudgetFilePath("mem-run-1"));
+
+        store.Update("mem-run-1", s => { s.ConsumedAp = 30; s.CompletedRuns = 1; });
+        Assert.Equal(30, store.Read("mem-run-1", s => s.ConsumedAp));
+        Assert.Equal(1, store.GetSnapshot("mem-run-1").CompletedRuns);
+
+        store.EndRun("mem-run-1");
+        Assert.Equal(0, store.ActiveSessionCount);
+        Assert.Equal((BudgetV1Document?)null, store.GetBudget("mem-run-1"));
+        Assert.Equal(0, Directory.GetFiles(tmp.Root).Length);
+
+        // 3. Disk-backed EndRun removes both .session.json and .session.json.lock
+        var diskPath = Path.Combine(tmp.Root, "disk-run.session.json");
+        var lockPath = NativeSessionStore.GetLockFilePath(diskPath);
+        store.BeginRun("disk-run", diskPath, budget);
+        Assert.True(File.Exists(diskPath));
+        Assert.True(File.Exists(lockPath));
+        store.EndRun("disk-run");
+        Assert.False(File.Exists(diskPath), "EndRun must delete session.json.");
+        Assert.False(File.Exists(lockPath), "EndRun must delete session.json.lock.");
+        return Task.CompletedTask;
+    }
+
+    private static Task TestTinyOcrBridgeSafetyAndSafeHandleAsync()
+    {
+        using var tmp = new TempDir();
+
+        // 1. Constructor maxWidth enforcement (default 256 and custom)
+        using var defaultBridge = new TinyOcrBridge(tmp.Root);
+        Assert.Equal(256, defaultBridge.InitializedMaxWidth);
+        Assert.Equal(256, defaultBridge.ResolveAlignedTargetWidth(4096));
+        Assert.Equal(256, defaultBridge.ResolveAlignedTargetWidth(300));
+        Assert.Equal(160, defaultBridge.ResolveAlignedTargetWidth(155));
+        Assert.Equal(16, defaultBridge.ResolveAlignedTargetWidth(1));
+
+        using var customBridge = new TinyOcrBridge(tmp.Root, maxWidth: 192);
+        Assert.Equal(192, customBridge.InitializedMaxWidth);
+        Assert.Equal(192, customBridge.ResolveAlignedTargetWidth(512));
+
+        // 2. 64-bit crop bounds validation before pinning
+        var smallBuf = new byte[100];
+        var invalidCrops = new (string Label, TinyOcrCrop Crop)[]
+        {
+            ("null buffer", new TinyOcrCrop(null!, 0, 1, 1, 3)),
+            ("zero width", new TinyOcrCrop(smallBuf, 0, 1, 0, 3)),
+            ("negative height", new TinyOcrCrop(smallBuf, 0, -2, 1, 3)),
+            ("negative offset", new TinyOcrCrop(smallBuf, -1, 1, 1, 3)),
+            ("stride < Width * 3", new TinyOcrCrop(smallBuf, 0, 2, 10, 29)),
+            ("span exceeds Buffer.Length", new TinyOcrCrop(smallBuf, 10, 4, 10, 30)),
+            ("32-bit int overflow in Height * Stride", new TinyOcrCrop(smallBuf, 0, 100_000, 10_000, 30_000))
+        };
+
+        foreach (var (label, crop) in invalidCrops)
+        {
+            var threw = false;
+            try
+            {
+                defaultBridge.RecognizeBatchBgr([crop]);
+            }
+            catch (ArgumentException)
+            {
+                threw = true;
+            }
+            Assert.True(threw, $"Expected ArgumentException/ArgumentOutOfRangeException for invalid crop: {label}");
+        }
+
+        // Valid crop passes validation (returns empty because DLL is unavailable)
+        var validCrop = new TinyOcrCrop(new byte[30 * 4], 0, 4, 10, 30);
+        var validRes = defaultBridge.RecognizeBatchBgr([validCrop], targetWidth: 512);
+        Assert.Equal(0, validRes.Count);
+
+        // 3. SafeHandle deterministic ordering (destroy before free) and idempotency
+        var order = new List<string>();
+        var handle = new TinyOcrNativeHandle(
+            libHandle: (nint)0x1111,
+            engineHandle: (nint)0x2222,
+            destroyEngine: h => order.Add($"destroy:0x{h.ToInt64():x}"),
+            freeLibrary: h => order.Add($"free:0x{h.ToInt64():x}"));
+        handle.Dispose();
+        handle.Dispose(); // idempotent second call
+        Assert.Equal(2, order.Count);
+        Assert.Equal("destroy:0x2222", order[0]);
+        Assert.Equal("free:0x1111", order[1]);
+
+        // 4. SafeHandle finalizer releases engine before library without explicit Dispose
+        var finalizedOrder = new List<string>();
+        static void AllocateUnclosedHandle(List<string> log)
+        {
+            _ = new TinyOcrNativeHandle(
+                libHandle: (nint)0x3333,
+                engineHandle: (nint)0x4444,
+                destroyEngine: h => log.Add($"destroy:0x{h.ToInt64():x}"),
+                freeLibrary: h => log.Add($"free:0x{h.ToInt64():x}"));
+        }
+        AllocateUnclosedHandle(finalizedOrder);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.Equal(2, finalizedOrder.Count);
+        Assert.Equal("destroy:0x4444", finalizedOrder[0]);
+        Assert.Equal("free:0x3333", finalizedOrder[1]);
+        return Task.CompletedTask;
+    }
+
+    private sealed class CountingTinyOcrEngine : ITinyOcrEngine
+    {
+        public int DisposeCount { get; private set; }
+        public bool IsAvailable => false;
+        public string StatusDetail => "counting-fake";
+        public IReadOnlyList<TinyOcrItemResult> RecognizeBatchBgr(IReadOnlyList<TinyOcrCrop> crops, int targetWidth = 160, bool digitOnly = false) => [];
+        public void Dispose() => DisposeCount++;
+    }
+
+    private static async Task TestLazyTinyOcrDisposalAndDryRunDiagnosticsAsync()
+    {
+        using var tmp = new TempDir();
+
+        // 1. Selecting only non-OCR handlers creates ZERO TinyOcrBridge instances
+        var createdCount = 0;
+        using (var nonOcrRegistry = new MaaCustomHandlerRegistry())
+        {
+            var registered = NativeAgentCatalog.Default.Register(
+                nonOcrRegistry,
+                tmp.Root,
+                nativeHandlersMode: "Counter,Debug,DungeonFail,InfoShareAction,MissionLogic",
+                options: null,
+                tinyOcrFactory: () =>
+                {
+                    createdCount++;
+                    return new CountingTinyOcrEngine();
+                });
+            Assert.Equal(5, registered);
+            Assert.Equal(0, createdCount);
+            Assert.Equal(0, nonOcrRegistry.OwnedResourceCount);
+        }
+
+        // 2. Selecting OCR handlers creates ONE shared instance and disposes it exactly once via EngineRuntime.DisposeAsync
+        CountingTinyOcrEngine? catalogCreated = null;
+        var ocrRegistry = new MaaCustomHandlerRegistry();
+        var ocrRegistered = NativeAgentCatalog.Default.Register(
+            ocrRegistry,
+            tmp.Root,
+            nativeHandlersMode: "ResourceRecord,QuestSelect,AutoCombat",
+            options: null,
+            tinyOcrFactory: () =>
+            {
+                createdCount++;
+                catalogCreated = new CountingTinyOcrEngine();
+                return catalogCreated;
+            });
+        Assert.Equal(3, ocrRegistered);
+        Assert.Equal(1, createdCount);
+        Assert.NotNull(catalogCreated);
+        Assert.Equal(1, ocrRegistry.OwnedResourceCount);
+        Assert.Equal(0, catalogCreated!.DisposeCount);
+
+        var backend = new MaaExecutionBackend(customHandlers: ocrRegistry);
+        var runtime = new EngineRuntime(tmp.Root, backend: backend);
+        await runtime.DisposeAsync();
+        Assert.Equal(1, catalogCreated.DisposeCount);
+
+        // 3. Caller-supplied TinyOcrEngine is NEVER disposed by MaaCustomHandlerRegistry
+        var callerSupplied = new CountingTinyOcrEngine();
+        using (var callerRegistry = NativeAgentCatalog.Default.CreateRegistry(
+            tmp.Root,
+            nativeHandlersMode: "ResourceRecord",
+            options: new NativeAgentOptions(TinyOcrEngine: callerSupplied)))
+        {
+            Assert.Equal(0, callerRegistry.OwnedResourceCount);
+        }
+        Assert.Equal(0, callerSupplied.DisposeCount);
+
+        // 4. Dry-run CliEngineClient.CreateRuntime produces identical native_agent.handlers diagnostics without instantiating handlers
+        using var fullRegistry = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto");
+        var expectedDiag = NativeAgentCatalog.Default.BuildDiagnosticCheck(fullRegistry, "auto", tmp.Root);
+        var metadataDiag = NativeAgentCatalog.Default.BuildDiagnosticCheck("auto", tmp.Root);
+        Assert.Equal(expectedDiag.Id, metadataDiag.Id);
+        Assert.Equal(expectedDiag.Status, metadataDiag.Status);
+        Assert.Equal(expectedDiag.Message, metadataDiag.Message);
+        Assert.Equal(expectedDiag.Detail, metadataDiag.Detail);
+
+        await using var dryRunRuntime = CliEngineClient.CreateRuntime(tmp.Root, backendMode: "dry-run");
+        var report = await dryRunRuntime.InspectDiagnosticsAsync();
+        var dryCheck = report.Checks.FirstOrDefault(c => c.Id == "native_agent.handlers");
+        Assert.NotNull(dryCheck);
+        Assert.Equal(expectedDiag.Status, dryCheck!.Status);
+        Assert.Equal(expectedDiag.Message, dryCheck.Message);
+        Assert.Equal(expectedDiag.Detail, dryCheck.Detail);
     }
 }

@@ -1367,7 +1367,8 @@ os.replace(tmp, p)
             Assert.Equal(60, captureLifecycle.LastBudget!.MaxSpentAp);
             Assert.Equal(2, captureLifecycle.LastBudget.MaxRuns);
             Assert.False(captureLifecycle.LastBudget.AllowPremium);
-            Assert.True(!string.IsNullOrWhiteSpace(captureLifecycle.LastBudgetFilePath));
+            Assert.Equal((string?)null, captureLifecycle.LastBudgetFilePath);
+            Assert.Equal((string?)null, captureLifecycle.LastSessionStateFilePath);
             Assert.False(sessionStore.TryGetBudget("intent-budget-handoff", out _));
         });
 
@@ -1647,6 +1648,239 @@ os.replace(tmp, p)
             Assert.True(threwDisposed);
             Assert.Equal(0, createdBinding.ActivePinCount);
         });
+
+        runner.AddAsync("Haa.Engine.Maa: zero-Python runs create zero disk files, failed preflight leaves zero budgets, and coexistence cleans up session/lock/budget files", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            WriteMinimalCombatPipeline(assets);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var commitment = previewSvc.Preview(CreateSampleDraft("127.0.0.1:16384")).Commitment!;
+            var onlineDevices = new DeviceService([new DeviceInfo("127.0.0.1:16384", "MuMu", "adb", Online: true, "1280x720")]);
+
+            var sessionsDir = Path.Combine(ws.Root, "data", "execution", "sessions");
+            var budgetsDir = Path.Combine(ws.Root, "data", "execution", "budgets");
+
+            // 1. Failed preflight (missing runtime) leaves zero .budget.v1.json files
+            var missingRuntimeBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "required"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(false, null, null, null, [ws.Root])),
+                adbPathResolver: () => Path.Combine(ws.Root, "mock-adb"));
+            var preflightFail = await missingRuntimeBackend.ExecuteAsync(new ExecutionContextInfo("intent-preflight-fail", commitment, ws.Root), CancellationToken.None);
+            Assert.False(preflightFail.Succeeded);
+            Assert.Equal("MAA_RUNTIME_NOT_FOUND", preflightFail.ReasonCode);
+            Assert.False(Directory.Exists(budgetsDir) && Directory.GetFiles(budgetsDir).Length > 0, "Failed preflight must not leave budget files on disk.");
+
+            // 2. Zero-Python run under AgentMode="disabled" and AgentMode="auto" (complete coverage) creates 0 session/budget files
+            var sessionStore = new NativeSessionStore();
+            foreach (var mode in new[] { "disabled", "auto" })
+            {
+                var okSession = new FakeMaaSession();
+                okSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+                var events = new List<EngineEvent>();
+                var backend = new MaaExecutionBackend(
+                    options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: mode),
+                    deviceProvider: onlineDevices,
+                    sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), okSession),
+                    adbPathResolver: () => Path.Combine(ws.Root, "mock-adb"),
+                    sessionLifecycle: sessionStore);
+
+                var res = await backend.ExecuteAsync(
+                    new ExecutionContextInfo($"intent-zero-py-{mode}", commitment, ws.Root, EmitEvent: e => events.Add(e)),
+                    CancellationToken.None);
+                Assert.True(res.Succeeded, res.Message);
+                Assert.True(events.Any(e => e.EventType == "maa.budget_injected" && e.ReasonCode == "BUDGET_V1_READY"));
+                Assert.False(Directory.Exists(sessionsDir) && Directory.GetFiles(sessionsDir).Length > 0, $"Zero-Python mode '{mode}' must not create session files.");
+                Assert.False(Directory.Exists(budgetsDir) && Directory.GetFiles(budgetsDir).Length > 0, $"Zero-Python mode '{mode}' must not create budget files.");
+            }
+
+            // 3. Python coexistence run persists budget.v1.json and session.json during run and deletes session, .lock, and budget on teardown
+            var fakePython = Path.Combine(ws.Root, "fake_python");
+            var fakeAgentScript = Path.Combine(ws.Root, "fake_agent.py");
+            File.WriteAllText(fakePython, "");
+            File.WriteAllText(fakeAgentScript, "# fake");
+
+            var coexSession = new FakeMaaSession();
+            var coexAgentProc = new FakeAgentProcess();
+            var coexLauncher = new FakeAgentLauncher(coexAgentProc);
+            var coexBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    AssetsDirectory: assets,
+                    PythonExecutable: fakePython,
+                    AgentScriptPath: fakeAgentScript,
+                    AgentMode: "required"),
+                deviceProvider: onlineDevices,
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", "MaaAgentClient.dll", [ws.Root]), coexSession),
+                agentLauncher: coexLauncher,
+                adbPathResolver: () => Path.Combine(ws.Root, "mock-adb"),
+                sessionLifecycle: sessionStore);
+
+            var execTask = coexBackend.ExecuteAsync(new ExecutionContextInfo("intent-coex-clean", commitment, ws.Root), CancellationToken.None);
+            await coexSession.TaskStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.NotNull(coexLauncher.CapturedEnv);
+            var coexBudgetPath = coexLauncher.CapturedEnv!["HAA_BUDGET_V1_PATH"];
+            var coexSessionPath = coexLauncher.CapturedEnv["HAA_SESSION_STATE_PATH"];
+            var coexLockPath = coexSessionPath + ".lock";
+            Assert.True(File.Exists(coexBudgetPath), "Budget file must exist during Python coexistence run.");
+            Assert.True(File.Exists(coexSessionPath), "Session file must exist during Python coexistence run.");
+
+            coexSession.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+            var coexRes = await execTask;
+            Assert.True(coexRes.Succeeded, coexRes.Message);
+            Assert.False(File.Exists(coexBudgetPath), "Budget file must be deleted on teardown.");
+            Assert.False(File.Exists(coexSessionPath), "Session file must be deleted on teardown.");
+            Assert.False(File.Exists(coexLockPath), "Session lock file must be deleted on teardown.");
+        });
+
+        runner.Add("Haa.Engine.Maa: [UnmanagedCallersOnly] C-ABI callbacks report structured exceptions, propagate ambient session scope, and contain throwing sinks", () =>
+        {
+            // 1. Action callback: ambient session scope propagates into Run, and throwing action reports structured exception + returns 0
+            string? observedAmbientScope = null;
+            var captured = new List<MaaNativeCallbackException>();
+            var throwingAction = new DelegateCustomAction("BoomAction", (ctx, _) =>
+            {
+                observedAmbientScope = MaaActionContext.CurrentSessionKey;
+                throw new InvalidOperationException("Action exploded");
+            });
+
+            var actionSlot = new MaaCustomHandlerRegistry.ActionSlot(
+                throwingAction,
+                sessionKey: "session-act-1",
+                onException: ex => { captured.Add(ex); return true; },
+                contextFactory: (_, sk) => new MinimalWave1ActionContext { SessionKey = sk ?? "fallback" });
+            var actionPin = GCHandle.Alloc(actionSlot, GCHandleType.Normal);
+            var nodePtr = Marshal.StringToCoTaskMemUTF8("Node.Combat");
+            var namePtr = Marshal.StringToCoTaskMemUTF8("BoomAction");
+            var paramPtr = Marshal.StringToCoTaskMemUTF8("{}");
+            try
+            {
+                Assert.Equal((string?)null, MaaActionContext.CurrentSessionKey);
+                var rc = MaaCustomHandlerRegistry.InvokeCustomActionForTesting(
+                    contextHandle: (nint)0x1234,
+                    taskId: 42,
+                    nodeNameUtf8: nodePtr,
+                    customActionNameUtf8: namePtr,
+                    customActionParamUtf8: paramPtr,
+                    recoId: 0,
+                    boxRectHandle: nint.Zero,
+                    transArg: GCHandle.ToIntPtr(actionPin));
+                Assert.Equal((byte)0, rc);
+                Assert.Equal("session-act-1", observedAmbientScope);
+                Assert.Equal((string?)null, MaaActionContext.CurrentSessionKey);
+                Assert.Equal(1, captured.Count);
+                Assert.Equal("custom_action", captured[0].CallbackKind);
+                Assert.Equal("BoomAction", captured[0].HandlerName);
+                Assert.Equal("Node.Combat", captured[0].NodeName);
+                Assert.Equal(42L, captured[0].TaskId);
+                Assert.Equal("session-act-1", captured[0].SessionKey);
+                Assert.Contains("Action exploded", captured[0].Message);
+            }
+            finally
+            {
+                actionPin.Free();
+                Marshal.FreeCoTaskMem(nodePtr);
+                Marshal.FreeCoTaskMem(namePtr);
+                Marshal.FreeCoTaskMem(paramPtr);
+            }
+
+            // 2. Recognition callback: throwing recognizer reports structured exception + returns 0; throwing sink is contained
+            var recoCaptured = new List<MaaNativeCallbackException>();
+            var throwingReco = new DelegateCustomRecognizer("BoomReco", (_, _) => throw new ArgumentException("Reco exploded"));
+            var recoSlot = new MaaCustomHandlerRegistry.RecognitionSlot(
+                throwingReco,
+                sessionKey: "session-reco-1",
+                onException: ex =>
+                {
+                    recoCaptured.Add(ex);
+                    throw new Exception("Sink also exploded");
+                },
+                contextFactory: (_, sk) => new MinimalWave1ActionContext { SessionKey = sk ?? "fallback" },
+                imageCopyFunc: _ => new MaaBgrFrame(new byte[4 * 4 * 3], 4, 4, 3));
+            var recoPin = GCHandle.Alloc(recoSlot, GCHandleType.Normal);
+            var recoNodePtr = Marshal.StringToCoTaskMemUTF8("Node.FindSupport");
+            var recoNamePtr = Marshal.StringToCoTaskMemUTF8("BoomReco");
+            var recoParamPtr = Marshal.StringToCoTaskMemUTF8("{}");
+            var origErr = Console.Error;
+            using var errWriter = new StringWriter();
+            try
+            {
+                Console.SetError(errWriter);
+                var rc = MaaCustomHandlerRegistry.InvokeCustomRecognitionForTesting(
+                    contextHandle: (nint)0x5678,
+                    taskId: 99,
+                    nodeNameUtf8: recoNodePtr,
+                    customRecoNameUtf8: recoNamePtr,
+                    customRecoParamUtf8: recoParamPtr,
+                    imageBufferHandle: (nint)0x9999,
+                    roiRectHandle: nint.Zero,
+                    transArg: GCHandle.ToIntPtr(recoPin),
+                    outBoxRectHandle: nint.Zero,
+                    outDetailStringBuffer: nint.Zero);
+                Assert.Equal((byte)0, rc);
+                Assert.Equal(1, recoCaptured.Count);
+                Assert.Equal("custom_recognition", recoCaptured[0].CallbackKind);
+                Assert.Equal("BoomReco", recoCaptured[0].HandlerName);
+                Assert.Equal("Node.FindSupport", recoCaptured[0].NodeName);
+                Assert.Equal(99L, recoCaptured[0].TaskId);
+                Assert.Contains("Reco exploded", errWriter.ToString());
+            }
+            finally
+            {
+                Console.SetError(origErr);
+                recoPin.Free();
+                Marshal.FreeCoTaskMem(recoNodePtr);
+                Marshal.FreeCoTaskMem(recoNamePtr);
+                Marshal.FreeCoTaskMem(recoParamPtr);
+            }
+
+            // 3. TaskerEvent callback: throwing subscriber reports structured exception via CallbackException event and contains throwing sink
+            using var adapter = new NativeMaaSessionAdapter(
+                resourceHandle: (nint)0x1001,
+                taskerHandle: (nint)0x2002,
+                controllerHandle: nint.Zero,
+                agentClientHandle: nint.Zero,
+                sinkId: 1,
+                customHandlerBinding: null,
+                teardownOps: new NativeMaaSessionAdapter.NativeTeardownOps
+                {
+                    TaskerPostStop = _ => { },
+                    TaskerRemoveSink = (_, _) => { },
+                    TaskerDestroy = _ => { },
+                    AgentDisconnect = _ => { },
+                    AgentDestroy = _ => { },
+                    ControllerDestroy = _ => { },
+                    ResourceDestroy = _ => { }
+                });
+            var taskerErrors = new List<MaaNativeCallbackException>();
+            adapter.TaskerEvent += _ => throw new InvalidOperationException("Tasker subscriber boom");
+            adapter.CallbackException += ex =>
+            {
+                taskerErrors.Add(ex);
+                throw new Exception("Tasker error sink boom");
+            };
+
+            var msgPtr = Marshal.StringToCoTaskMemUTF8("Task.Failed");
+            var detailsPtr = Marshal.StringToCoTaskMemUTF8("{}");
+            using var taskerErrWriter = new StringWriter();
+            try
+            {
+                Console.SetError(taskerErrWriter);
+                NativeMaaSessionAdapter.InvokeTaskerEventForTesting((nint)0x2002, msgPtr, detailsPtr, adapter.EventSinkTransArg);
+                Assert.Equal(1, taskerErrors.Count);
+                Assert.Equal("tasker_event", taskerErrors[0].CallbackKind);
+                Assert.Equal("Task.Failed", taskerErrors[0].HandlerName);
+                Assert.Contains("Tasker subscriber boom", taskerErrors[0].Message);
+                Assert.Contains("Tasker subscriber boom", taskerErrWriter.ToString());
+            }
+            finally
+            {
+                Console.SetError(origErr);
+                Marshal.FreeCoTaskMem(msgPtr);
+                Marshal.FreeCoTaskMem(detailsPtr);
+            }
+        });
     }
 
     private static void WriteMinimalCombatPipeline(string assetsDir)
@@ -1667,18 +1901,35 @@ os.replace(tmp, p)
     {
         public BudgetV1Document? LastBudget { get; private set; }
         public string? LastBudgetFilePath { get; private set; }
+        public string? LastSessionStateFilePath { get; private set; }
 
-        public void BeginRun(string sessionKey, string sessionStateFilePath)
-            => inner.BeginRun(sessionKey, sessionStateFilePath);
-
-        public void BeginRun(string sessionKey, string sessionStateFilePath, BudgetV1Document? budget, string? budgetFilePath = null)
+        public void BeginRun(string sessionKey, string? sessionStateFilePath)
         {
+            LastSessionStateFilePath = sessionStateFilePath;
+            inner.BeginRun(sessionKey, sessionStateFilePath);
+        }
+
+        public void BeginRun(string sessionKey, string? sessionStateFilePath, BudgetV1Document? budget, string? budgetFilePath = null)
+        {
+            LastSessionStateFilePath = sessionStateFilePath;
             LastBudget = budget;
             LastBudgetFilePath = budgetFilePath;
             inner.BeginRun(sessionKey, sessionStateFilePath, budget, budgetFilePath);
         }
 
         public void EndRun(string sessionKey) => inner.EndRun(sessionKey);
+    }
+
+    private sealed class DelegateCustomAction(string name, Func<IMaaActionContext, MaaActionParam, bool> run) : IMaaCustomAction
+    {
+        public string Name { get; } = name;
+        public bool Run(IMaaActionContext context, MaaActionParam param) => run(context, param);
+    }
+
+    private sealed class DelegateCustomRecognizer(string name, Func<IMaaActionContext, MaaRecognitionParam, MaaRecognitionResult> analyze) : IMaaCustomRecognizer
+    {
+        public string Name { get; } = name;
+        public MaaRecognitionResult Analyze(IMaaActionContext context, MaaRecognitionParam param) => analyze(context, param);
     }
 
     private sealed class StubAction(string name) : IMaaCustomAction
