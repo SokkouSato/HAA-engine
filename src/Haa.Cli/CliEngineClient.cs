@@ -219,9 +219,153 @@ public sealed class CliEngineClient : IAsyncDisposable
             ? _pipeClient.InspectDiagnosticsAsync(ct)
             : _localRuntime!.InspectDiagnosticsAsync(cancellationToken: ct);
 
+    public async Task<RunIntentSummary?> WaitForTerminalAsync(
+        string intentId,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_localRuntime is not null)
+        {
+            var intent = await _localRuntime.Coordinator
+                .WaitForTerminalAsync(intentId, timeout, cancellationToken)
+                .ConfigureAwait(false);
+            return intent is null
+                ? null
+                : new RunIntentSummary(
+                    intent.IntentId,
+                    intent.ContentDigest,
+                    intent.State,
+                    intent.CreatedAtUtc,
+                    intent.UpdatedAtUtc,
+                    intent.Receipt);
+        }
+
+        DateTimeOffset? deadline = timeout.HasValue && timeout.Value != Timeout.InfiniteTimeSpan
+            ? DateTimeOffset.UtcNow + timeout.Value
+            : null;
+        long afterSeq = 0;
+        RunState? lastObservedState = null;
+
+        while (true)
+        {
+            var events = await _pipeClient!
+                .ReadEventsAsync(new EventsReadRequest(AfterSeq: afterSeq, Limit: 100, IntentId: intentId), cancellationToken)
+                .ConfigureAwait(false);
+            afterSeq = events.NextAfterSeq;
+            if (events.Events.Count > 0)
+            {
+                lastObservedState = events.Events[^1].State;
+            }
+
+            if (events.LatestReceipt is { } receipt)
+            {
+                return new RunIntentSummary(
+                    IntentId: intentId,
+                    ContentDigest: receipt.ContentDigest,
+                    State: receipt.TerminalState,
+                    CreatedAtUtc: receipt.StartedAtUtc ?? receipt.FinishedAtUtc,
+                    UpdatedAtUtc: receipt.FinishedAtUtc,
+                    Receipt: receipt);
+            }
+
+            if (lastObservedState is { } state && state.IsTerminal())
+            {
+                var snap = await _pipeClient.GetStateSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                var matched = snap.RecentIntents.FirstOrDefault(i => string.Equals(i.IntentId, intentId, StringComparison.Ordinal));
+                if (matched is not null)
+                    return matched;
+
+                var now = DateTimeOffset.UtcNow;
+                return new RunIntentSummary(intentId, "", state, now, now, null);
+            }
+
+            if (deadline.HasValue && DateTimeOffset.UtcNow >= deadline.Value)
+            {
+                var snap = await _pipeClient.GetStateSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                var matched = snap.RecentIntents.FirstOrDefault(i => string.Equals(i.IntentId, intentId, StringComparison.Ordinal));
+                if (matched is not null)
+                    return matched;
+
+                if (lastObservedState is { } latest)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    return new RunIntentSummary(intentId, "", latest, now, now, null);
+                }
+                return null;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<SubmitWaitOutcome> WaitForTerminalWithGracefulCancelAsync(
+        string intentId,
+        TimeSpan? timeout,
+        bool cancelOnInterrupt,
+        bool cancelOnTimeout,
+        CancellationToken interruptToken,
+        CancellationToken forceInterruptToken = default,
+        TimeSpan? gracefulDrainTimeout = null)
+    {
+        var drainTimeout = gracefulDrainTimeout ?? TimeSpan.FromSeconds(10);
+        try
+        {
+            var summary = await WaitForTerminalAsync(intentId, timeout, interruptToken).ConfigureAwait(false);
+            if (summary is not null && summary.State.IsTerminal())
+            {
+                return new SubmitWaitOutcome(summary, TimedOut: false, Interrupted: false);
+            }
+
+            // Bounded wait elapsed before reaching a terminal state.
+            if (cancelOnTimeout)
+            {
+                await CancelAsync(new RunCancelRequest(intentId, Force: false), CancellationToken.None).ConfigureAwait(false);
+                summary = await WaitForTerminalAsync(intentId, drainTimeout, CancellationToken.None).ConfigureAwait(false);
+                if (summary is null || !summary.State.IsTerminal())
+                {
+                    await CancelAsync(new RunCancelRequest(intentId, Force: true), CancellationToken.None).ConfigureAwait(false);
+                    summary = await WaitForTerminalAsync(intentId, TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+
+            return new SubmitWaitOutcome(summary, TimedOut: true, Interrupted: false);
+        }
+        catch (OperationCanceledException) when (interruptToken.IsCancellationRequested)
+        {
+            RunIntentSummary? summary = null;
+            if (cancelOnInterrupt)
+            {
+                await CancelAsync(new RunCancelRequest(intentId, Force: false), CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    summary = await WaitForTerminalAsync(intentId, drainTimeout, forceInterruptToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (forceInterruptToken.IsCancellationRequested)
+                {
+                    await CancelAsync(new RunCancelRequest(intentId, Force: true), CancellationToken.None).ConfigureAwait(false);
+                    summary = await WaitForTerminalAsync(intentId, TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (summary is null || !summary.State.IsTerminal())
+                {
+                    await CancelAsync(new RunCancelRequest(intentId, Force: true), CancellationToken.None).ConfigureAwait(false);
+                    summary = await WaitForTerminalAsync(intentId, TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+
+            return new SubmitWaitOutcome(summary, TimedOut: false, Interrupted: true);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (_ownsRuntime && _localRuntime is not null)
             await _localRuntime.DisposeAsync().ConfigureAwait(false);
     }
 }
+
+public sealed record SubmitWaitOutcome(
+    RunIntentSummary? Intent,
+    bool TimedOut,
+    bool Interrupted);

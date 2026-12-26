@@ -3,6 +3,7 @@ using Haa.Engine.Tests;
 var runner = new TestRunner();
 CatalogAndCompilerTests.Register(runner);
 CoordinatorAndLedgerTests.Register(runner);
+PreviewPersistenceAndStandaloneSubmitTests.Register(runner);
 InventoryAndStateTests.Register(runner);
 IpcTests.Register(runner);
 McpServerTests.Register(runner);

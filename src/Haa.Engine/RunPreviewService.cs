@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haa.Engine.Abstractions;
 
@@ -17,15 +18,35 @@ public sealed class RunPreviewService
     private readonly string _assetsDirectory;
     private readonly TimeSpan _previewTtl;
     private readonly ConcurrentDictionary<string, CompiledCommitment> _previewsByDigest = new(StringComparer.Ordinal);
+    private readonly object _diskLock = new();
+    private string? _previewsDirectory;
 
     public RunPreviewService(
         CatalogLoader catalogLoader,
         string assetsDirectory,
-        TimeSpan? previewTtl = null)
+        TimeSpan? previewTtl = null,
+        string? rootDirectory = null)
     {
         _catalogLoader = catalogLoader;
         _assetsDirectory = Path.GetFullPath(assetsDirectory);
         _previewTtl = previewTtl ?? TimeSpan.FromMinutes(30);
+        if (!string.IsNullOrWhiteSpace(rootDirectory))
+        {
+            _previewsDirectory = Path.Combine(Path.GetFullPath(rootDirectory), "data", "execution", "previews");
+        }
+    }
+
+    public string? PreviewsDirectory => _previewsDirectory;
+
+    internal void BindWorkspaceRoot(string rootDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(rootDirectory))
+            return;
+
+        lock (_diskLock)
+        {
+            _previewsDirectory ??= Path.Combine(Path.GetFullPath(rootDirectory), "data", "execution", "previews");
+        }
     }
 
     public RunPreviewResult Preview(RunDraft draft, DateTimeOffset? nowUtc = null)
@@ -118,11 +139,166 @@ public sealed class RunPreviewService
             ExpiresAtUtc: now.Add(_previewTtl));
 
         _previewsByDigest[digest] = commitment;
+        PersistCommitment(commitment, now);
         return new RunPreviewResult(true, commitment, errors, warnings);
     }
 
     public bool TryGetCommitment(string contentDigest, out CompiledCommitment commitment)
-        => _previewsByDigest.TryGetValue(contentDigest, out commitment!);
+    {
+        if (string.IsNullOrWhiteSpace(contentDigest))
+        {
+            commitment = null!;
+            return false;
+        }
+
+        var normalizedDigest = contentDigest.Trim();
+        if (_previewsByDigest.TryGetValue(normalizedDigest, out commitment!))
+            return true;
+
+        if (!TryGetPreviewFilePath(normalizedDigest, out var filePath))
+        {
+            commitment = null!;
+            return false;
+        }
+
+        CompiledCommitment? loaded = null;
+        lock (_diskLock)
+        {
+            if (File.Exists(filePath))
+            {
+                try
+                {
+                    var json = File.ReadAllText(filePath, Encoding.UTF8);
+                    loaded = JsonSerializer.Deserialize(json, EngineJsonContext.Default.CompiledCommitment);
+                }
+                catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+                {
+                    loaded = null;
+                }
+            }
+
+            PruneExpiredPreviewsLocked(DateTimeOffset.UtcNow, excludeFilePath: filePath);
+        }
+
+        if (loaded is null)
+        {
+            commitment = null!;
+            return false;
+        }
+
+        // Only cache verified, untampered commitments in memory; still return tampered ones
+        // so RunCoordinator.SubmitAsync rejects them with COMMITMENT_DIGEST_MISMATCH.
+        var recomputed = ComputeCommitmentDigest(loaded);
+        if (string.Equals(recomputed, loaded.ContentDigest, StringComparison.Ordinal) &&
+            string.Equals(loaded.ContentDigest, normalizedDigest, StringComparison.Ordinal))
+        {
+            _previewsByDigest[normalizedDigest] = loaded;
+        }
+
+        commitment = loaded;
+        return true;
+    }
+
+    public int PruneExpiredPreviews(DateTimeOffset? nowUtc = null)
+    {
+        lock (_diskLock)
+        {
+            return PruneExpiredPreviewsLocked(nowUtc ?? DateTimeOffset.UtcNow, excludeFilePath: null);
+        }
+    }
+
+    private void PersistCommitment(CompiledCommitment commitment, DateTimeOffset nowUtc)
+    {
+        if (!TryGetPreviewFilePath(commitment.ContentDigest, out var filePath))
+            return;
+
+        lock (_diskLock)
+        {
+            var json = JsonSerializer.Serialize(commitment, EngineJsonContext.Default.CompiledCommitment);
+            AtomicFileWriter.WriteAllTextAtomic(filePath, json);
+            PruneExpiredPreviewsLocked(nowUtc, excludeFilePath: filePath);
+        }
+    }
+
+    private bool TryGetPreviewFilePath(string contentDigest, out string filePath)
+    {
+        filePath = "";
+        var dir = _previewsDirectory;
+        if (string.IsNullOrWhiteSpace(dir))
+            return false;
+
+        const string prefix = "sha256:";
+        if (!contentDigest.StartsWith(prefix, StringComparison.Ordinal))
+            return false;
+
+        var hex = contentDigest.AsSpan(prefix.Length);
+        if (hex.Length != 64)
+            return false;
+
+        for (var i = 0; i < hex.Length; i++)
+        {
+            var c = hex[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                return false;
+        }
+
+        filePath = Path.Combine(dir, $"{hex}.json");
+        return true;
+    }
+
+    private int PruneExpiredPreviewsLocked(DateTimeOffset nowUtc, string? excludeFilePath)
+    {
+        var dir = _previewsDirectory;
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return 0;
+
+        string? normalizedExclude = string.IsNullOrWhiteSpace(excludeFilePath)
+            ? null
+            : Path.GetFullPath(excludeFilePath);
+
+        var pruned = 0;
+        IEnumerable<string> files;
+        try
+        {
+            files = Directory.EnumerateFiles(dir, "*.json");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+
+        foreach (var file in files)
+        {
+            try
+            {
+                if (normalizedExclude is not null &&
+                    string.Equals(Path.GetFullPath(file), normalizedExclude, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var json = File.ReadAllText(file, Encoding.UTF8);
+                var parsed = JsonSerializer.Deserialize(json, EngineJsonContext.Default.CompiledCommitment);
+                if (parsed is not null && nowUtc > parsed.ExpiresAtUtc)
+                {
+                    File.Delete(file);
+                    var bakPath = file + ".bak";
+                    if (File.Exists(bakPath))
+                    {
+                        try { File.Delete(bakPath); } catch { }
+                    }
+                    _previewsByDigest.TryRemove(parsed.ContentDigest, out _);
+                    pruned++;
+                }
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                // Best-effort opportunistic pruning.
+            }
+        }
+
+        return pruned;
+    }
 
     public static string ComputeCommitmentDigest(CompiledCommitment commitment)
         => ComputeCommitmentDigest(

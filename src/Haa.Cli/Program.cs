@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -197,20 +198,135 @@ public static class Program
         var pipe = GetOption(args, "--pipe");
         var digest = GetOption(args, "--digest");
         var key = GetOption(args, "--key");
+        var waitFlag = HasFlag(args, "--wait");
+        var standaloneOnly = HasFlag(args, "--standalone");
         var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
         var maaOptions = ReadMaaOptions(args, assets);
         if (string.IsNullOrWhiteSpace(digest) || string.IsNullOrWhiteSpace(key))
             return Fail("--digest <sha256> and --key <idempotencyKey> are required.");
 
+        TimeSpan? waitTimeout = null;
+        var timeoutRaw = GetOption(args, "--timeout");
+        if (!string.IsNullOrWhiteSpace(timeoutRaw))
+        {
+            if (!double.TryParse(timeoutRaw, CultureInfo.InvariantCulture, out var timeoutSeconds) ||
+                double.IsNaN(timeoutSeconds) ||
+                double.IsInfinity(timeoutSeconds) ||
+                timeoutSeconds <= 0)
+            {
+                return Fail($"Invalid --timeout value '{timeoutRaw}'. Expected a positive number of seconds.");
+            }
+            waitTimeout = TimeSpan.FromSeconds(timeoutSeconds);
+        }
+
         await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
             rootDirectory: root,
             assetsDirectory: assets,
             pipeName: pipe,
+            preferPipe: !standaloneOnly,
             backendMode: backendMode,
             maaOptions: maaOptions);
         var res = await client.SubmitAsync(new RunSubmitRequest(digest, key, "cli"));
-        Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.RunSubmitResult));
-        return res.Ok ? 0 : 2;
+        if (!res.Ok || string.IsNullOrWhiteSpace(res.IntentId))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.RunSubmitResult));
+            return 2;
+        }
+
+        var shouldWait = !client.IsAttachedToPipe || waitFlag;
+        if (!shouldWait)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.RunSubmitResult));
+            return 0;
+        }
+
+        if (res.State is { } initialState && initialState.IsTerminal())
+        {
+            var isFailureState = initialState is RunState.Failed or RunState.OutcomeUnknown;
+            var replayOut = isFailureState
+                ? res with
+                {
+                    Ok = false,
+                    ErrorCode = initialState == RunState.OutcomeUnknown ? "OUTCOME_UNKNOWN" : "RUN_FAILED"
+                }
+                : res;
+            Console.WriteLine(JsonSerializer.Serialize(replayOut, EngineJsonContext.Default.RunSubmitResult));
+            return isFailureState ? 2 : 0;
+        }
+
+        using var interruptCts = new CancellationTokenSource();
+        using var forceInterruptCts = new CancellationTokenSource();
+        var interruptCount = 0;
+        ConsoleCancelEventHandler onCancelKeyPress = (_, e) =>
+        {
+            e.Cancel = true;
+            if (Interlocked.Increment(ref interruptCount) == 1)
+            {
+                Console.Error.WriteLine("[haa-submit] Interrupt received; requesting graceful cancellation...");
+                interruptCts.Cancel();
+            }
+            else
+            {
+                Console.Error.WriteLine("[haa-submit] Second interrupt received; requesting force stop...");
+                forceInterruptCts.Cancel();
+            }
+        };
+
+        Console.CancelKeyPress += onCancelKeyPress;
+        SubmitWaitOutcome waitOutcome;
+        try
+        {
+            waitOutcome = await client.WaitForTerminalWithGracefulCancelAsync(
+                res.IntentId,
+                timeout: waitTimeout,
+                cancelOnInterrupt: !client.IsAttachedToPipe,
+                cancelOnTimeout: !client.IsAttachedToPipe,
+                interruptToken: interruptCts.Token,
+                forceInterruptToken: forceInterruptCts.Token);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onCancelKeyPress;
+        }
+
+        var finalState = waitOutcome.Intent?.State ?? res.State;
+        var receipt = waitOutcome.Intent?.Receipt;
+
+        if (waitOutcome.TimedOut)
+        {
+            var timedOutResult = res with
+            {
+                Ok = false,
+                ErrorCode = "WAIT_TIMEOUT",
+                Message = $"Timed out waiting for run intent '{res.IntentId}' after {waitTimeout!.Value.TotalSeconds:0.###}s (state={finalState}).",
+                State = finalState
+            };
+            Console.WriteLine(JsonSerializer.Serialize(timedOutResult, EngineJsonContext.Default.RunSubmitResult));
+            return 2;
+        }
+
+        if (finalState is RunState.Failed or RunState.OutcomeUnknown)
+        {
+            var failedResult = res with
+            {
+                Ok = false,
+                ErrorCode = receipt?.ReasonCode ?? (finalState == RunState.OutcomeUnknown ? "OUTCOME_UNKNOWN" : "RUN_FAILED"),
+                Message = receipt?.Message ?? res.Message,
+                State = finalState
+            };
+            Console.WriteLine(JsonSerializer.Serialize(failedResult, EngineJsonContext.Default.RunSubmitResult));
+            return 2;
+        }
+
+        var finalResult = res with
+        {
+            Ok = true,
+            ErrorCode = null,
+            Message = receipt?.Message ?? res.Message,
+            State = finalState
+        };
+        Console.WriteLine(JsonSerializer.Serialize(finalResult, EngineJsonContext.Default.RunSubmitResult));
+        return 0;
     }
 
     private static async Task<int> RunCancelAsync(string[] args)
@@ -631,7 +747,7 @@ public static class Program
               haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>]
               haa state [--root <dir>] [--assets <dir>]
               haa preview --root <dir> [--assets <dir>] --draft <file.json>
-              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent]
+              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--wait] [--timeout <seconds>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent]
               haa cancel --root <dir> [--assets <dir>] --intent <intentId> [--force]
               haa events --root <dir> [--assets <dir>] [--after <seq>] [--limit <n>] [--intent <id>]
               haa inventory import --root <dir> --file <haa.inventory.v1.json>
