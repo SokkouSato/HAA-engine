@@ -4,6 +4,7 @@ using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent.Actions;
 using Haa.Engine.NativeAgent.Recognizers;
 using Haa.Engine.NativeAgent.Rules;
+using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent.Tests;
 
@@ -199,6 +200,43 @@ internal static class Wave3ActionTests
         now = now.AddSeconds(350);
         Assert.False(action.Run(tgCtx, tgParam)); // trips timeout & resets window
 
+        // 7. Drink MUST ignore markers.Back in confirmation dialog and never debit DrinkTimes or RestoredAP
+        sessions.BeginRun("cd-back", Path.Combine(tmp.Root, "cd_back.session.json"));
+        sessions.Update("cd-back", s =>
+        {
+            s.CurrentLang = "cn";
+            s.StageApCost = 25;
+            s.ConsumedAp = 0;
+            s.RemainingAp = 10;
+            s.ApUpperLimit = 101;
+        });
+        var backCtx = new ScriptedWave2ActionContext { SessionKey = "cd-back" };
+        backCtx.Frames.Add(frame720);
+        backCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 282, true, null,
+            [new MaaOcrItem("返回", new MaaRect(320, 460, 120, 44), 0.98)], [], Sticky: true));
+        Assert.False(action.Run(backCtx, new MaaActionParam(5, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"challenge_goal_mode":"consume_ap","challenge_goal_value":50}""", 0, default)));
+        var backSnap = sessions.GetSnapshot("cd-back");
+        Assert.Equal(0, backSnap.DrinkTimes["Mini"]);
+        Assert.Equal(0, backSnap.DrinkTimes["Half"]);
+        Assert.Equal(0, backSnap.DrinkTimes["All"]);
+        Assert.Equal(0, backSnap.DrinkTimes.TryGetValue(CombatDrinkAction.RestoredApKey, out var backRestored) ? backRestored : 0);
+        Assert.Equal((int?)10, backSnap.RemainingAp);
+        Assert.False(backCtx.ClickedBoxes.Contains(new MaaRect(320, 460, 120, 44)), "Must never click Back as confirm.");
+
+        // 8. RunAutoRanpoil with challenge_goal_mode=challenge_count and challenge_goal_value=0 stops without spending Ranpoil
+        var zeroRanpoilCtx = new ScriptedWave2ActionContext { SessionKey = "cd-back" };
+        zeroRanpoilCtx.Frames.Add(frame720);
+        zeroRanpoilCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 328, true, new MaaRect(400, 190, 200, 40),
+            [new MaaOcrItem("DP 剩余: 5", new MaaRect(400, 190, 200, 40), 0.98)], []));
+        Assert.False(action.Run(zeroRanpoilCtx, new MaaActionParam(6, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"auto_use_ranpoil":true,"challenge_goal_mode":"challenge_count","challenge_goal_value":0}""", 0, default)));
+        Assert.Equal(0, sessions.GetSnapshot("cd-back").DrinkTimes["Ranpoil"]);
+        Assert.Equal(0, zeroRanpoilCtx.ClickedBoxes.Count);
+
+        sessions.EndRun("cd-back");
         sessions.EndRun("cd-1");
         return Task.CompletedTask;
     }
@@ -317,6 +355,137 @@ internal static class Wave3ActionTests
         Assert.False(action.Run(capCtx, new MaaActionParam(2, "Global.AutoCombat", "AutoCombat", "", 0, default)));
         Assert.Equal(0, capCtx.ExecutedTasks.Count);
 
+        // 6. Default NativeTimeoutGuard uses injected clock when timeoutGuard is null
+        var customNow = now;
+        var clockAction = new AutoCombatAction(tmp.Root, sessions, stateStore, tinyOcr: null, timeoutGuard: null, clock: () => customNow, log: msg => logs.Add(msg));
+        sessions.BeginRun("ac-clk", Path.Combine(tmp.Root, "ac_clk.session.json"));
+        sessions.Update("ac-clk", s => { s.CombatSet = true; s.AutoCombatMode = true; });
+        var clkCtx = new ScriptedWave2ActionContext { SessionKey = "ac-clk" };
+        clkCtx.Frames.Add(brightFrame);
+        var clkRecogCalls = 0;
+        clkCtx.OnRunRecognition = (entry, frame, ov) =>
+        {
+            clkRecogCalls++;
+            if (clkRecogCalls >= 2)
+                customNow = customNow.AddSeconds(350); // exceed default 300s timeout guard
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.False(clockAction.Run(clkCtx, new MaaActionParam(3, "Global.AutoCombat.ClockTest", "AutoCombat", "", 0, default)));
+        Assert.True(clkRecogCalls < 20, $"Expected injected clock timeout to abort promptly, got {clkRecogCalls} recognition calls.");
+
+        // 7. LoopCombat sleeps via SleepProbe instead of busy-spinning when a loop step references a missing character key
+        File.WriteAllText(Path.Combine(acDir, "missing_char_loop.json"), """
+        {
+          "combat": { "auto_skill": false, "speed_4x": false, "mode": "script" },
+          "fight": {
+            "pos": { "1": [0, 0] },
+            "action": {
+              "0": { "char": "missing_char", "action": ["U"], "loop": true }
+            }
+          }
+        }
+        """);
+        var loopNow = now;
+        var loopCtx = new ScriptedWave2ActionContext { SessionKey = "ac-clk" };
+        loopCtx.Frames.Add(brightFrame);
+        var loopAction = new AutoCombatAction(
+            tmp.Root,
+            sessions,
+            stateStore,
+            tinyOcr: null,
+            timeoutGuard: new NativeTimeoutGuard(() => loopNow),
+            clock: () => loopNow.AddMilliseconds(loopCtx.Sleeps.Sum()),
+            log: msg => logs.Add(msg),
+            scriptWaitMaxSec: 1.0);
+        loopCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsTemplateMatch", 647, true, new MaaRect(700, 400, 30, 30),
+            [new MaaOcrItem("", new MaaRect(700, 400, 30, 30), 0.95)], []));
+        loopCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 0, true, null,
+            [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], [], Sticky: true));
+        Assert.False(loopAction.Run(loopCtx, new MaaActionParam(4, "Global.AutoCombat.LoopTest", "AutoCombat", "missing_char_loop.json", 0, default)));
+        Assert.True(loopCtx.Sleeps.Count >= 2, $"Expected LoopCombat to call SleepProbe on zero-progress iterations, got {loopCtx.Sleeps.Count} sleeps.");
+
+        // 8. EnableOptions retries a dropped OFF switch click after cooldown elapses and completes before _optionsDeadlineSec
+        File.WriteAllText(Path.Combine(acDir, "options_retry_unit.json"), """
+        {
+          "combat": { "auto_skill": true, "speed_4x": false, "mode": "script" },
+          "fight": {
+            "pos": { "1": [0, 0] },
+            "action": { "0": { "char": "1", "action": ["U"] } }
+          }
+        }
+        """);
+        sessions.BeginRun("ac-opt", Path.Combine(tmp.Root, "ac_opt.session.json"));
+        sessions.Update("ac-opt", s => { s.CombatSet = false; s.AutoCombatMode = false; s.Counter = 1; });
+        var optCtx = new ScriptedWave2ActionContext { SessionKey = "ac-opt" };
+        optCtx.Frames.Add(brightFrame);
+        var optStart = now;
+        var optAction = new AutoCombatAction(
+            tmp.Root,
+            sessions,
+            stateStore,
+            tinyOcr: null,
+            timeoutGuard: null,
+            clock: () => optStart.AddMilliseconds(optCtx.Sleeps.Sum()),
+            log: msg => logs.Add(msg),
+            optionsDeadlineSec: 10.0);
+        var optSwitchBox = new MaaRect(180, 340, 50, 36);
+        var optBackBox = new MaaRect(1080, 95, 90, 40);
+        var optCompleted = false;
+        optCtx.OnRunRecognition = (entry, frame, ov) =>
+        {
+            var switchClicks = optCtx.ClickedBoxes.Count(b => b == optSwitchBox);
+            var backClicks = optCtx.ClickedBoxes.Count(b => b == optBackBox);
+            if (entry == "UtilsOCR" && ov.Contains("[500,", StringComparison.Ordinal))
+            {
+                return backClicks == 0
+                    ? new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(540, 80, 100, 40), "{}", [new MaaOcrItem("设定", new MaaRect(540, 80, 100, 40), 0.99)], [])
+                    : new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[1050,", StringComparison.Ordinal))
+            {
+                return backClicks == 0
+                    ? new MaaRecognitionDetail(1, entry, "OCR", true, optBackBox, "{}", [new MaaOcrItem("返回", optBackBox, 0.99)], [])
+                    : new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[170,", StringComparison.Ordinal))
+            {
+                // First click drops; second click (after cooldown) flips switch 1 to ON
+                var midText = switchClicks >= 2 ? "ON" : "OFF";
+                var items = new List<MaaOcrItem>
+                {
+                    new("ON", new MaaRect(180, 240, 50, 36), 0.98),
+                    new(midText, optSwitchBox, 0.98),
+                    new("ON", new MaaRect(180, 450, 50, 36), 0.98)
+                };
+                return new MaaRecognitionDetail(1, entry, "OCR", true, items[0].Box, "{}", items, items);
+            }
+            if (entry == "UtilsTemplateMatch")
+                return new MaaRecognitionDetail(1, entry, "TemplateMatch", true, new MaaRect(700, 400, 30, 30), "{}", [new MaaOcrItem("", new MaaRect(700, 400, 30, 30), 0.95)], []);
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                if (!optCompleted)
+                {
+                    if (optCtx.ExecutedActions.Contains("UtilsSwipe"))
+                    {
+                        optCompleted = true;
+                        return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+                    }
+                    return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+                }
+                return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[424,", StringComparison.Ordinal) && optCompleted)
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(500, 645, 220, 40), "{}", [new MaaOcrItem("TOUCH SCREEN", new MaaRect(500, 645, 220, 40), 0.98)], []);
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.True(optAction.Run(optCtx, new MaaActionParam(5, "Global.AutoCombat.OptRetry", "AutoCombat", "options_retry_unit.json", 0, default)));
+        Assert.Equal(2, optCtx.ClickedBoxes.Count(b => b == optSwitchBox));
+        Assert.True(optCtx.Sleeps.Sum() >= 1500 && optCtx.Sleeps.Sum() < 10000, $"Expected retry after ~1.5s cooldown well before 10s deadline, elapsed={optCtx.Sleeps.Sum()}ms.");
+
+        sessions.EndRun("ac-opt");
+        sessions.EndRun("ac-clk");
         sessions.EndRun("ac-cap");
         sessions.EndRun("ac-1");
         return Task.CompletedTask;
@@ -445,12 +614,199 @@ internal static class Wave3ActionTests
             [new MaaOcrItem("", new MaaRect(543, 200, 88, 88), 0.97)], []));
         matchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("Global.TeamSelectClose", null, true, new MaaRect(1120, 40, 44, 44), [], []));
         matchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("Global.TeamSelectClose", null, false, null, [], []));
+        matchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null,
+        [
+            new MaaOcrItem("LEADER", new MaaRect(80, 102, 95, 30), 0.98),
+            new MaaOcrItem("MEMBER", new MaaRect(252, 102, 95, 30), 0.98),
+            new MaaOcrItem("MEMBER", new MaaRect(424, 102, 95, 30), 0.98),
+            new MaaOcrItem("SUB", new MaaRect(596, 102, 80, 30), 0.98),
+            new MaaOcrItem("SUB", new MaaRect(768, 102, 80, 30), 0.98),
+            new MaaOcrItem("SUPPORT", new MaaRect(940, 102, 105, 30), 0.98)
+        ], []));
         matchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 863, true, new MaaRect(880, 18, 80, 38),
             [new MaaOcrItem("ON", new MaaRect(880, 18, 80, 38), 0.98)], []));
 
         Assert.True(action.Run(matchCtx, new MaaActionParam(1, "Global.AutoCombat.Formation", "Formation", "match_team.json", 0, default)));
         Assert.False(sessions.GetSnapshot("fm-1").AutoCombatMode);
         Assert.True(logs.Any(l => l.Contains("skipping disband and rebuild", StringComparison.Ordinal)));
+
+        // 5b. AR-free preset whose modal characters match but SUPPORT is at wrong slot (slot 2 != target 6) MUST NOT skip rebuild
+        var supMismatchLogs = new List<string>();
+        var supMismatchAction = new FormationAction(
+            tmp.Root,
+            sessions,
+            tinyOcr: null,
+            guard,
+            avatarIndexProvider: () => null,
+            metadataProvider: () => catalog,
+            log: msg => supMismatchLogs.Add(msg));
+        var supMismatchCtx = new ScriptedWave2ActionContext { SessionKey = "fm-1" };
+        for (var i = 0; i < 12; i++)
+            supMismatchCtx.Frames.Add(modalFrame);
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("40/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("Global.TeamSelectClose", null, true, new MaaRect(1120, 40, 44, 44), [], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1015, true, new MaaRect(1035, 202, 168, 82),
+            [new MaaOcrItem("选择中", new MaaRect(1035, 202, 168, 82), 0.99)], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(543, 200, 88, 88),
+            [new MaaOcrItem("", new MaaRect(543, 200, 88, 88), 0.97)], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("Global.TeamSelectClose", null, true, new MaaRect(1120, 40, 44, 44), [], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("Global.TeamSelectClose", null, false, null, [], []));
+        // TitleRoi during IsCurrentTeamMatching: SUPPORT is at slot 2 instead of target slot 6
+        var slot2SupportTitles = new List<MaaOcrItem>
+        {
+            new("LEADER", new MaaRect(80, 102, 95, 30), 0.98),
+            new("SUPPORT", new MaaRect(252, 102, 105, 30), 0.98),
+            new("MEMBER", new MaaRect(424, 102, 95, 30), 0.98),
+            new("MEMBER", new MaaRect(596, 102, 95, 30), 0.98),
+            new("SUB", new MaaRect(768, 102, 80, 30), 0.98),
+            new("SUB", new MaaRect(940, 102, 80, 30), 0.98)
+        };
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot2SupportTitles, []));
+        // Rebuild proceeds: reads post-disband cost (0/80), reads TitleRoi, places LEADER, reads cost (20/80), reads TitleRoi for SUPPORT drag
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("0/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot2SupportTitles, []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(180, 220, 90, 90),
+            [new MaaOcrItem("", new MaaRect(180, 220, 90, 90), 0.96)], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("20/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        supMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot2SupportTitles, []));
+        Assert.True(supMismatchAction.Run(supMismatchCtx, new MaaActionParam(10, "Global.AutoCombat.Formation", "Formation", "match_team.json", 0, default)));
+        Assert.False(supMismatchLogs.Any(l => l.Contains("skipping disband and rebuild", StringComparison.Ordinal)),
+            "AR-free preset with wrong SUPPORT slot must trigger rebuild instead of fast-skipping.");
+        Assert.True(supMismatchLogs.Any(l => l.Contains("formation completed", StringComparison.Ordinal)));
+
+        // 5c. Post-shift AR equipping when SUPPORT moves 2->6 and 6->2, plus 90px missing-button failure
+        var arMeta = new TraverseMetadataCatalog(
+            new Dictionary<string, IReadOnlyDictionary<string, string>>(),
+            new Dictionary<string, IReadOnlyDictionary<string, string>>(),
+            new Dictionary<string, string> { ["ar_a"] = "ar/ar_a.png", ["ar_b"] = "ar/ar_b.png" },
+            arEntries: new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal)
+            {
+                ["ar_a"] = new("ar_a", "ar/ar_a.png", ["coin"], 0),
+                ["ar_b"] = new("ar_b", "ar/ar_b.png", ["seed"], 0)
+            },
+            characterEntries: new Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["cthugha"] = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["01"] = new("cthugha", "01", "", 0, "", "character/cthugha/01")
+                },
+                ["leannan"] = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["01"] = new("leannan", "01", "", 0, "", "character/leannan/01")
+                }
+            },
+            uiMetadata: uiMeta);
+        var arLogs = new List<string>();
+        var arAction = new FormationAction(
+            tmp.Root,
+            sessions,
+            tinyOcr: null,
+            guard,
+            avatarIndexProvider: () => null,
+            metadataProvider: () => arMeta,
+            log: msg => arLogs.Add(msg));
+
+        // 5c-i: SUPPORT moves 2 -> 6; LEADER has no AR, slot 2 ("leannan") placed at pre-shift slot 3 (X=424) -> FinalPos 2 (X=252)
+        File.WriteAllText(Path.Combine(acDir, "shift_2to6_ar.json"), """
+        {
+          "team": {
+            "LEADER": { "name": "cthugha", "id": 1 },
+            "2": { "name": "leannan", "id": 1, "AR": "ar_a" },
+            "SUPPORT": { "position": 6 }
+          }
+        }
+        """);
+        var shift2to6Ctx = new ScriptedWave2ActionContext { SessionKey = "fm-1" };
+        shift2to6Ctx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("0/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot2SupportTitles, []));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(180, 220, 90, 90),
+            [new MaaOcrItem("", new MaaRect(180, 220, 90, 90), 0.96)], []));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("20/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(310, 220, 90, 90),
+            [new MaaOcrItem("", new MaaRect(310, 220, 90, 90), 0.96)], []));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("40/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot2SupportTitles, []));
+        var arBtnSlot1 = new MaaRect(84, 620, 70, 40);
+        var arBtnSlot2 = new MaaRect(256, 620, 70, 40);
+        var arBtnSlot3 = new MaaRect(428, 620, 70, 40);
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 21, true, null,
+            [new MaaOcrItem("AR", arBtnSlot1, 0.98), new MaaOcrItem("AR", arBtnSlot2, 0.98), new MaaOcrItem("AR", arBtnSlot3, 0.98)], []));
+        shift2to6Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsFeatureMatch", 15, true, new MaaRect(240, 260, 100, 100),
+            [new MaaOcrItem("", new MaaRect(240, 260, 100, 100), 0.96)], []));
+        Assert.True(arAction.Run(shift2to6Ctx, new MaaActionParam(11, "Global.AutoCombat.Formation", "Formation", "shift_2to6_ar.json", 0, default)));
+        Assert.True(shift2to6Ctx.ClickedBoxes.Contains(arBtnSlot2), "Post-shift AR button at slot 2 (X=256) must be clicked.");
+        Assert.False(shift2to6Ctx.ClickedBoxes.Contains(arBtnSlot3), "Stale pre-shift slot 3 AR button must NOT be clicked.");
+        Assert.False(shift2to6Ctx.ClickedBoxes.Contains(arBtnSlot1), "AR-free LEADER must NOT click slot 1 AR button.");
+
+        // 5c-ii: SUPPORT moves 6 -> 2; slot 3 ("leannan") placed at pre-shift slot 2 (X=252) -> FinalPos 3 (X=424)
+        File.WriteAllText(Path.Combine(acDir, "shift_6to2_ar.json"), """
+        {
+          "team": {
+            "LEADER": { "name": "cthugha", "id": 1 },
+            "3": { "name": "leannan", "id": 1, "AR": "ar_b" },
+            "SUPPORT": { "position": 2 }
+          }
+        }
+        """);
+        var slot6SupportTitles = new List<MaaOcrItem>
+        {
+            new("LEADER", new MaaRect(80, 102, 95, 30), 0.98),
+            new("MEMBER", new MaaRect(252, 102, 95, 30), 0.98),
+            new("MEMBER", new MaaRect(424, 102, 95, 30), 0.98),
+            new("SUB", new MaaRect(596, 102, 80, 30), 0.98),
+            new("SUB", new MaaRect(768, 102, 80, 30), 0.98),
+            new("SUPPORT", new MaaRect(940, 102, 105, 30), 0.98)
+        };
+        var shift6to2Ctx = new ScriptedWave2ActionContext { SessionKey = "fm-1" };
+        shift6to2Ctx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("0/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot6SupportTitles, []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(180, 220, 90, 90),
+            [new MaaOcrItem("", new MaaRect(180, 220, 90, 90), 0.96)], []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("20/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(310, 220, 90, 90),
+            [new MaaOcrItem("", new MaaRect(310, 220, 90, 90), 0.96)], []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("40/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot6SupportTitles, []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 21, true, null,
+            [new MaaOcrItem("AR", arBtnSlot1, 0.98), new MaaOcrItem("AR", arBtnSlot2, 0.98), new MaaOcrItem("AR", arBtnSlot3, 0.98)], []));
+        shift6to2Ctx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsFeatureMatch", 15, true, new MaaRect(260, 260, 100, 100),
+            [new MaaOcrItem("", new MaaRect(260, 260, 100, 100), 0.96)], []));
+        Assert.True(arAction.Run(shift6to2Ctx, new MaaActionParam(12, "Global.AutoCombat.Formation", "Formation", "shift_6to2_ar.json", 0, default)));
+        Assert.True(shift6to2Ctx.ClickedBoxes.Contains(arBtnSlot3), "Post-shift AR button at slot 3 (X=428) must be clicked when SUPPORT moves 6->2.");
+        Assert.False(shift6to2Ctx.ClickedBoxes.Contains(arBtnSlot2), "Pre-shift slot 2 AR button must NOT be clicked.");
+
+        // 5c-iii: Missing required AR button (> 90px away) fails closed and logs clear message
+        arLogs.Clear();
+        var missingArCtx = new ScriptedWave2ActionContext { SessionKey = "fm-1" };
+        missingArCtx.Frames.Add(ScriptedWave2ActionContext.CreateFrame("blank_720p"));
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("0/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot2SupportTitles, []));
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(180, 220, 90, 90),
+            [new MaaOcrItem("", new MaaRect(180, 220, 90, 90), 0.96)], []));
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("20/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(310, 220, 90, 90),
+            [new MaaOcrItem("", new MaaRect(310, 220, 90, 90), 0.96)], []));
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 1120, true, null,
+            [new MaaOcrItem("40/80", new MaaRect(1140, 520, 80, 30), 0.99)], []));
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 20, true, null, slot2SupportTitles, []));
+        // Only slot 3 AR button exists (X=428, dist=176px > 90px from expected slot 2 X=252)
+        missingArCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 21, true, null,
+            [new MaaOcrItem("AR", arBtnSlot3, 0.98)], []));
+        Assert.False(arAction.Run(missingArCtx, new MaaActionParam(13, "Global.AutoCombat.Formation", "Formation", "shift_2to6_ar.json", 0, default)));
+        Assert.True(arLogs.Any(l => l.Contains("failed to match AR button", StringComparison.Ordinal)));
 
         // 6. Disband & rebuild with TOTAL COST overload dismisses dialog and returns false
         var overloadCtx = new ScriptedWave2ActionContext { SessionKey = "fm-1" };
@@ -581,6 +937,119 @@ internal static class Wave3ActionTests
         Assert.NotNull(exprSel.Best);
         Assert.Equal("ar_seed_boost", exprSel.Best!.ArName); // c4 has ATK=9000, AR_Lv=100 -> 11000
 
+        // 4. Negated non-numeric filters (ne / !=) across all 5 fields + tab planning exclusion safety
+        var negCardFireFriend = new SupportCandidateCard
+        {
+            CharacterName = "cthugha",
+            Element = "fire",
+            ArName = "ar_coin_master",
+            ArMatched = true,
+            IsFriend = true,
+            Atk = 7000
+        };
+        var negCardWoodStranger = new SupportCandidateCard
+        {
+            CharacterName = "leannan",
+            Element = "wood",
+            ArName = "ar_seed_boost",
+            ArMatched = true,
+            IsFriend = false,
+            Atk = 6500
+        };
+        var negRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "search_level": "preferred",
+            "filters": [
+              { "field": "character", "op": "ne", "value": "cthugha" },
+              { "field": "element", "op": "!=", "value": "fire" },
+              { "field": "ar", "op": "ne", "value": "ar_coin_master" },
+              { "field": "ar_effect", "op": "!=", "value": "coin" },
+              { "field": "is_friend", "op": "ne", "value": true }
+            ],
+            "sort": { "mode": "atk", "descending": true },
+            "fallback": "fail"
+          }
+        }
+        """)!.AsObject())!;
+        Assert.False(SupportRuleEngine.EvaluateFilterTree(negCardFireFriend, negRule.Filters, metadata).Matched);
+        Assert.True(SupportRuleEngine.EvaluateFilterTree(negCardWoodStranger, negRule.Filters, metadata).Matched);
+        Assert.Equal(0, SupportRuleEngine.ExtractTargetCharacters(negRule, metadata).Count);
+        Assert.Equal((string?)null, SupportRuleEngine.ExtractRuleTargetElement(negRule, null, metadata));
+        var negTabs = SupportRuleEngine.PlanSearchTabs(negRule, metadata);
+        Assert.Equal(1, negTabs.Count);
+        Assert.Equal("default", negTabs[0]);
+        var negResolvedArs = SupportRuleEngine.ResolveArFilterNames(negRule, metadata);
+        Assert.True(negResolvedArs.Contains("ar_coin_master"), "ResolveArFilterNames must still resolve AR names for negated ar/ar_effect filters.");
+
+        // 5. Short sort mode aliases produce identical scores to canonical sort modes
+        var aliasCard = new SupportCandidateCard
+        {
+            Level = 82,
+            Skill = 95,
+            SaLv = 47,
+            ArLv = 64,
+            Hp = 11200,
+            Atk = 6300,
+            SLevel = 12,
+            SSkill = 8,
+            SHp = 900,
+            SAtk = 750,
+            IsFriend = true
+        };
+        double ScoreForMode(string mode)
+        {
+            var r = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("{\"rule\":{\"sort\":{\"mode\":\"" + mode + "\",\"descending\":true}}}")!.AsObject())!;
+            return SupportRuleEngine.ScoreCandidate(aliasCard, r);
+        }
+        Assert.Equal(ScoreForMode("level"), ScoreForMode("lv"));
+        Assert.Equal(82.0, ScoreForMode("lv"));
+        Assert.Equal(ScoreForMode("skill"), ScoreForMode("skl"));
+        Assert.Equal(95.0, ScoreForMode("skl"));
+        Assert.Equal(ScoreForMode("sa_lv"), ScoreForMode("sa"));
+        Assert.Equal(ScoreForMode("sa_lv"), ScoreForMode("sal"));
+        Assert.Equal(ScoreForMode("sa_lv"), ScoreForMode("salv"));
+        Assert.Equal(ScoreForMode("sa_lv"), ScoreForMode("s_a_lv"));
+        Assert.Equal(ScoreForMode("sa_lv"), ScoreForMode("s.a.lv"));
+        Assert.Equal(47.0, ScoreForMode("sa"));
+        Assert.Equal(ScoreForMode("ar_lv"), ScoreForMode("arlv"));
+        Assert.Equal(64.0, ScoreForMode("arlv"));
+
+        // 6. Weighted scoring sums all 11 canonical weight keys including seed stats and is_friend
+        var weightedAllRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "sort": {
+              "mode": "weighted",
+              "weights": {
+                "ATK": 1.0,
+                "HP": 0.1,
+                "Level": 2.0,
+                "Skill": 3.0,
+                "S.A.Lv": 4.0,
+                "AR_Lv": 5.0,
+                "SLevel": 10.0,
+                "SSkill": 20.0,
+                "SHP": 0.5,
+                "SATK": 2.0,
+                "is_friend": 1000.0
+              },
+              "descending": true
+            }
+          }
+        }
+        """)!.AsObject())!;
+        var expectedWeighted =
+            1.0 * 6300 + 0.1 * 11200 + 2.0 * 82 + 3.0 * 95 + 4.0 * 47 + 5.0 * 64 +
+            10.0 * 12 + 20.0 * 8 + 0.5 * 900 + 2.0 * 750 + 1000.0 * 1.0;
+        Assert.Equal(expectedWeighted, SupportRuleEngine.ScoreCandidate(aliasCard, weightedAllRule));
+        var nonFriendAliasCard = new SupportCandidateCard
+        {
+            Level = 82, Skill = 95, SaLv = 47, ArLv = 64, Hp = 11200, Atk = 6300,
+            SLevel = 12, SSkill = 8, SHp = 900, SAtk = 750, IsFriend = false
+        };
+        Assert.Equal(expectedWeighted - 1000.0, SupportRuleEngine.ScoreCandidate(nonFriendAliasCard, weightedAllRule));
+
         return Task.CompletedTask;
     }
 
@@ -691,6 +1160,74 @@ internal static class Wave3ActionTests
         Assert.False(action.Run(staleCtx, new MaaActionParam(2, "Global.AutoCombat.SelectSupport", "SelectSupport", singleTab2Pages, 0, default)));
         Assert.Equal(0, staleCtx.ClickedPoints.Count); // NEVER clicked stale coordinate!
         Assert.True(staleCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"));
+
+        // 3. Non-blank AR-only relocation: (a) matching AR via TraverseMatch succeeds, (b) mismatched live AR rejected, (c) unidentified AR fails closed
+        var (arOnlyIndex, arCoinPatch, arWrongPatch) = CreateSyntheticTwoArIndex();
+        var frameWithCoinAr = CreateNonBlankSupportFrameWithArPatch(arCoinPatch, bandY0: 178, bandY1: 302);
+        var frameWithWrongAr = CreateNonBlankSupportFrameWithArPatch(arWrongPatch, bandY0: 178, bandY1: 302);
+        Assert.False(SelectSupportAction.IsEmptyArSlot(frameWithCoinAr, 178, 302), "Synthetic AR frame must not be treated as empty AR slot.");
+
+        var arOnlyRule = """{"rule":{"search_level":"free","max_pages_per_tab":2,"filters":[{"field":"ar","op":"eq","value":"ar_coin_master"}],"sort":{"mode":"atk","descending":true},"fallback":"fail"}}""";
+
+        // 3a: Matching AR-only relocation (null avatar index -> TraverseMatch AR fallback confirms ar_coin_master)
+        var arMatchAction = new SelectSupportAction(
+            tmp.Root, sessions, tinyOcr: null, guard,
+            avatarIndexProvider: () => null,
+            metadataProvider: () => TraverseMetadataCatalog.Empty,
+            clock: () => now,
+            randomInt: (min, max) => (min + max) / 2,
+            replayDumpPathOverride: "",
+            log: msg => logs.Add(msg));
+        var arMatchCtx = new ScriptedWave2ActionContext { SessionKey = "ss-1" };
+        arMatchCtx.Frames.Add(frameWithCoinAr);
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(611, 178, 104, 124), [new MaaOcrItem("", new MaaRect(611, 178, 104, 124), 0.95)], [], Sticky: true));
+        Assert.True(arMatchAction.Run(arMatchCtx, new MaaActionParam(3, "Global.AutoCombat.SelectSupport", "SelectSupport", arOnlyRule, 0, default)));
+        Assert.Equal(1, arMatchCtx.ClickedPoints.Count);
+
+        // 3b: Mismatched live AR rejected via AvatarIdentifierV2.IdentifyArRegion even without targetChar
+        var arMismatchAction = new SelectSupportAction(
+            tmp.Root, sessions, tinyOcr: null, guard,
+            avatarIndexProvider: () => arOnlyIndex,
+            metadataProvider: () => TraverseMetadataCatalog.Empty,
+            clock: () => now,
+            randomInt: (min, max) => (min + max) / 2,
+            replayDumpPathOverride: "",
+            log: msg => logs.Add(msg));
+        var arMismatchCtx = new ScriptedWave2ActionContext { SessionKey = "ss-1" };
+        // Scan page 0 sees ar_coin_master, scan page 1 sees weaker card, relocation sees frameWithWrongAr (ar_wrong_card)!
+        arMismatchCtx.Frames.Add(frameWithCoinAr);
+        arMismatchCtx.Frames.Add(frameWithCoinAr);
+        arMismatchCtx.Frames.Add(frameWithWrongAr);
+        arMismatchCtx.Frames.Add(frameWithWrongAr);
+        arMismatchCtx.Frames.Add(frameWithWrongAr);
+        arMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        arMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        arMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
+        arMismatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        Assert.False(arMismatchAction.Run(arMismatchCtx, new MaaActionParam(4, "Global.AutoCombat.SelectSupport", "SelectSupport", arOnlyRule, 0, default)));
+        Assert.Equal(0, arMismatchCtx.ClickedPoints.Count);
+        Assert.True(arMismatchCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"));
+
+        // 3c: Unidentified AR on non-blank frame fails closed (TraverseMatch hits during scan, misses during relocation)
+        var arUnidentifiedCtx = new ScriptedWave2ActionContext { SessionKey = "ss-1" };
+        arUnidentifiedCtx.Frames.Add(frameWithCoinAr);
+        arUnidentifiedCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        arUnidentifiedCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        arUnidentifiedCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arUnidentifiedCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
+        arUnidentifiedCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        // Scan page 0 hits TraverseMatch for ar_coin_master, then page 1 + relocation miss!
+        arUnidentifiedCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(611, 178, 104, 124), [new MaaOcrItem("", new MaaRect(611, 178, 104, 124), 0.95)], []));
+        arUnidentifiedCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, false, null, [], [], Sticky: true));
+        Assert.False(arMatchAction.Run(arUnidentifiedCtx, new MaaActionParam(5, "Global.AutoCombat.SelectSupport", "SelectSupport", arOnlyRule, 0, default)));
+        Assert.Equal(0, arUnidentifiedCtx.ClickedPoints.Count);
+        Assert.True(arUnidentifiedCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"));
 
         sessions.EndRun("ss-1");
         return Task.CompletedTask;
@@ -991,6 +1528,181 @@ internal static class Wave3ActionTests
         if (isFriend)
             items.Add(new MaaOcrItem("战友", new MaaRect(220, rankY - 37, 60, 24), 0.98));
         return items;
+    }
+
+    private static (AvatarIndexV2 Index, MaaBgrFrame ArCoinPatch, MaaBgrFrame ArWrongPatch) CreateSyntheticTwoArIndex()
+    {
+        MaaBgrFrame MakePatch(int mode)
+        {
+            var data = new byte[96 * 96 * 3];
+            for (var y = 0; y < 96; y++)
+            {
+                for (var x = 0; x < 96; x++)
+                {
+                    var idx = (y * 96 + x) * 3;
+                    if (mode == 0)
+                    {
+                        // Distinct warm diagonal stripes
+                        var stripe = ((x + y) / 8) % 2 == 0;
+                        data[idx] = (byte)(stripe ? 30 : 210);
+                        data[idx + 1] = (byte)(stripe ? 180 : 60);
+                        data[idx + 2] = (byte)(stripe ? 245 : 40);
+                    }
+                    else
+                    {
+                        // Distinct cool checkerboard
+                        var chk = ((x / 12) + (y / 12)) % 2 == 0;
+                        data[idx] = (byte)(chk ? 240 : 25);
+                        data[idx + 1] = (byte)(chk ? 50 : 220);
+                        data[idx + 2] = (byte)(chk ? 35 : 190);
+                    }
+                }
+            }
+            return new MaaBgrFrame(data, 96, 96, 3);
+        }
+
+        static void ExtractY24C8(MaaBgrFrame f, Span<byte> y24, Span<sbyte> c8)
+        {
+            var gray = new byte[24 * 24];
+            for (var oy = 0; oy < 24; oy++)
+            {
+                var sy = Math.Clamp((int)MathF.Floor((oy + 0.5f) * f.Height / 24.0f), 0, f.Height - 1);
+                for (var ox = 0; ox < 24; ox++)
+                {
+                    var sx = Math.Clamp((int)MathF.Floor((ox + 0.5f) * f.Width / 24.0f), 0, f.Width - 1);
+                    var off = (sy * f.Width + sx) * 3;
+                    int b = f.Data[off], g = f.Data[off + 1], r = f.Data[off + 2];
+                    gray[oy * 24 + ox] = (byte)Math.Clamp((int)MathF.Round(0.114f * b + 0.587f * g + 0.299f * r), 0, 255);
+                }
+            }
+            gray.CopyTo(y24);
+            for (var oy = 0; oy < 8; oy++)
+            {
+                var sy = Math.Clamp((int)MathF.Floor((oy + 0.5f) * f.Height / 8.0f), 0, f.Height - 1);
+                for (var ox = 0; ox < 8; ox++)
+                {
+                    var sx = Math.Clamp((int)MathF.Floor((ox + 0.5f) * f.Width / 8.0f), 0, f.Width - 1);
+                    var off = (sy * f.Width + sx) * 3;
+                    int b = f.Data[off], g = f.Data[off + 1], r = f.Data[off + 2];
+                    var cb = (int)MathF.Round(-0.168736f * r - 0.331264f * g + 0.5f * b);
+                    var cr = (int)MathF.Round(0.5f * r - 0.418688f * g - 0.081312f * b);
+                    c8[(oy * 8 + ox) * 2] = (sbyte)Math.Clamp(cb, -128, 127);
+                    c8[(oy * 8 + ox) * 2 + 1] = (sbyte)Math.Clamp(cr, -128, 127);
+                }
+            }
+        }
+
+        var patchCoin = MakePatch(0);
+        var patchWrong = MakePatch(1);
+        var arY24 = new byte[2 * 576];
+        var arC8 = new sbyte[2 * 128];
+        var arVecs = new float[2][];
+        var patches = new[] { patchCoin, patchWrong };
+        for (var i = 0; i < 2; i++)
+        {
+            ExtractY24C8(patches[i], arY24.AsSpan(i * 576, 576), arC8.AsSpan(i * 128, 128));
+            arVecs[i] = new float[704];
+            AvatarIdentifierV2.DecodeY24C8Row(arY24.AsSpan(i * 576, 576), arC8.AsSpan(i * 128, 128), masked: false, arVecs[i]);
+        }
+
+        const int svdDim = 2;
+        var svdBasis = new float[704 * svdDim];
+        for (var k = 0; k < 2; k++)
+            for (var d = 0; d < 704; d++)
+                svdBasis[d * svdDim + k] = arVecs[k][d];
+
+        var arProj = new sbyte[2 * svdDim];
+        var arProjScale = new float[2];
+        for (var i = 0; i < 2; i++)
+        {
+            var raw = new float[svdDim];
+            var maxAbs = 0.0f;
+            for (var k = 0; k < svdDim; k++)
+            {
+                var dot = 0.0f;
+                for (var d = 0; d < 704; d++)
+                    dot += arVecs[i][d] * svdBasis[d * svdDim + k];
+                raw[k] = dot;
+                maxAbs = MathF.Max(maxAbs, MathF.Abs(dot));
+            }
+            var s = maxAbs > 1e-6f ? maxAbs / 127.0f : 1.0f;
+            arProjScale[i] = s;
+            for (var k = 0; k < svdDim; k++)
+                arProj[i * svdDim + k] = (sbyte)Math.Clamp((int)Math.Round(raw[k] / s), -127, 127);
+        }
+
+        var index = new AvatarIndexV2(
+            sourcePath: "<synthetic-ar>",
+            formatVersion: 2,
+            charY24: [],
+            charC8: [],
+            svdBasisRowMajor: svdBasis,
+            charSvdDim: svdDim,
+            arSvdBasisRowMajor: svdBasis,
+            arSvdDim: svdDim,
+            charProj: [],
+            charProjScale: [],
+            arProj: arProj,
+            arProjScale: arProjScale,
+            charNameVocab: [],
+            charNameIdx: [],
+            charIds: [],
+            charElemVocab: [],
+            charElemIdx: [],
+            charSkinVocab: [],
+            charSkinIdx: [],
+            charIsLowstar: [],
+            charTemplates: [],
+            charGroupIds: [],
+            charFamilyIds: [],
+            charIdentityIds: [],
+            groupMemberOffsets: [],
+            groupMemberIndices: [],
+            groupKeys: [],
+            familyKeys: [],
+            bankByGroup: new Dictionary<int, AvatarChromaBank>(),
+            colorcheckCharToPos: [],
+            colorcheckMaskBits: [],
+            colorcheckRefEnergy: [],
+            arY24: arY24,
+            arC8: arC8,
+            arKeys: ["ar_coin_master", "ar_wrong_card"],
+            arTemplates: ["ar/ar_coin_master.png", "ar/ar_wrong_card.png"]);
+
+        return (index, patchCoin, patchWrong);
+    }
+
+    private static MaaBgrFrame CreateNonBlankSupportFrameWithArPatch(MaaBgrFrame arPatch, int bandY0, int bandY1)
+    {
+        var data = new byte[1280 * 720 * 3];
+        for (var y = 0; y < 720; y++)
+        {
+            for (var x = 0; x < 1280; x++)
+            {
+                var idx = (y * 1280 + x) * 3;
+                var v = (byte)(((x + y) & 1) == 0 ? 35 : 65);
+                data[idx] = v;
+                data[idx + 1] = v;
+                data[idx + 2] = v;
+            }
+        }
+        var regionH = Math.Max(1, bandY1 - bandY0);
+        const int regionX0 = 611;
+        const int regionW = 104;
+        for (var dy = 0; dy < regionH && bandY0 + dy < 720; dy++)
+        {
+            var sy = Math.Clamp(dy * arPatch.Height / regionH, 0, arPatch.Height - 1);
+            for (var dx = 0; dx < regionW && regionX0 + dx < 1280; dx++)
+            {
+                var sx = Math.Clamp(dx * arPatch.Width / regionW, 0, arPatch.Width - 1);
+                var dstOff = ((bandY0 + dy) * 1280 + (regionX0 + dx)) * 3;
+                var srcOff = (sy * arPatch.Width + sx) * 3;
+                data[dstOff] = arPatch.Data[srcOff];
+                data[dstOff + 1] = arPatch.Data[srcOff + 1];
+                data[dstOff + 2] = arPatch.Data[srcOff + 2];
+            }
+        }
+        return new MaaBgrFrame(data, 1280, 720, 3);
     }
 
     private sealed class SequentialFakeTinyOcrEngine(IReadOnlyList<IReadOnlyList<TinyOcrItemResult>> batches) : ITinyOcrEngine

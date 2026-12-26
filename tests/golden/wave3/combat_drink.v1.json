@@ -138,6 +138,80 @@
         "clicked_boxes": [],
         "executed_tasks": ["UtilsOCR", "Global.GoBackToHomePage"]
       }
+    },
+    {
+      "id": "drink_ignores_back_marker_and_never_debits_session",
+      "description": "When the confirmation dialog only shows Back instead of Confirm, Drink refuses to treat Back as confirmation and leaves drink_times and RestoredAP unchanged.",
+      "initial_session": {
+        "current_lang": "cn",
+        "stage_ap_cost": 25,
+        "consumed_ap": 0,
+        "remaining_ap": 15,
+        "ap_upper_limit": 101
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 260,
+          "hit": true,
+          "results": [
+            { "text": "微体力药 +10 剩余 4", "box": [470, 324, 310, 34], "score": 0.97 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 282,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "返回", "box": [320, 460, 120, 44], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Drink1",
+          "custom_action_param": "{\"challenge_goal_mode\":\"consume_ap\",\"challenge_goal_value\":50}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [470, 324, 310, 34]
+        ],
+        "session": {
+          "remaining_ap": 15,
+          "drink_times": {
+            "Mini": 0,
+            "RestoredAP": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "auto_ranpoil_zero_challenge_count_stops_without_spending_ranpoil",
+      "description": "When auto_use_ranpoil is true with challenge_goal_mode=challenge_count and challenge_goal_value=0, RunAutoRanpoil closes the popup and returns false without spending Ranpoil.",
+      "initial_session": {
+        "current_lang": "cn",
+        "completed_runs": 0
+      },
+      "frames": ["blank_720p"],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.Drink1",
+          "custom_action_param": "{\"auto_use_ranpoil\":true,\"challenge_goal_mode\":\"challenge_count\",\"challenge_goal_value\":0}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [],
+        "session": {
+          "drink_times": {
+            "Ranpoil": 0
+          }
+        }
+      }
     }
   ]
 }

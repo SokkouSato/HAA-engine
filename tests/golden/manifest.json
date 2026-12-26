@@ -179,7 +179,7 @@
           "fixture": "tests/golden/wave3/auto_combat.v1.json",
           "schema": "wave3_action_golden.v1",
           "legacy_source": "src/agent/custom/action/auto_combat.py",
-          "sha256": "a3d92b8367d17201294e21e83147bb90520b653af55cf5a511049b7ff1332fd8"
+          "sha256": "2652d07bc5517aad98a691ce3402b01f74b852bb541c18c79d13562eea5ee913"
         },
         {
           "name": "CombatDrink",
@@ -187,7 +187,7 @@
           "fixture": "tests/golden/wave3/combat_drink.v1.json",
           "schema": "wave3_action_golden.v1",
           "legacy_source": "src/agent/custom/action/combat_drink.py",
-          "sha256": "def02062053bcb5857f746311b4d42b4c22dc0d404614d7683c945f97407657a"
+          "sha256": "a8931dc9a267e21a9ca859cc8691f00472cdabbf5d1ebd6bdc7d1be891fad139"
         },
         {
           "name": "Formation",
@@ -195,7 +195,7 @@
           "fixture": "tests/golden/wave3/formation.v1.json",
           "schema": "wave3_action_golden.v1",
           "legacy_source": "src/agent/custom/action/formation.py",
-          "sha256": "0e641182d47d4571be83b28657ccced2f4de37afd63703200a4c0db072394f8b"
+          "sha256": "9032ca0b006c0fc7f73687681d9b6653dd1b412003fccd125504028f6393dd50"
         },
         {
           "name": "SelectSupport",
@@ -203,7 +203,7 @@
           "fixture": "tests/golden/wave3/select_support.v1.json",
           "schema": "wave3_action_golden.v1",
           "legacy_source": "src/agent/custom/action/select_support.py",
-          "sha256": "47fc5d8942c42e8dc362d21dd6dc459d0e4087572bb5f6a5b77078d8613b8199"
+          "sha256": "d1a8de1357176dc340225da2836853aad1a453a37a7f10182120e358ee7d7bb8"
         }
       ]
     }

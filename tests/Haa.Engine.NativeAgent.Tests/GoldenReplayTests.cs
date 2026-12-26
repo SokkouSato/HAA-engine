@@ -483,6 +483,35 @@ internal static class GoldenReplayTests
             sessions.Update(sessionKey, s => ApplySessionOverrides(s, initSess));
 
         var ctx = new ScriptedWave2ActionContext { SessionKey = sessionKey };
+        var advanceClockOnSleep = testCase["advance_clock_on_sleep"]?.GetValue<bool>() ?? false;
+        Func<DateTimeOffset> wave3Clock = () =>
+            advanceClockOnSleep ? now.AddMilliseconds(ctx.Sleeps.Sum()) : now;
+        guard = new NativeTimeoutGuard(wave3Clock);
+
+        TraverseMetadataCatalog formationMetadata = TraverseMetadataCatalog.Empty;
+        if (testCase["ar_entries"] is JsonObject arEntriesObj && arEntriesObj.Count > 0)
+        {
+            var arMap = new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal);
+            var arLegacy = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (arKey, arNode) in arEntriesObj)
+            {
+                if (arNode is not JsonObject arObj)
+                    continue;
+                var arPath = arObj["path"]?.GetValue<string>() ?? "";
+                var arRarity = arObj["rarity"]?.GetValue<int>() ?? 0;
+                var effects = arObj["effects"] is JsonArray effArr
+                    ? effArr.Select(e => e?.GetValue<string>() ?? "").Where(e => !string.IsNullOrEmpty(e)).ToArray()
+                    : Array.Empty<string>();
+                arMap[arKey] = new TraverseArEntry(arKey, arPath, effects, arRarity);
+                arLegacy[arKey] = arPath;
+            }
+            formationMetadata = new TraverseMetadataCatalog(
+                new Dictionary<string, IReadOnlyDictionary<string, string>>(),
+                new Dictionary<string, IReadOnlyDictionary<string, string>>(),
+                arLegacy,
+                arEntries: arMap);
+        }
+
         if (testCase["node_data"] is JsonObject ndObj)
         {
             foreach (var (k, v) in ndObj)
@@ -518,10 +547,10 @@ internal static class GoldenReplayTests
 
         IMaaCustomAction action = handlerName switch
         {
-            CombatDrinkAction.HandlerName => new CombatDrinkAction(sessions, tinyOcr: null, guard, () => now, msg => logs.Add(msg)),
-            AutoCombatAction.HandlerName => new AutoCombatAction(tmp.Root, sessions, store, tinyOcr: null, guard, () => now, msg => logs.Add(msg)),
-            FormationAction.HandlerName => new FormationAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => TraverseMetadataCatalog.Empty, log: msg => logs.Add(msg)),
-            SelectSupportAction.HandlerName => new SelectSupportAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => TraverseMetadataCatalog.Empty, clock: () => now, randomInt: (min, max) => (min + max) / 2, replayDumpPathOverride: "", log: msg => logs.Add(msg)),
+            CombatDrinkAction.HandlerName => new CombatDrinkAction(sessions, tinyOcr: null, guard, wave3Clock, msg => logs.Add(msg)),
+            AutoCombatAction.HandlerName => new AutoCombatAction(tmp.Root, sessions, store, tinyOcr: null, guard, wave3Clock, msg => logs.Add(msg)),
+            FormationAction.HandlerName => new FormationAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => formationMetadata, log: msg => logs.Add(msg)),
+            SelectSupportAction.HandlerName => new SelectSupportAction(tmp.Root, sessions, tinyOcr: null, guard, avatarIndexProvider: () => null, metadataProvider: () => TraverseMetadataCatalog.Empty, clock: wave3Clock, randomInt: (min, max) => (min + max) / 2, replayDumpPathOverride: "", log: msg => logs.Add(msg)),
             _ => throw new InvalidOperationException($"Unsupported Wave 3 action: '{handlerName}'.")
         };
 

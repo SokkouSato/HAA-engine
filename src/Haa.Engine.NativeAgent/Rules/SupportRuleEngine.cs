@@ -235,6 +235,40 @@ public static class SupportRuleEngine
         public List<FilterTreeNode> Children { get; } = [];
     }
 
+    private static readonly Dictionary<string, string> SortModeAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["atk"] = "atk",
+        ["hp"] = "hp",
+        ["level"] = "level",
+        ["lv"] = "level",
+        ["skill"] = "skill",
+        ["skl"] = "skill",
+        ["sa_lv"] = "sa_lv",
+        ["s.a.lv"] = "sa_lv",
+        ["sa"] = "sa_lv",
+        ["sal"] = "sa_lv",
+        ["salv"] = "sa_lv",
+        ["s_a_lv"] = "sa_lv",
+        ["ar_lv"] = "ar_lv",
+        ["arlv"] = "ar_lv",
+        ["hp_plus_atk"] = "hp_plus_atk",
+        ["composite"] = "composite",
+        ["weighted"] = "weighted",
+        ["expression"] = "expression"
+    };
+
+    private static bool IsNegatedOp(string? op)
+        => string.Equals(op, "ne", StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(op, "!=", StringComparison.Ordinal);
+
+    public static string NormalizeSortMode(string? rawMode)
+    {
+        var text = (rawMode ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(text))
+            return "atk";
+        return SortModeAliases.TryGetValue(text, out var canonical) ? canonical : text;
+    }
+
     public static string NormalizeFieldName(string? rawField)
     {
         var text = (rawField ?? "").Trim();
@@ -431,11 +465,10 @@ public static class SupportRuleEngine
 
         // 7. sort
         var rawSort = rawRule["sort"] as JsonObject;
-        var sortMode = ReadString(rawSort?["mode"]).ToLowerInvariant();
-        if (string.IsNullOrEmpty(sortMode))
-            sortMode = ReadString(rawSort?["preset"]).ToLowerInvariant();
-        if (string.IsNullOrEmpty(sortMode))
-            sortMode = "atk";
+        var rawSortMode = ReadString(rawSort?["mode"]);
+        if (string.IsNullOrEmpty(rawSortMode))
+            rawSortMode = ReadString(rawSort?["preset"]);
+        var sortMode = NormalizeSortMode(rawSortMode);
         var sortExpr = ReadString(rawSort?["expression"]);
         if (string.IsNullOrEmpty(sortExpr))
             sortExpr = ReadString(rawSort?["formula"]);
@@ -498,23 +531,15 @@ public static class SupportRuleEngine
             }
         }
 
-        var mode = rule.Sort.Mode;
+        var mode = NormalizeSortMode(rule.Sort.Mode);
         switch (mode)
         {
             case "atk": referenced.Add("ATK"); break;
             case "hp": referenced.Add("HP"); break;
-            case "level":
-            case "lv": referenced.Add("Level"); break;
-            case "skill":
-            case "skl": referenced.Add("Skill"); break;
-            case "sa_lv":
-            case "s.a.lv":
-            case "sa":
-            case "sal":
-            case "salv":
-            case "s_a_lv": referenced.Add("S.A.Lv"); break;
-            case "ar_lv":
-            case "arlv": referenced.Add("AR_Lv"); break;
+            case "level": referenced.Add("Level"); break;
+            case "skill": referenced.Add("Skill"); break;
+            case "sa_lv": referenced.Add("S.A.Lv"); break;
+            case "ar_lv": referenced.Add("AR_Lv"); break;
             case "hp_plus_atk":
                 referenced.Add("HP");
                 referenced.Add("ATK");
@@ -618,7 +643,7 @@ public static class SupportRuleEngine
 
         foreach (var f in rule.Filters)
         {
-            if (f.Field != "character" || f.IsNot || f.Logic == "not")
+            if (f.Field != "character" || f.IsNot || f.Logic == "not" || IsNegatedOp(f.Op))
                 continue;
             AppendChar(f.StringValue, f.VariantId, f.Element);
         }
@@ -737,7 +762,7 @@ public static class SupportRuleEngine
         }
         foreach (var f in rule.Filters)
         {
-            if (f.Field == "element" && !f.IsNot && f.Logic != "not")
+            if (f.Field == "element" && !f.IsNot && f.Logic != "not" && !IsNegatedOp(f.Op))
             {
                 var tab = NormalizeTabKey(f.StringValue);
                 if (tab is not null && !targetElems.Contains(tab, StringComparer.Ordinal))
@@ -880,9 +905,9 @@ public static class SupportRuleEngine
                 var nextIsOr = i + 1 < roots.Count && roots[i + 1].Item.IsOr;
                 if (item.IsOr || item.IsNot || nextIsOr)
                     continue;
-                if (item.Field == "element" && item.Op is not ("ne" or "!="))
+                if (item.Field == "element" && !IsNegatedOp(item.Op))
                     AddElem(item.StringValue);
-                else if (item.Field == "character")
+                else if (item.Field == "character" && !IsNegatedOp(item.Op))
                 {
                     if (!string.IsNullOrEmpty(item.Element))
                         AddElem(item.Element);
@@ -901,23 +926,23 @@ public static class SupportRuleEngine
         TraverseMetadataCatalog? metadata = null)
     {
         var field = flt.Field;
+        var negate = IsNegatedOp(flt.Op);
         if (field == "character")
         {
             var cname = (candidate.CharacterName ?? "").Trim().ToLowerInvariant();
-            if (string.IsNullOrEmpty(cname) || !string.Equals(cname, flt.StringValue, StringComparison.Ordinal))
-                return false;
-            if (flt.VariantId > 0 && candidate.CharacterId > 0 && candidate.CharacterId != flt.VariantId)
-                return false;
-            return true;
+            var matched = !string.IsNullOrEmpty(cname) &&
+                          string.Equals(cname, flt.StringValue, StringComparison.Ordinal) &&
+                          !(flt.VariantId > 0 && candidate.CharacterId > 0 && candidate.CharacterId != flt.VariantId);
+            return negate ? !matched : matched;
         }
 
         if (field == "ar")
         {
             var wantAr = flt.StringValue;
-            if (candidate.ArMatched && string.Equals(candidate.ArName, wantAr, StringComparison.Ordinal))
-                return true;
-            return candidate.ArMatchedNames.Contains(wantAr, StringComparer.Ordinal) ||
-                   string.Equals(candidate.ArName, wantAr, StringComparison.Ordinal);
+            var matched = (candidate.ArMatched && string.Equals(candidate.ArName, wantAr, StringComparison.Ordinal)) ||
+                          candidate.ArMatchedNames.Contains(wantAr, StringComparer.Ordinal) ||
+                          string.Equals(candidate.ArName, wantAr, StringComparison.Ordinal);
+            return negate ? !matched : matched;
         }
 
         if (field == "ar_effect")
@@ -925,35 +950,45 @@ public static class SupportRuleEngine
             var effKey = flt.StringValue.ToLowerInvariant();
             var anyDrop = effKey is "any" or "any_drop" or "drop";
             var arNames = candidate.CollectArNames();
-            if (metadata is null || arNames.Count == 0)
-                return false;
-            foreach (var arId in arNames)
+            var matched = false;
+            if (metadata is not null && arNames.Count > 0)
             {
-                var effects = metadata.GetArEffects(arId);
-                if (effects.Count == 0)
-                    continue;
-                if (anyDrop)
+                foreach (var arId in arNames)
                 {
-                    if (effects.Any(e => ArDropEffectKeys.Contains(e)))
-                        return true;
-                }
-                else if (effects.Any(e => string.Equals(e, effKey, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return true;
+                    var effects = metadata.GetArEffects(arId);
+                    if (effects.Count == 0)
+                        continue;
+                    if (anyDrop)
+                    {
+                        if (effects.Any(e => ArDropEffectKeys.Contains(e)))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    else if (effects.Any(e => string.Equals(e, effKey, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        matched = true;
+                        break;
+                    }
                 }
             }
-            return false;
+            return negate ? !matched : matched;
         }
 
         if (field == "element")
         {
             var ce = NormalizeElementValue(candidate.Element);
             var we = NormalizeElementValue(flt.StringValue);
-            return string.Equals(ce, we, StringComparison.Ordinal);
+            var matched = string.Equals(ce, we, StringComparison.Ordinal);
+            return negate ? !matched : matched;
         }
 
         if (field == "is_friend")
-            return candidate.IsFriend == flt.BoolValue;
+        {
+            var matched = candidate.IsFriend == flt.BoolValue;
+            return negate ? !matched : matched;
+        }
 
         if (NumericFields.Contains(field))
         {
@@ -985,16 +1020,14 @@ public static class SupportRuleEngine
         var arLv = (double)candidate.ArLv;
 
         double val;
-        switch (rule.Sort.Mode)
+        switch (NormalizeSortMode(rule.Sort.Mode))
         {
             case "atk": val = atk; break;
             case "hp": val = hp; break;
             case "level": val = lv; break;
             case "skill": val = skill; break;
-            case "sa_lv":
-            case "s.a.lv": val = sa; break;
-            case "ar_lv":
-            case "arlv": val = arLv; break;
+            case "sa_lv": val = sa; break;
+            case "ar_lv": val = arLv; break;
             case "hp_plus_atk": val = hp + atk; break;
             case "weighted":
             {
@@ -1005,7 +1038,12 @@ public static class SupportRuleEngine
                     + GetW("Level") * lv
                     + GetW("Skill") * skill
                     + GetW("S.A.Lv") * sa
-                    + GetW("AR_Lv") * arLv;
+                    + GetW("AR_Lv") * arLv
+                    + GetW("SLevel") * candidate.SLevel
+                    + GetW("SSkill") * candidate.SSkill
+                    + GetW("SHP") * candidate.SHp
+                    + GetW("SATK") * candidate.SAtk
+                    + GetW("is_friend") * (candidate.IsFriend ? 1.0 : 0.0);
                 break;
             }
             case "expression":

@@ -862,7 +862,7 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         {
             var targetCount = ReadNonNegInt(paramObj["challenge_goal_value"]);
             var completed = _sessions.Read(context.SessionKey, GetCompletedRuns);
-            if (targetCount > 0 && completed >= targetCount)
+            if (targetCount <= 0 || completed >= targetCount)
             {
                 ClosePopup(context, markers, isPreDrink);
                 return false;
@@ -986,8 +986,7 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
             var bestConfirm = Wave2ActionHelpers.GetBestResult(confirm);
             if (bestConfirm is not null &&
                 Wave2ActionHelpers.IsPositiveRect(bestConfirm.Box) &&
-                (string.Equals(bestConfirm.Text, markers.Confirm, StringComparison.Ordinal) ||
-                 string.Equals(bestConfirm.Text, markers.Back, StringComparison.Ordinal)))
+                string.Equals(bestConfirm.Text, markers.Confirm, StringComparison.Ordinal))
             {
                 if (!Wave2ActionHelpers.ClickBox(context, bestConfirm.Box))
                     return false;

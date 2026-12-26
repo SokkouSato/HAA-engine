@@ -227,6 +227,316 @@
           "remaining_ap": 40
         }
       }
+    },
+    {
+      "id": "enable_options_retries_dropped_off_switch_click_after_cooldown",
+      "description": "When auto_skill/speed_4x option setup sees a dropped OFF switch click, EnableOptions retries clicking that switch after the 1.5s cooldown elapses and completes combat normally.",
+      "advance_clock_on_sleep": true,
+      "combat_configs": {
+        "options_retry.json": {
+          "combat": { "auto_skill": true, "speed_4x": false, "mode": "script" },
+          "fight": {
+            "pos": { "1": [0, 0] },
+            "action": {
+              "0": { "char": "1", "action": ["U"] }
+            }
+          }
+        }
+      },
+      "initial_session": {
+        "combat_set": false,
+        "auto_combat_mode": false,
+        "counter": 1,
+        "completed_runs": 0,
+        "stage_ap_cost": 20,
+        "consumed_ap": 0,
+        "remaining_ap": 80,
+        "ap_upper_limit": 100
+      },
+      "frames": [
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "bright_menu_720p",
+        "blank_720p"
+      ],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "OFF", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": true,
+          "results": [{ "text": "设定", "box": [540, 80, 100, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": true,
+          "results": [{ "text": "返回", "box": [1080, 95, 90, 40], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 170,
+          "hit": true,
+          "results": [
+            { "text": "ON", "box": [180, 240, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 340, 50, 36], "score": 0.98 },
+            { "text": "ON", "box": [180, 450, 50, 36], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 500,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 1050,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": true,
+          "results": [{ "text": "MENU", "box": [20, 12, 80, 32], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsTemplateMatch",
+          "roi_x": 647,
+          "hit": true,
+          "box": [700, 400, 30, 30],
+          "results": [{ "text": "", "box": [700, 400, 30, 30], "score": 0.95 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": true,
+          "results": [{ "text": "MENU", "box": [20, 12, 80, 32], "score": 0.99 }]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 649,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 0,
+          "hit": false,
+          "results": []
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 424,
+          "hit": true,
+          "results": [{ "text": "TOUCH SCREEN", "box": [500, 645, 220, 40], "score": 0.98 }]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat",
+          "custom_action_param": "options_retry.json",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_boxes": [
+          [180, 340, 50, 36],
+          [180, 340, 50, 36],
+          [1080, 95, 90, 40],
+          [500, 645, 220, 40]
+        ],
+        "session": {
+          "completed_runs": 1,
+          "consumed_ap": 20,
+          "remaining_ap": 60
+        }
+      }
     }
   ]
 }
