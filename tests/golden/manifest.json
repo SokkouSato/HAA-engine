@@ -156,7 +156,7 @@
           "fixture": "tests/golden/wave2b/group_avatar_info.v1.json",
           "schema": "wave2b_recognizer_golden.v1",
           "legacy_source": "src/agent/custom/reco/recutils.py",
-          "sha256": "9ebf4a82d26100ccfffcbf33e3407286123b1e9baa7840d6e8ef6043d4271871"
+          "sha256": "60e6bb6bebe17eb7d90cc6eb4a6d37d4d4aa277ac19697778011ed8b01683459"
         },
         {
           "name": "TraverseMatch",
@@ -164,7 +164,7 @@
           "fixture": "tests/golden/wave2b/traverse_match.v1.json",
           "schema": "wave2b_recognizer_golden.v1",
           "legacy_source": "src/agent/custom/reco/recutils.py",
-          "sha256": "4badd6b75b6dfda9614eaf579396b7ffcfcfb54695d813eab01b2cdfe2cde61a"
+          "sha256": "1085160a4729a1941677fedf785a713c7d74bd8ab16ca9ca6d2fdb69f534d7bd"
         }
       ]
     },
@@ -203,7 +203,7 @@
           "fixture": "tests/golden/wave3/select_support.v1.json",
           "schema": "wave3_action_golden.v1",
           "legacy_source": "src/agent/custom/action/select_support.py",
-          "sha256": "d1a8de1357176dc340225da2836853aad1a453a37a7f10182120e358ee7d7bb8"
+          "sha256": "387327b0544fc01037421cd53d63315d6f838cce0a400e231315e74e08ac4e76"
         }
       ]
     }

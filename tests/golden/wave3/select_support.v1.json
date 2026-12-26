@@ -338,6 +338,454 @@
           "ATK 6000"
         ]
       }
+    },
+    {
+      "id": "v2_rule_filter_expression_and_score_formula",
+      "description": "Evaluates custom filter_expression (ATK >= 5000 and is_friend) and expression score formula (0.4 * HP + 0.6 * ATK + 20 * Level) via SupportRuleVm inside SelectSupportAction.",
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "StrangerHugeAtk", "box": [60, 195, 160, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "90/90", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "18000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "9000", "box": [820, 268, 60, 20], "score": 0.98 },
+
+            { "text": "FriendHigherAtk", "box": [60, 365, 150, 24], "score": 0.98 },
+            { "text": "战友", "box": [220, 365, 60, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 402, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 355, 65, 20], "score": 0.98 },
+            { "text": "70/70", "box": [820, 355, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 410, 45, 20], "score": 0.98 },
+            { "text": "10000", "box": [820, 410, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 438, 50, 20], "score": 0.98 },
+            { "text": "6000", "box": [820, 438, 60, 20], "score": 0.98 },
+
+            { "text": "FriendFormulaWinner", "box": [60, 535, 175, 24], "score": 0.98 },
+            { "text": "战友", "box": [240, 535, 60, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 572, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 525, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 525, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 580, 45, 20], "score": 0.98 },
+            { "text": "16000", "box": [820, 580, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 608, 50, 20], "score": 0.98 },
+            { "text": "5500", "box": [820, 608, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":1,\"custom_filter\":true,\"filter_expression\":\"ATK >= 5000 and is_friend\",\"sort\":{\"mode\":\"expression\",\"formula\":\"0.4 * HP + 0.6 * ATK + 20 * Level\",\"descending\":true},\"fallback\":\"fail\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [730, 532, 220, 95]
+        ],
+        "log_contains": [
+          "ATK 5500"
+        ]
+      }
+    },
+    {
+      "id": "v2_rule_multi_tab_search_elements_switches_tabs_and_selects_fire_winner",
+      "description": "Scans custom search_elements [default, fire], switches to fire tab, relocates the winning fire support card, and clicks its box.",
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "火", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "FreeTabCard", "box": [60, 195, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "70/70", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "9000", "box": [820, 240, 60, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "5000", "box": [820, 268, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "sticky": true,
+          "all_results": [
+            { "text": "FireTabWinner", "box": [60, 195, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "85/85", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "13500", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "8100", "box": [820, 268, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"custom\",\"search_elements\":[\"default\",\"fire\"],\"max_pages_per_tab\":1,\"sort\":{\"mode\":\"atk\",\"descending\":true},\"fallback\":\"fail\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [200, 120, 24, 24],
+          [730, 192, 220, 95]
+        ],
+        "log_contains": [
+          "fire/page 1",
+          "ATK 8100"
+        ]
+      }
+    },
+    {
+      "id": "v2_rule_counter_element_routing_from_quest_name",
+      "description": "Infers counter_element 'water' from fire quest name in session state, scans [water, default] under search_level='preferred', switches back to water, and clicks the winning card.",
+      "initial_session": {
+        "current_quest_name": "火属性クエスト"
+      },
+      "frames": ["blank_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "水", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "水", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "WaterCounterKing", "box": [60, 195, 160, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "12000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "7900", "box": [820, 268, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "DefaultFallback", "box": [60, 195, 150, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "70/70", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "9000", "box": [820, 240, 60, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "5200", "box": [820, 268, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "sticky": true,
+          "all_results": [
+            { "text": "WaterCounterKing", "box": [60, 195, 160, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "12000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "7900", "box": [820, 268, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"preferred\",\"max_pages_per_tab\":1,\"sort\":{\"mode\":\"atk\",\"descending\":true},\"fallback\":\"fail\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [266, 120, 24, 24],
+          [133, 120, 24, 24],
+          [266, 120, 24, 24],
+          [730, 192, 220, 95]
+        ],
+        "log_contains": [
+          "water/page 1",
+          "ATK 7900"
+        ]
+      }
+    },
+    {
+      "id": "v2_rule_ar_entries_metadata_effect_filter_with_v2_ar_match",
+      "description": "Uses parsed TraverseMetadataCatalog ar_entries to resolve ar_effect='coin' to ar_coin_master, identifies AR patches via AvatarIdentifierV2, and selects slot 0 over higher-ATK slot 1.",
+      "avatar_index_preset": "synthetic_v2_support_ar",
+      "ar_entries": {
+        "ar_coin_master": {
+          "path": "ar/ar_coin_master.png",
+          "rarity": 5,
+          "effects": ["coin"]
+        },
+        "ar_wrong_card": {
+          "path": "ar/ar_wrong_card.png",
+          "rarity": 4,
+          "effects": ["character_exp"]
+        }
+      },
+      "frames": ["v2_support_kyouma_coin_ar_720p"],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "CoinArOwner", "box": [60, 195, 140, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "11000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "6100", "box": [820, 268, 60, 20], "score": 0.98 },
+
+            { "text": "WrongArHighAtk", "box": [60, 365, 150, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 402, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 355, 65, 20], "score": 0.98 },
+            { "text": "90/90", "box": [820, 355, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 410, 45, 20], "score": 0.98 },
+            { "text": "15000", "box": [820, 410, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 438, 50, 20], "score": 0.98 },
+            { "text": "8900", "box": [820, 438, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":1,\"filters\":[{\"field\":\"ar_effect\",\"op\":\"eq\",\"value\":\"coin\"}],\"sort\":{\"mode\":\"atk\",\"descending\":true},\"fallback\":\"fail\"}}",
+          "expected_return": true
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [
+          [730, 192, 220, 95]
+        ],
+        "log_contains": [
+          "ATK 6100"
+        ]
+      }
+    },
+    {
+      "id": "v2_rule_v2_avatar_and_ar_relocation_rejects_mismatched_live_ar",
+      "description": "Scans kyouma + ar_coin_master on page 0 via AvatarIdentifierV2, scrolls to page 1, then rejects stale click fail-closed when live relocation frame shows ar_wrong_card.",
+      "avatar_index_preset": "synthetic_v2_support_ar",
+      "frames": [
+        "v2_support_kyouma_coin_ar_720p",
+        "v2_support_kyouma_coin_ar_720p",
+        "v2_support_kyouma_wrong_ar_720p",
+        "v2_support_kyouma_wrong_ar_720p",
+        "v2_support_kyouma_wrong_ar_720p"
+      ],
+      "recognition_responses": [
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 10,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "FREE", "box": [18, 108, 70, 32], "score": 0.99 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 913,
+          "hit": true,
+          "sticky": true,
+          "results": [
+            { "text": "信息2", "box": [1080, 104, 120, 40], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "KyoumaCoinCard", "box": [60, 195, 150, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "12000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "7600", "box": [820, 268, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "all_results": [
+            { "text": "Page1ShivaCard", "box": [60, 365, 150, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 402, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 355, 65, 20], "score": 0.98 },
+            { "text": "70/70", "box": [820, 355, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 410, 45, 20], "score": 0.98 },
+            { "text": "9000", "box": [820, 410, 60, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 438, 50, 20], "score": 0.98 },
+            { "text": "5000", "box": [820, 438, 60, 20], "score": 0.98 }
+          ]
+        },
+        {
+          "entry": "UtilsOCR",
+          "roi_x": 40,
+          "hit": true,
+          "sticky": true,
+          "all_results": [
+            { "text": "KyoumaCoinCard", "box": [60, 195, 150, 24], "score": 0.98 },
+            { "text": "RANK", "box": [60, 232, 60, 20], "score": 0.99 },
+            { "text": "Level", "box": [735, 185, 65, 20], "score": 0.98 },
+            { "text": "80/80", "box": [820, 185, 60, 20], "score": 0.98 },
+            { "text": "HP", "box": [735, 240, 45, 20], "score": 0.98 },
+            { "text": "12000", "box": [820, 240, 65, 20], "score": 0.98 },
+            { "text": "ATK", "box": [735, 268, 50, 20], "score": 0.98 },
+            { "text": "7600", "box": [820, 268, 60, 20], "score": 0.98 }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "node_name": "Global.AutoCombat.SelectSupport",
+          "custom_action_param": "{\"rule\":{\"search_level\":\"free\",\"max_pages_per_tab\":2,\"filters\":[{\"field\":\"character\",\"op\":\"eq\",\"value\":\"kyouma\",\"variant_id\":2},{\"field\":\"ar\",\"op\":\"eq\",\"value\":\"ar_coin_master\"}],\"sort\":{\"mode\":\"atk\",\"descending\":true},\"fallback\":\"fail\"}}",
+          "expected_return": false
+        }
+      ],
+      "expected": {
+        "clicked_points_in_boxes": [],
+        "executed_tasks": ["Global.GoBackToHomePage"],
+        "log_contains": [
+          "refusing stale click"
+        ]
+      }
     }
   ]
 }
