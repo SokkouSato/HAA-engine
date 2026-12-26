@@ -39,7 +39,16 @@ public sealed class NativeAssetLocator
             Add(Path.Combine(WorkspaceRoot, "src", "native", "ocr_tiny", "build"));
             Add(Path.Combine(WorkspaceRoot, "native", "ocr_tiny"));
         }
-        Add(AppContext.BaseDirectory);
+        var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
+        if (baseDir is not null)
+        {
+            Add(Path.Combine(baseDir, "assets", "model", "ocr_tiny"));
+            Add(Path.Combine(baseDir, "model", "ocr_tiny"));
+            Add(baseDir);
+        }
+        var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+        if (!string.IsNullOrWhiteSpace(legacyRepo))
+            Add(Path.Combine(legacyRepo, "assets", "model", "ocr_tiny"));
 
         foreach (var dir in dirs)
         {
@@ -93,6 +102,15 @@ public sealed class NativeAssetLocator
             AddCandidate(Path.Combine(WorkspaceRoot, "index", AvatarIndexFileName));
         }
 
+        var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
+        if (baseDir is not null)
+        {
+            AddCandidate(Path.Combine(baseDir, "assets", "index", AvatarIndexFileName));
+            AddCandidate(Path.Combine(baseDir, "resource", "index", AvatarIndexFileName));
+            AddCandidate(Path.Combine(baseDir, "index", AvatarIndexFileName));
+            AddCandidate(Path.Combine(baseDir, AvatarIndexFileName));
+        }
+
         var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
         if (!string.IsNullOrWhiteSpace(legacyRepo))
             AddCandidate(Path.Combine(legacyRepo, "assets", "index", AvatarIndexFileName));
@@ -126,6 +144,14 @@ public sealed class NativeAssetLocator
             AddCandidate(Path.Combine(WorkspaceRoot, "assets", "index"));
             AddCandidate(Path.Combine(WorkspaceRoot, "resource", "index"));
             AddCandidate(Path.Combine(WorkspaceRoot, "index"));
+        }
+
+        var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
+        if (baseDir is not null)
+        {
+            AddCandidate(Path.Combine(baseDir, "assets", "index"));
+            AddCandidate(Path.Combine(baseDir, "resource", "index"));
+            AddCandidate(Path.Combine(baseDir, "index"));
         }
 
         var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
@@ -170,6 +196,15 @@ public sealed class NativeAssetLocator
             AddCandidate(Path.Combine(WorkspaceRoot, "assets", "resource", "base", "image"));
             AddCandidate(Path.Combine(WorkspaceRoot, "resource", "image"));
             AddCandidate(Path.Combine(WorkspaceRoot, "assets", "resource", "image"));
+        }
+
+        var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
+        if (baseDir is not null)
+        {
+            AddCandidate(Path.Combine(baseDir, "assets", "resource", "base", "image"));
+            AddCandidate(Path.Combine(baseDir, "resource", "base", "image"));
+            AddCandidate(Path.Combine(baseDir, "assets", "resource", "image"));
+            AddCandidate(Path.Combine(baseDir, "resource", "image"));
         }
 
         var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
@@ -218,6 +253,13 @@ public sealed class NativeAssetLocator
 
         if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
             AddRoot(Path.Combine(WorkspaceRoot, "assets", "data", "auto_combat"));
+
+        var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
+        if (baseDir is not null)
+        {
+            AddRoot(Path.Combine(baseDir, "assets", "data", "auto_combat"));
+            AddRoot(Path.Combine(baseDir, "data", "auto_combat"));
+        }
 
         return roots;
     }

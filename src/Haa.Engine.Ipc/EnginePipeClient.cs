@@ -56,7 +56,7 @@ public sealed class EnginePipeClient
             "catalog.describe",
             new CatalogDescribeParams(languageCode),
             EngineIpcJsonContext.Default.CatalogDescribeParams,
-            EngineIpcJsonContext.Default.CatalogDescribeResult,
+            EngineJsonContext.Default.CatalogDescribeResult,
             ct);
 
     public Task<EngineStateSnapshot> GetStateSnapshotAsync(CancellationToken ct = default)
@@ -64,7 +64,7 @@ public sealed class EnginePipeClient
             "state.snapshot",
             null,
             null,
-            EngineIpcJsonContext.Default.EngineStateSnapshot,
+            EngineJsonContext.Default.EngineStateSnapshot,
             ct);
 
     public Task<DeviceDiscoverResult> DiscoverDevicesAsync(CancellationToken ct = default)
@@ -72,63 +72,63 @@ public sealed class EnginePipeClient
             "device.discover",
             null,
             null,
-            EngineIpcJsonContext.Default.DeviceDiscoverResult,
+            EngineJsonContext.Default.DeviceDiscoverResult,
             ct);
 
     public Task<ScreenCaptureResult> CaptureScreenAsync(ScreenCaptureRequest request, CancellationToken ct = default)
         => CallAsync(
             "device.capture_screen",
             request,
-            EngineIpcJsonContext.Default.ScreenCaptureRequest,
-            EngineIpcJsonContext.Default.ScreenCaptureResult,
+            EngineJsonContext.Default.ScreenCaptureRequest,
+            EngineJsonContext.Default.ScreenCaptureResult,
             ct);
 
     public Task<RunPreviewResult> PreviewAsync(RunDraft draft, CancellationToken ct = default)
         => CallAsync(
             "run.preview",
             draft,
-            EngineIpcJsonContext.Default.RunDraft,
-            EngineIpcJsonContext.Default.RunPreviewResult,
+            EngineJsonContext.Default.RunDraft,
+            EngineJsonContext.Default.RunPreviewResult,
             ct);
 
     public Task<RunSubmitResult> SubmitAsync(RunSubmitRequest request, CancellationToken ct = default)
         => CallAsync(
             "run.submit",
             request,
-            EngineIpcJsonContext.Default.RunSubmitRequest,
-            EngineIpcJsonContext.Default.RunSubmitResult,
+            EngineJsonContext.Default.RunSubmitRequest,
+            EngineJsonContext.Default.RunSubmitResult,
             ct);
 
     public Task<RunCancelResult> CancelAsync(RunCancelRequest request, CancellationToken ct = default)
         => CallAsync(
             "run.cancel",
             request,
-            EngineIpcJsonContext.Default.RunCancelRequest,
-            EngineIpcJsonContext.Default.RunCancelResult,
+            EngineJsonContext.Default.RunCancelRequest,
+            EngineJsonContext.Default.RunCancelResult,
             ct);
 
     public Task<EventsReadResult> ReadEventsAsync(EventsReadRequest request, CancellationToken ct = default)
         => CallAsync(
             "events.read",
             request,
-            EngineIpcJsonContext.Default.EventsReadRequest,
-            EngineIpcJsonContext.Default.EventsReadResult,
+            EngineJsonContext.Default.EventsReadRequest,
+            EngineJsonContext.Default.EventsReadResult,
             ct);
 
     public Task<InventoryImportResult> ImportInventoryAsync(InventorySnapshotV1 snapshot, CancellationToken ct = default)
         => CallAsync(
             "inventory.import",
             snapshot,
-            EngineIpcJsonContext.Default.InventorySnapshotV1,
-            EngineIpcJsonContext.Default.InventoryImportResult,
+            EngineJsonContext.Default.InventorySnapshotV1,
+            EngineJsonContext.Default.InventoryImportResult,
             ct);
 
     public Task<InventoryQueryResult> QueryInventoryAsync(InventoryQueryRequest request, CancellationToken ct = default)
         => CallAsync(
             "inventory.query",
             request,
-            EngineIpcJsonContext.Default.InventoryQueryRequest,
-            EngineIpcJsonContext.Default.InventoryQueryResult,
+            EngineJsonContext.Default.InventoryQueryRequest,
+            EngineJsonContext.Default.InventoryQueryResult,
             ct);
 
     public Task<DiagnosticReport> InspectDiagnosticsAsync(CancellationToken ct = default)
@@ -136,7 +136,7 @@ public sealed class EnginePipeClient
             "diagnose.inspect",
             null,
             null,
-            EngineIpcJsonContext.Default.DiagnosticReport,
+            EngineJsonContext.Default.DiagnosticReport,
             ct);
 
     public async Task<TResult> CallAsync<TParams, TResult>(

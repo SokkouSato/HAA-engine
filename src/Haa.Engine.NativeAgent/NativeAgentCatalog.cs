@@ -179,6 +179,19 @@ public sealed class Wave1NativeHandlerModule : INativeHandlerModule
 /// </summary>
 public sealed class NativeAgentCatalog
 {
+    public const string EagerLoadAssetsEnvVar = "HAA_DOCTOR_EAGER_LOAD_ASSETS";
+
+    public static bool IsEagerLoadAssetsEnabled()
+    {
+        var raw = Environment.GetEnvironmentVariable(EagerLoadAssetsEnvVar);
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        var trimmed = raw.Trim();
+        return string.Equals(trimmed, "1", StringComparison.Ordinal) ||
+               string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static NativeAgentCatalog Default { get; } = new([
         new Wave1NativeHandlerModule(),
         new Wave2NativeAgentModule(),
@@ -450,6 +463,51 @@ public sealed class NativeAgentCatalog
                 Detail: $"mode={requestedMode}; count=0; actions=none; recognizers=none; modules=none; {assetDetail}");
         }
 
+        var eagerLoadEnabled = IsEagerLoadAssetsEnabled();
+        var avatarLoadFailed = false;
+        if (eagerLoadEnabled)
+        {
+            AvatarIndexV2? loadedAvatarIndex = null;
+            string? avatarLoadError = null;
+            if (avatarIndexPath is not null)
+            {
+                loadedAvatarIndex = AvatarIndexV2.TryLoad(avatarIndexPath, out avatarLoadError);
+                if (loadedAvatarIndex is not null)
+                {
+                    avatarStatus = $"loaded ({avatarIndexPath}; chars={loadedAvatarIndex.CharCount}, ar={loadedAvatarIndex.ArCount})";
+                }
+                else
+                {
+                    avatarLoadFailed = true;
+                    avatarStatus = $"load_failed ({avatarIndexPath}: {avatarLoadError ?? "unknown error"})";
+                }
+            }
+
+            var loadedTraverseMetadata = TraverseMetadataCatalog.LoadFromWorkspace(workspaceRoot, locator.AssetsDirectory);
+            if (traverseIndexDir is not null)
+            {
+                traverseMetaStatus =
+                    $"loaded ({traverseIndexDir}; chars={loadedTraverseMetadata.CharacterPaths.Count}, lowstar={loadedTraverseMetadata.LowstarPaths.Count}, ar={loadedTraverseMetadata.ArPaths.Count})";
+            }
+
+            using var eagerTinyOcr = new TinyOcrBridge(
+                workspaceRoot,
+                tinyOcrDirectory,
+                assetsDirectory: locator.AssetsDirectory);
+            tinyStatus = eagerTinyOcr.IsAvailable
+                ? $"loaded ({eagerTinyOcr.StatusDetail})"
+                : $"fallback ({eagerTinyOcr.StatusDetail})";
+
+            // Keep materialized vision/metadata assets resident alongside TinyOcrBridge
+            // so process peak RSS reflects active loaded-asset memory footprint.
+            GC.KeepAlive(loadedAvatarIndex);
+            GC.KeepAlive(loadedTraverseMetadata);
+            GC.KeepAlive(eagerTinyOcr);
+
+            assetDetail =
+                $"tiny_ocr={tinyStatus}; avatar_index={avatarStatus}; traverse_metadata={traverseMetaStatus}; traverse_images={traverseImagesStatus}{assetsPart}; eager_load=true";
+        }
+
         var missingAssets = new List<string>();
         var needsAvatarIndex =
             nameSet.Contains(GroupAvatarInfoRecognizer.HandlerName) ||
@@ -462,14 +520,14 @@ public sealed class NativeAgentCatalog
             nameSet.Contains(SelectSupportAction.HandlerName);
         var needsTraverseImages = nameSet.Contains(TraverseMatchRecognizer.HandlerName);
 
-        if (needsAvatarIndex && avatarIndexPath is null)
+        if (needsAvatarIndex && (avatarIndexPath is null || avatarLoadFailed))
             missingAssets.Add("avatar_index");
         if (needsTraverseMeta && traverseIndexDir is null)
             missingAssets.Add("traverse_metadata");
         if (needsTraverseImages && traverseImageDir is null)
             missingAssets.Add("traverse_images");
 
-        var hasMissingRequired = !string.IsNullOrWhiteSpace(assetsDirectory) && missingAssets.Count > 0;
+        var hasMissingRequired = (!string.IsNullOrWhiteSpace(assetsDirectory) || avatarLoadFailed) && missingAssets.Count > 0;
         var missingCsv = missingAssets.Count > 0 ? string.Join(",", missingAssets) : "none";
         var message = hasMissingRequired
             ? $"Registered {names.Count} native handler(s) (mode={requestedMode}; actions={actions.Count}, recognizers={recognizers.Count}, modules={modulesCsv}) with missing required native assets ({missingCsv}): {string.Join(", ", names)}."

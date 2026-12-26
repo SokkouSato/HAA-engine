@@ -167,11 +167,11 @@ public sealed class EnginePipeServer : IAsyncDisposable
 
                 "state.snapshot" => ToNode(
                     _runtime.GetStateSnapshot(),
-                    EngineIpcJsonContext.Default.EngineStateSnapshot),
+                    EngineJsonContext.Default.EngineStateSnapshot),
 
                 "device.discover" => ToNode(
                     await _runtime.Devices.DiscoverAsync(ct).ConfigureAwait(false),
-                    EngineIpcJsonContext.Default.DeviceDiscoverResult),
+                    EngineJsonContext.Default.DeviceDiscoverResult),
 
                 "device.capture_screen" => await HandleCaptureScreenAsync(req.Params, ct).ConfigureAwait(false),
 
@@ -189,7 +189,7 @@ public sealed class EnginePipeServer : IAsyncDisposable
 
                 "diagnose.inspect" => ToNode(
                     await _runtime.InspectDiagnosticsAsync(cancellationToken: ct).ConfigureAwait(false),
-                    EngineIpcJsonContext.Default.DiagnosticReport),
+                    EngineJsonContext.Default.DiagnosticReport),
 
                 _ => null
             };
@@ -232,60 +232,60 @@ public sealed class EnginePipeServer : IAsyncDisposable
             if (!string.IsNullOrWhiteSpace(parsed?.LanguageCode))
                 lang = parsed.LanguageCode;
         }
-        return ToNode(_runtime.DescribeCatalog(lang), EngineIpcJsonContext.Default.CatalogDescribeResult);
+        return ToNode(_runtime.DescribeCatalog(lang), EngineJsonContext.Default.CatalogDescribeResult);
     }
 
     private async Task<JsonNode> HandleCaptureScreenAsync(JsonElement? p, CancellationToken ct)
     {
-        var req = RequireParams(p, EngineIpcJsonContext.Default.ScreenCaptureRequest);
+        var req = RequireParams(p, EngineJsonContext.Default.ScreenCaptureRequest);
         var res = await _runtime.Devices.CaptureScreenAsync(req.DeviceId, req.Reason, ct).ConfigureAwait(false);
-        return ToNode(res, EngineIpcJsonContext.Default.ScreenCaptureResult);
+        return ToNode(res, EngineJsonContext.Default.ScreenCaptureResult);
     }
 
     private JsonNode HandleRunPreview(JsonElement? p)
     {
-        var draft = RequireParams(p, EngineIpcJsonContext.Default.RunDraft);
+        var draft = RequireParams(p, EngineJsonContext.Default.RunDraft);
         var res = _runtime.Coordinator.Preview(draft);
-        return ToNode(res, EngineIpcJsonContext.Default.RunPreviewResult);
+        return ToNode(res, EngineJsonContext.Default.RunPreviewResult);
     }
 
     private async Task<JsonNode> HandleRunSubmitAsync(JsonElement? p, CancellationToken ct)
     {
-        var req = RequireParams(p, EngineIpcJsonContext.Default.RunSubmitRequest);
+        var req = RequireParams(p, EngineJsonContext.Default.RunSubmitRequest);
         var res = await _runtime.Coordinator.SubmitAsync(req, cancellationToken: ct).ConfigureAwait(false);
-        return ToNode(res, EngineIpcJsonContext.Default.RunSubmitResult);
+        return ToNode(res, EngineJsonContext.Default.RunSubmitResult);
     }
 
     private async Task<JsonNode> HandleRunCancelAsync(JsonElement? p, CancellationToken ct)
     {
-        var req = RequireParams(p, EngineIpcJsonContext.Default.RunCancelRequest);
+        var req = RequireParams(p, EngineJsonContext.Default.RunCancelRequest);
         var res = await _runtime.Coordinator.CancelAsync(req, ct).ConfigureAwait(false);
-        return ToNode(res, EngineIpcJsonContext.Default.RunCancelResult);
+        return ToNode(res, EngineJsonContext.Default.RunCancelResult);
     }
 
     private JsonNode HandleEventsRead(JsonElement? p)
     {
         var req = p.HasValue && p.Value.ValueKind == JsonValueKind.Object
-            ? p.Value.Deserialize(EngineIpcJsonContext.Default.EventsReadRequest) ?? new EventsReadRequest()
+            ? p.Value.Deserialize(EngineJsonContext.Default.EventsReadRequest) ?? new EventsReadRequest()
             : new EventsReadRequest();
         var res = _runtime.Coordinator.ReadEvents(req);
-        return ToNode(res, EngineIpcJsonContext.Default.EventsReadResult);
+        return ToNode(res, EngineJsonContext.Default.EventsReadResult);
     }
 
     private JsonNode HandleInventoryImport(JsonElement? p)
     {
-        var snap = RequireParams(p, EngineIpcJsonContext.Default.InventorySnapshotV1);
+        var snap = RequireParams(p, EngineJsonContext.Default.InventorySnapshotV1);
         var res = _runtime.Inventory.Import(snap);
-        return ToNode(res, EngineIpcJsonContext.Default.InventoryImportResult);
+        return ToNode(res, EngineJsonContext.Default.InventoryImportResult);
     }
 
     private JsonNode HandleInventoryQuery(JsonElement? p)
     {
         var req = p.HasValue && p.Value.ValueKind == JsonValueKind.Object
-            ? p.Value.Deserialize(EngineIpcJsonContext.Default.InventoryQueryRequest) ?? new InventoryQueryRequest()
+            ? p.Value.Deserialize(EngineJsonContext.Default.InventoryQueryRequest) ?? new InventoryQueryRequest()
             : new InventoryQueryRequest();
         var res = _runtime.Inventory.Query(req);
-        return ToNode(res, EngineIpcJsonContext.Default.InventoryQueryResult);
+        return ToNode(res, EngineJsonContext.Default.InventoryQueryResult);
     }
 
     private static T RequireParams<T>(JsonElement? p, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
