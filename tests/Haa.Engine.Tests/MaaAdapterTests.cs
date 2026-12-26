@@ -1894,6 +1894,167 @@ os.replace(tmp, p)
                 Marshal.FreeCoTaskMem(detailsPtr);
             }
         });
+
+        runner.Add("Haa.Engine.Maa: PooledBufferLease safety cap, idempotency, and 720p/1080p zero-LOH normalization and raw-image bridge", () =>
+        {
+            // 1. PooledBufferLease contract: Rent, Wrap, Span/Memory, clearOnReturn, idempotent Dispose, and maxPooledBytes cap
+            var emptyLease = PooledBufferLease.Rent(0);
+            Assert.True(emptyLease.IsEmpty);
+            Assert.False(emptyLease.IsPooled);
+            Assert.Equal(0, emptyLease.Length);
+            emptyLease.Dispose();
+
+            var rented = PooledBufferLease.Rent(1024, clearOnReturn: true);
+            Assert.True(rented.IsPooled);
+            Assert.Equal(1024, rented.Length);
+            Assert.Equal(1024, rented.Span.Length);
+            Assert.Equal(1024, rented.Memory.Length);
+            rented.Span[0] = 0xAB;
+            rented.Span[1023] = 0xCD;
+            rented.Dispose();
+            rented.Dispose(); // idempotent
+            Assert.Equal(0, rented.Length);
+            Assert.False(rented.IsPooled);
+            Assert.True(rented.Span.IsEmpty);
+
+            // Buffers exceeding maxPooledBytes are allocated non-pooled so pathological buffers are not pinned
+            var oversized = PooledBufferLease.Rent(4096, maxPooledBytes: 2048);
+            Assert.False(oversized.IsPooled);
+            Assert.Equal(4096, oversized.Length);
+            oversized.Dispose();
+
+            var callerBuf = new byte[] { 7, 8, 9, 10 };
+            var wrapped = PooledBufferLease.Wrap(callerBuf, 3);
+            Assert.False(wrapped.IsPooled);
+            Assert.Equal(3, wrapped.Length);
+            Assert.Equal((byte)9, wrapped.ReadOnlySpan[2]);
+            wrapped.Dispose();
+            Assert.Equal((byte)9, callerBuf[2]);
+
+            // 2. Exact pixel parity between pooled and legacy TryNormalizeToBgr24 across 1/3/4 channels and padded stride
+            var gray = new MaaBgrFrame([10, 20, 99, 30, 40, 88], width: 2, height: 2, channels: 1, stride: 3);
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24(gray, out byte[] grayExpected));
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24Pooled(gray, out var grayLease));
+            using (grayLease)
+            {
+                Assert.True(grayLease.IsPooled);
+                Assert.True(grayLease.ReadOnlySpan.SequenceEqual(grayExpected));
+            }
+
+            var paddedBgr = new MaaBgrFrame([1, 2, 3, 4, 5, 6, 99, 99, 7, 8, 9, 10, 11, 12, 88, 88], width: 2, height: 2, channels: 3, stride: 8);
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24(paddedBgr, out byte[] paddedExpected));
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24Pooled(paddedBgr, out var paddedLease));
+            using (paddedLease)
+            {
+                Assert.True(paddedLease.IsPooled);
+                Assert.True(paddedLease.ReadOnlySpan.SequenceEqual(paddedExpected));
+            }
+
+            var bgraSmall = new MaaBgrFrame([1, 2, 3, 255, 4, 5, 6, 128], width: 2, height: 1, channels: 4, stride: 8);
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24(bgraSmall, out byte[] bgraExpected));
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24Pooled(bgraSmall, out var bgraLease));
+            using (bgraLease)
+            {
+                Assert.True(bgraLease.IsPooled);
+                Assert.True(bgraLease.ReadOnlySpan.SequenceEqual(bgraExpected));
+            }
+
+            Assert.False(NativeMaaActionContext.TryNormalizeToBgr24Pooled(new MaaBgrFrame(new byte[8], 2, 2, 2), out _));
+
+            // 3. Deterministic GC allocation regression over repeated 720p (1280x720x4 -> BGR24 = 2.64 MiB/frame baseline)
+            const int w720 = 1280;
+            const int h720 = 720;
+            const int expectedBgr720 = w720 * h720 * 3;
+            var bgra720Data = new byte[w720 * h720 * 4];
+            for (var i = 0; i < bgra720Data.Length; i += 4)
+            {
+                bgra720Data[i] = 17;
+                bgra720Data[i + 1] = 34;
+                bgra720Data[i + 2] = 51;
+                bgra720Data[i + 3] = 255;
+            }
+            var bgra720Frame = new MaaBgrFrame(bgra720Data, w720, h720, channels: 4);
+            var bgr720Frame = new MaaBgrFrame(new byte[expectedBgr720], w720, h720, channels: 3);
+
+            // Baseline measurement (legacy byte[] overload allocates ~2.64 MiB per 720p BGRA frame)
+            var baseStart = GC.GetAllocatedBytesForCurrentThread();
+            Assert.True(NativeMaaActionContext.TryNormalizeToBgr24(bgra720Frame, out byte[] legacy720));
+            var baseAlloc = GC.GetAllocatedBytesForCurrentThread() - baseStart;
+            Assert.Equal(expectedBgr720, legacy720.Length);
+            Assert.True(baseAlloc >= expectedBgr720, $"Expected legacy baseline >= {expectedBgr720} B, got {baseAlloc} B.");
+
+            // Warm up ArrayPool<byte>.Shared bucket for 720p BGR24
+            for (var w = 0; w < 2; w++)
+            {
+                Assert.True(NativeMaaActionContext.TryNormalizeToBgr24Pooled(bgra720Frame, out var warm));
+                warm.Dispose();
+            }
+
+            const int iterations = 20;
+            var pooledBgraStart = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < iterations; i++)
+            {
+                Assert.True(NativeMaaActionContext.TryNormalizeToBgr24Pooled(bgra720Frame, out var lease));
+                using (lease)
+                {
+                    Assert.Equal(expectedBgr720, lease.Length);
+                    Assert.Equal((byte)17, lease.ReadOnlySpan[0]);
+                    Assert.Equal((byte)51, lease.ReadOnlySpan[2]);
+                }
+            }
+            var pooledBgraPerFrame = (GC.GetAllocatedBytesForCurrentThread() - pooledBgraStart) / (double)iterations;
+            Assert.True(pooledBgraPerFrame < 1024, $"Expected pooled 720p BGRA->BGR24 < 1024 B/frame, got {pooledBgraPerFrame:F1} B/frame.");
+
+            // Contiguous 720p BGR24 wraps zero-copy with 0 B allocated
+            var wrapStart = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < iterations; i++)
+            {
+                Assert.True(NativeMaaActionContext.TryNormalizeToBgr24Pooled(bgr720Frame, out var lease));
+                using (lease)
+                {
+                    Assert.False(lease.IsPooled);
+                    Assert.Equal(expectedBgr720, lease.Length);
+                }
+            }
+            var wrapPerFrame = (GC.GetAllocatedBytesForCurrentThread() - wrapStart) / (double)iterations;
+            Assert.True(wrapPerFrame < 256, $"Expected contiguous 720p BGR24 wrap < 256 B/frame, got {wrapPerFrame:F1} B/frame.");
+
+            // Native raw image bridge TryCopyRawImagePooled (720p BGR24) eliminates LOH byte[] copy
+            var nativeRaw = Marshal.AllocHGlobal(expectedBgr720);
+            try
+            {
+                Marshal.WriteByte(nativeRaw, 0, 123);
+                Marshal.WriteByte(nativeRaw, expectedBgr720 - 1, 231);
+
+                // Warm up
+                Assert.True(NativeMaaActionContext.TryCopyRawImagePooled(nativeRaw, w720, h720, 3, out var warmFrame, out var warmLease));
+                Assert.Equal(expectedBgr720, warmFrame!.ByteLength);
+                warmLease.Dispose();
+
+                var bridgeStart = GC.GetAllocatedBytesForCurrentThread();
+                for (var i = 0; i < iterations; i++)
+                {
+                    Assert.True(NativeMaaActionContext.TryCopyRawImagePooled(nativeRaw, w720, h720, 3, out var pooledFrame, out var lease));
+                    using (lease)
+                    {
+                        var span = pooledFrame!.AsSpan();
+                        Assert.Equal(expectedBgr720, span.Length);
+                        Assert.Equal((byte)123, span[0]);
+                        Assert.Equal((byte)231, span[^1]);
+                    }
+                }
+                var bridgePerFrame = (GC.GetAllocatedBytesForCurrentThread() - bridgeStart) / (double)iterations;
+                Assert.True(bridgePerFrame < 1024, $"Expected pooled 720p native bridge < 1024 B/frame, got {bridgePerFrame:F1} B/frame.");
+
+                Console.WriteLine(
+                    $"  [PERF] 720p frame pooling: legacy_bgra={baseAlloc} B/frame -> pooled_bgra={pooledBgraPerFrame:F1} B/frame, " +
+                    $"contiguous_wrap={wrapPerFrame:F1} B/frame, native_bridge={bridgePerFrame:F1} B/frame");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(nativeRaw);
+            }
+        });
     }
 
     private static void WriteMinimalCombatPipeline(string assetsDir)

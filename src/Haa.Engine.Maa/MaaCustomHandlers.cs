@@ -33,7 +33,9 @@ public sealed class MaaBgrFrame
         Stride = effectiveStride;
     }
 
-    public ReadOnlySpan<byte> AsSpan() => Data.AsSpan();
+    public int ByteLength => checked(Stride * Height);
+
+    public ReadOnlySpan<byte> AsSpan() => Data.AsSpan(0, ByteLength);
 
     public bool IsStandard720pBgr => Width == 1280 && Height == 720 && Channels == 3;
 }
@@ -294,31 +296,34 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     public MaaRecognitionDetail? RunRecognition(string entry, MaaBgrFrame frame, string pipelineOverrideJson = "{}")
     {
         ArgumentNullException.ThrowIfNull(frame);
-        if (string.IsNullOrWhiteSpace(entry) || !TryNormalizeToBgr24(frame, out var bgrPixels))
+        if (string.IsNullOrWhiteSpace(entry) || !TryNormalizeToBgr24Pooled(frame, out var bgrLease))
             return null;
 
-        var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
-        if (imgBuf == nint.Zero)
-            return null;
-
-        try
+        using (bgrLease)
         {
-            unsafe
+            var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
+            if (imgBuf == nint.Zero)
+                return null;
+
+            try
             {
-                fixed (byte* ptr = bgrPixels)
+                unsafe
                 {
-                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, frame.Width, frame.Height, Cv8UC3) == 0)
-                        return null;
+                    fixed (byte* ptr = bgrLease.ReadOnlySpan)
+                    {
+                        if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, frame.Width, frame.Height, Cv8UC3) == 0)
+                            return null;
+                    }
                 }
-            }
 
-            var overrideText = string.IsNullOrWhiteSpace(pipelineOverrideJson) ? "{}" : pipelineOverrideJson;
-            var recoId = MaaNativeInterop.MaaContextRunRecognition(_contextHandle, entry, overrideText, imgBuf);
-            return recoId == 0 ? null : GetRecognitionDetail(recoId);
-        }
-        finally
-        {
-            MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+                var overrideText = string.IsNullOrWhiteSpace(pipelineOverrideJson) ? "{}" : pipelineOverrideJson;
+                var recoId = MaaNativeInterop.MaaContextRunRecognition(_contextHandle, entry, overrideText, imgBuf);
+                return recoId == 0 ? null : GetRecognitionDetail(recoId);
+            }
+            finally
+            {
+                MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+            }
         }
     }
 
@@ -353,28 +358,31 @@ public sealed class NativeMaaActionContext : IMaaActionContext
     public bool OverrideImage(string imageName, MaaBgrFrame image)
     {
         ArgumentNullException.ThrowIfNull(image);
-        if (string.IsNullOrWhiteSpace(imageName) || !TryNormalizeToBgr24(image, out var bgrPixels))
+        if (string.IsNullOrWhiteSpace(imageName) || !TryNormalizeToBgr24Pooled(image, out var bgrLease))
             return false;
 
-        var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
-        if (imgBuf == nint.Zero)
-            return false;
-
-        try
+        using (bgrLease)
         {
-            unsafe
+            var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
+            if (imgBuf == nint.Zero)
+                return false;
+
+            try
             {
-                fixed (byte* ptr = bgrPixels)
+                unsafe
                 {
-                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, Cv8UC3) == 0)
-                        return false;
+                    fixed (byte* ptr = bgrLease.ReadOnlySpan)
+                    {
+                        if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, Cv8UC3) == 0)
+                            return false;
+                    }
                 }
+                return MaaNativeInterop.MaaContextOverrideImage(_contextHandle, imageName, imgBuf) != 0;
             }
-            return MaaNativeInterop.MaaContextOverrideImage(_contextHandle, imageName, imgBuf) != 0;
-        }
-        finally
-        {
-            MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+            finally
+            {
+                MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+            }
         }
     }
 
@@ -616,11 +624,134 @@ public sealed class NativeMaaActionContext : IMaaActionContext
         return new MaaBgrFrame(copy, width, height, channels, checked(width * channels));
     }
 
+    internal static bool TryCopyRawImagePooled(
+        nint rawPtr,
+        int width,
+        int height,
+        int channels,
+        out MaaBgrFrame? frame,
+        out PooledBufferLease lease)
+    {
+        frame = null;
+        lease = default;
+        if (width <= 0 || height <= 0 || channels <= 0 || rawPtr == nint.Zero)
+            return false;
+
+        var stride = checked(width * channels);
+        var byteCount = checked(stride * height);
+        var rented = PooledBufferLease.Rent(byteCount);
+        try
+        {
+            var backing = rented.DangerousGetArray()!;
+            Marshal.Copy(rawPtr, backing, 0, byteCount);
+            frame = new MaaBgrFrame(backing, width, height, channels, stride);
+            lease = rented;
+            return true;
+        }
+        catch
+        {
+            rented.Dispose();
+            throw;
+        }
+    }
+
+    internal static bool TryCopyImageBufferPooled(nint imgBuf, out MaaBgrFrame? frame, out PooledBufferLease lease)
+    {
+        frame = null;
+        lease = default;
+        if (imgBuf == nint.Zero || MaaNativeInterop.MaaImageBufferIsEmpty(imgBuf) != 0)
+            return false;
+
+        var width = MaaNativeInterop.MaaImageBufferWidth(imgBuf);
+        var height = MaaNativeInterop.MaaImageBufferHeight(imgBuf);
+        var channels = MaaNativeInterop.MaaImageBufferChannels(imgBuf);
+        var rawPtr = MaaNativeInterop.MaaImageBufferGetRawData(imgBuf);
+        return TryCopyRawImagePooled(rawPtr, width, height, channels, out frame, out lease);
+    }
+
     private nint GetControllerHandle()
         => _taskerHandle != nint.Zero ? MaaNativeInterop.MaaTaskerGetController(_taskerHandle) : nint.Zero;
 
     private nint GetResourceHandle()
         => _taskerHandle != nint.Zero ? MaaNativeInterop.MaaTaskerGetResource(_taskerHandle) : nint.Zero;
+
+    public static bool TryNormalizeToBgr24Pooled(MaaBgrFrame frame, out PooledBufferLease bgrLease)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        var width = frame.Width;
+        var height = frame.Height;
+        var src = frame.Data.AsSpan();
+        var stride = frame.Stride;
+
+        if (frame.Channels == 3)
+        {
+            bgrLease = PackContiguousPixelsPooled(frame);
+            return true;
+        }
+
+        if (frame.Channels == 1)
+        {
+            var totalBytes = checked(width * height * 3);
+            var lease = PooledBufferLease.Rent(totalBytes);
+            var dst = lease.Span;
+            var dstIdx = 0;
+            for (var y = 0; y < height; y++)
+            {
+                var rowStart = y * stride;
+                for (var x = 0; x < width; x++)
+                {
+                    var g = src[rowStart + x];
+                    dst[dstIdx++] = g;
+                    dst[dstIdx++] = g;
+                    dst[dstIdx++] = g;
+                }
+            }
+            bgrLease = lease;
+            return true;
+        }
+
+        if (frame.Channels == 4)
+        {
+            var totalBytes = checked(width * height * 3);
+            var lease = PooledBufferLease.Rent(totalBytes);
+            var dst = lease.Span;
+            var dstIdx = 0;
+            for (var y = 0; y < height; y++)
+            {
+                var rowStart = y * stride;
+                for (var x = 0; x < width; x++)
+                {
+                    var srcIdx = rowStart + x * 4;
+                    dst[dstIdx++] = src[srcIdx];
+                    dst[dstIdx++] = src[srcIdx + 1];
+                    dst[dstIdx++] = src[srcIdx + 2];
+                }
+            }
+            bgrLease = lease;
+            return true;
+        }
+
+        bgrLease = default;
+        return false;
+    }
+
+    public static PooledBufferLease PackContiguousPixelsPooled(MaaBgrFrame frame)
+    {
+        ArgumentNullException.ThrowIfNull(frame);
+        var rowBytes = checked(frame.Width * frame.Channels);
+        var totalBytes = checked(rowBytes * frame.Height);
+        if (frame.Stride == rowBytes && frame.Data.Length >= totalBytes)
+            return PooledBufferLease.Wrap(frame.Data, totalBytes);
+
+        var lease = PooledBufferLease.Rent(totalBytes);
+        var src = frame.Data.AsSpan();
+        var dst = lease.Span;
+        for (var y = 0; y < frame.Height; y++)
+        {
+            src.Slice(y * frame.Stride, rowBytes).CopyTo(dst.Slice(y * rowBytes, rowBytes));
+        }
+        return lease;
+    }
 
     public static bool TryNormalizeToBgr24(MaaBgrFrame frame, out byte[] bgrPixels)
     {
@@ -921,32 +1052,35 @@ internal sealed class NativeMaaResourceContext(Func<nint> getResourceHandle) : I
     public bool OverrideImage(string imageName, MaaBgrFrame image)
     {
         ArgumentNullException.ThrowIfNull(image);
-        if (string.IsNullOrWhiteSpace(imageName) || !NativeMaaActionContext.TryNormalizeToBgr24(image, out var bgrPixels))
+        if (string.IsNullOrWhiteSpace(imageName) || !NativeMaaActionContext.TryNormalizeToBgr24Pooled(image, out var bgrLease))
             return false;
 
-        var res = getResourceHandle();
-        if (res == nint.Zero)
-            return false;
-
-        var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
-        if (imgBuf == nint.Zero)
-            return false;
-
-        try
+        using (bgrLease)
         {
-            unsafe
+            var res = getResourceHandle();
+            if (res == nint.Zero)
+                return false;
+
+            var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
+            if (imgBuf == nint.Zero)
+                return false;
+
+            try
             {
-                fixed (byte* ptr = bgrPixels)
+                unsafe
                 {
-                    if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, NativeMaaActionContext.Cv8UC3) == 0)
-                        return false;
+                    fixed (byte* ptr = bgrLease.ReadOnlySpan)
+                    {
+                        if (MaaNativeInterop.MaaImageBufferSetRawData(imgBuf, (nint)ptr, image.Width, image.Height, NativeMaaActionContext.Cv8UC3) == 0)
+                            return false;
+                    }
                 }
+                return MaaNativeInterop.MaaResourceOverrideImage(res, imageName, imgBuf) != 0;
             }
-            return MaaNativeInterop.MaaResourceOverrideImage(res, imageName, imgBuf) != 0;
-        }
-        finally
-        {
-            MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+            finally
+            {
+                MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+            }
         }
     }
 

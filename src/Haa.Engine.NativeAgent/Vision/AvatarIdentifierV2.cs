@@ -291,316 +291,344 @@ public static class AvatarIdentifierV2
                 if (selectedGroupCount == 0)
                     return Rejected("empty_shortlist");
 
-                var candList = new List<int>(64);
-                for (var g = 0; g < selectedGroupCount; g++)
-                {
-                    var gid = selectedGroups[g];
-                    var s0 = gmOffsets[gid];
-                    var s1 = gmOffsets[gid + 1];
-                    for (var p = s0; p < s1; p++)
-                    {
-                        var m = gmIndices[p];
-                        if (excludedMask is null || !excludedMask[m])
-                            candList.Add(m);
-                    }
-                }
-
-                if (candList.Count == 0)
-                    return Rejected("empty_shortlist");
-
-                // Force at least one rival from a different family
-                var leadFamily = familyIds[candList[0]];
-                var candAllSameFamily = true;
-                for (var i = 1; i < candList.Count; i++)
-                {
-                    if (familyIds[candList[i]] != leadFamily)
-                    {
-                        candAllSameFamily = false;
-                        break;
-                    }
-                }
-                if (candAllSameFamily)
-                {
-                    var rivalIdx = FindBestRivalByFamily(approx.AsSpan(0, nTotal), familyIds, leadFamily);
-                    if (rivalIdx >= 0 && approx[rivalIdx] > -1.5f)
-                    {
-                        var rivalGid = (int)groupIds[rivalIdx];
-                        if (!Contains(selectedGroups[..selectedGroupCount], rivalGid))
-                        {
-                            var s0 = gmOffsets[rivalGid];
-                            var s1 = gmOffsets[rivalGid + 1];
-                            for (var p = s0; p < s1; p++)
-                            {
-                                var m = gmIndices[p];
-                                if (excludedMask is null || !excludedMask[m])
-                                    candList.Add(m);
-                            }
-                        }
-                    }
-                }
-
-                var candCount = candList.Count;
-                var candVecs = ArrayPool<float>.Shared.Rent(candCount * AvatarIndexV2.FeatureDim);
-                var peaks = ArrayPool<float>.Shared.Rent(candCount);
-                var whichAlign = ArrayPool<int>.Shared.Rent(candCount);
+                var candList = ArrayPool<int>.Shared.Rent(nTotal);
+                var candCount = 0;
                 try
                 {
-                    // Reuse already-decoded pool_vecs and decode only missing group members
-                    for (var ci = 0; ci < candCount; ci++)
+                    for (var g = 0; g < selectedGroupCount; g++)
                     {
-                        var globalI = candList[ci];
-                        var dst = candVecs.AsSpan(ci * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
-                        var foundLoc = -1;
-                        for (var loc = 0; loc < poolCount; loc++)
+                        var gid = selectedGroups[g];
+                        var s0 = gmOffsets[gid];
+                        var s1 = gmOffsets[gid + 1];
+                        for (var p = s0; p < s1 && candCount < nTotal; p++)
                         {
-                            if (poolIdx[loc] == globalI)
+                            var m = gmIndices[p];
+                            if (excludedMask is null || !excludedMask[m])
+                                candList[candCount++] = m;
+                        }
+                    }
+
+                    if (candCount == 0)
+                        return Rejected("empty_shortlist");
+
+                    // Force at least one rival from a different family
+                    var leadFamily = familyIds[candList[0]];
+                    var candAllSameFamily = true;
+                    for (var i = 1; i < candCount; i++)
+                    {
+                        if (familyIds[candList[i]] != leadFamily)
+                        {
+                            candAllSameFamily = false;
+                            break;
+                        }
+                    }
+                    if (candAllSameFamily)
+                    {
+                        var rivalIdx = FindBestRivalByFamily(approx.AsSpan(0, nTotal), familyIds, leadFamily);
+                        if (rivalIdx >= 0 && approx[rivalIdx] > -1.5f)
+                        {
+                            var rivalGid = (int)groupIds[rivalIdx];
+                            if (!Contains(selectedGroups[..selectedGroupCount], rivalGid))
                             {
-                                foundLoc = loc;
-                                break;
+                                var s0 = gmOffsets[rivalGid];
+                                var s1 = gmOffsets[rivalGid + 1];
+                                for (var p = s0; p < s1 && candCount < nTotal; p++)
+                                {
+                                    var m = gmIndices[p];
+                                    if (excludedMask is null || !excludedMask[m])
+                                        candList[candCount++] = m;
+                                }
                             }
                         }
-                        if (foundLoc >= 0)
-                        {
-                            poolVecs.AsSpan(foundLoc * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim).CopyTo(dst);
-                        }
-                        else
-                        {
-                            DecodeY24C8Row(
-                                index.CharY24.AsSpan(globalI * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
-                                index.CharC8.AsSpan(globalI * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
-                                masked: true,
-                                dst);
-                        }
                     }
 
-                    // Stage 2: Exact 11-alignment rerank on shortlisted templates
-                    var bestPos = 0;
-                    var bestScore = float.NegativeInfinity;
-                    for (var ci = 0; ci < candCount; ci++)
-                    {
-                        var candVec = candVecs.AsSpan(ci * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
-                        var peak = float.NegativeInfinity;
-                        var bestA = 0;
-                        for (var a = 0; a < 11; a++)
-                        {
-                            var q = feats.AsSpan(a * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
-                            var s = DotSimd(q, candVec);
-                            if (s > peak)
-                            {
-                                peak = s;
-                                bestA = a;
-                            }
-                        }
-                        peaks[ci] = peak;
-                        whichAlign[ci] = bestA;
-                        if (peak > bestScore)
-                        {
-                            bestScore = peak;
-                            bestPos = ci;
-                        }
-                    }
-
-                    var bestIdx = candList[bestPos];
-                    var bestAlign = whichAlign[bestPos];
-                    var bestGid = (int)groupIds[bestIdx];
-                    var bestFid = familyIds[bestIdx];
-
-                    var rivalFamilyScore = -1.0f;
-                    for (var ci = 0; ci < candCount; ci++)
-                    {
-                        if (familyIds[candList[ci]] != bestFid && peaks[ci] > rivalFamilyScore)
-                            rivalFamilyScore = peaks[ci];
-                    }
-                    var familyMargin = bestScore - rivalFamilyScore;
-
-                    var passStrict = bestScore >= MinScore && familyMargin >= MinMargin;
-                    var passRelaxed = bestScore >= RelaxedMinScore && familyMargin >= RelaxedMinMargin;
-                    if (!(passStrict || passRelaxed))
-                    {
-                        var reason = bestScore >= MinScore ? "coarse_margin" : "coarse_low";
-                        return Rejected(reason, bestScore, familyMargin);
-                    }
-
-                    // High-star fast path: family == card identity, direct match!
-                    if (!index.CharIsLowstar[bestIdx])
-                    {
-                        var elem = index.GetCharElement(bestIdx);
-                        return new AvatarIdentifyResult(
-                            Matched: true,
-                            CharacterName: index.GetCharName(bestIdx),
-                            CharacterId: index.CharIds[bestIdx],
-                            Element: string.IsNullOrEmpty(elem) ? null : elem,
-                            ElementUnknown: false,
-                            MatchMode: "direct",
-                            Score: bestScore,
-                            Margin: familyMargin,
-                            Skin: index.GetCharSkin(bestIdx),
-                            Template: index.CharTemplates[bestIdx],
-                            IsLowstar: false,
-                            Reason: "direct");
-                    }
-
-                    // Low-star mob: family is confirmed; disambiguate element & validate color trust
-                    var bestIdKey = identityIds[bestIdx];
-                    var rivalIdScore = -1.0f;
-                    for (var ci = 0; ci < candCount; ci++)
-                    {
-                        if (identityIds[candList[ci]] != bestIdKey && peaks[ci] > rivalIdScore)
-                            rivalIdScore = peaks[ci];
-                    }
-                    var idMargin = bestScore - rivalIdScore;
-
-                    int tentativeIdx;
-                    string tentativeMode;
-                    float[]? rgbBuf = null;
-
+                    var candVecs = ArrayPool<float>.Shared.Rent(candCount * AvatarIndexV2.FeatureDim);
+                    var peaks = ArrayPool<float>.Shared.Rent(candCount);
+                    var whichAlign = ArrayPool<int>.Shared.Rent(candCount);
                     try
                     {
-                        if (idMargin >= MinMargin)
+                        // Reuse already-decoded pool_vecs and decode only missing group members
+                        for (var ci = 0; ci < candCount; ci++)
                         {
-                            tentativeIdx = bestIdx;
-                            tentativeMode = "direct";
-                        }
-                        else
-                        {
-                            // Check cross-skin conflict outside best_gid
-                            var s0 = gmOffsets[bestGid];
-                            var s1 = gmOffsets[bestGid + 1];
-                            var bestGroupIdKeys = new HashSet<short>();
-                            for (var p = s0; p < s1; p++)
+                            var globalI = candList[ci];
+                            var dst = candVecs.AsSpan(ci * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
+                            var foundLoc = -1;
+                            for (var loc = 0; loc < poolCount; loc++)
                             {
-                                var m = gmIndices[p];
-                                if (excludedMask is null || !excludedMask[m])
-                                    bestGroupIdKeys.Add(identityIds[m]);
-                            }
-
-                            for (var ci = 0; ci < candCount; ci++)
-                            {
-                                var j = candList[ci];
-                                if (groupIds[j] != bestGid &&
-                                    identityIds[j] != bestIdKey &&
-                                    (bestScore - peaks[ci]) < MinMargin &&
-                                    !bestGroupIdKeys.Contains(identityIds[j]))
+                                if (poolIdx[loc] == globalI)
                                 {
-                                    return FamilyOnly(index, bestIdx, bestScore, familyMargin, "skin_conflict");
+                                    foundLoc = loc;
+                                    break;
                                 }
                             }
-
-                            // Stage 3: Local chroma patch RMS disambiguation (89 low-star banks)
-                            if (!index.BankByGroup.TryGetValue(bestGid, out var bank))
-                                return FamilyOnly(index, bestIdx, bestScore, familyMargin, "no_bank");
-
-                            var validMembers = new List<int>(bank.MemberCount);
-                            for (var mi = 0; mi < bank.MemberCount; mi++)
+                            if (foundLoc >= 0)
                             {
-                                var charIdx = bank.MemberCharIndices[mi];
-                                if (excludedMask is null || !excludedMask[charIdx])
-                                    validMembers.Add(mi);
+                                poolVecs.AsSpan(foundLoc * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim).CopyTo(dst);
                             }
-                            if (validMembers.Count < 2)
-                                return FamilyOnly(index, bestIdx, bestScore, familyMargin, "no_bank");
-
-                            rgbBuf = ExtractRgbFloatRegion(frame, rx, ry, rw, rh, bgrOrder);
-                            var (alignedRgb, alignedW, alignedH) = ApplyAlignmentRgb(rgbBuf, rw, rh, bestAlign);
-                            Span<float> c16 = stackalloc float[16 * 16 * 2];
-                            ExtractChroma16Rgb(alignedRgb, alignedW, alignedH, c16);
-
-                            var nPts = bank.PointCount;
-                            if (nPts <= 0)
-                                return FamilyOnly(index, bestIdx, bestScore, familyMargin, "no_bank");
-
-                            float[]? rentedZPts = null;
-                            Span<float> zPts = nPts <= MaxStackChromaPoints
-                                ? stackalloc float[nPts * 2]
-                                : (rentedZPts = ArrayPool<float>.Shared.Rent(checked(nPts * 2))).AsSpan(0, nPts * 2);
-                            int bestMemberLocal;
-                            float bestDist1;
-                            float bestDist2;
-                            try
+                            else
                             {
-                                for (var p = 0; p < nPts; p++)
-                                {
-                                    var idx16 = (bank.Ys[p] * 16 + bank.Xs[p]) * 2;
-                                    zPts[p * 2] = c16[idx16];
-                                    zPts[p * 2 + 1] = c16[idx16 + 1];
-                                }
-
-                                bestDist1 = float.PositiveInfinity;
-                                bestDist2 = float.PositiveInfinity;
-                                bestMemberLocal = -1;
-                                var invDenom = 1.0f / (nPts * 2);
-
-                                foreach (var mi in validMembers)
-                                {
-                                    var protoBase = mi * nPts * 2;
-                                    var sumSq = 0.0f;
-                                    for (var k = 0; k < nPts * 2; k++)
-                                    {
-                                        var diff = bank.MemberProtos[protoBase + k] - zPts[k];
-                                        sumSq += diff * diff;
-                                    }
-                                    var rms = MathF.Sqrt(sumSq * invDenom);
-                                    if (rms < bestDist1)
-                                    {
-                                        bestDist2 = bestDist1;
-                                        bestDist1 = rms;
-                                        bestMemberLocal = mi;
-                                    }
-                                    else if (rms < bestDist2)
-                                    {
-                                        bestDist2 = rms;
-                                    }
-                                }
+                                DecodeY24C8Row(
+                                    index.CharY24.AsSpan(globalI * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                                    index.CharC8.AsSpan(globalI * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                                    masked: true,
+                                    dst);
                             }
-                            finally
-                            {
-                                if (rentedZPts is not null)
-                                    ArrayPool<float>.Shared.Return(rentedZPts);
-                            }
-
-                            if (bestMemberLocal < 0 ||
-                                bestDist1 > ChromaMaxRms ||
-                                bestDist1 > ChromaMaxRatio * bestDist2 ||
-                                (bestDist2 - bestDist1) < ChromaMinGap)
-                            {
-                                return FamilyOnly(index, bestIdx, bestScore, familyMargin, "chroma_weak");
-                            }
-
-                            tentativeIdx = bank.MemberCharIndices[bestMemberLocal];
-                            tentativeMode = "chroma_patch";
                         }
 
-                        // Color gain & chroma presence guard
-                        rgbBuf ??= ExtractRgbFloatRegion(frame, rx, ry, rw, rh, bgrOrder);
-                        var (okColor, colorReason) = CheckLowstarColorTrust(rgbBuf, rw, rh, index, tentativeIdx);
-                        if (!okColor)
-                            return FamilyOnly(index, bestIdx, bestScore, familyMargin, colorReason);
+                        // Stage 2: Exact 11-alignment rerank on shortlisted templates
+                        var bestPos = 0;
+                        var bestScore = float.NegativeInfinity;
+                        for (var ci = 0; ci < candCount; ci++)
+                        {
+                            var candVec = candVecs.AsSpan(ci * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
+                            var peak = float.NegativeInfinity;
+                            var bestA = 0;
+                            for (var a = 0; a < 11; a++)
+                            {
+                                var q = feats.AsSpan(a * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
+                                var s = DotSimd(q, candVec);
+                                if (s > peak)
+                                {
+                                    peak = s;
+                                    bestA = a;
+                                }
+                            }
+                            peaks[ci] = peak;
+                            whichAlign[ci] = bestA;
+                            if (peak > bestScore)
+                            {
+                                bestScore = peak;
+                                bestPos = ci;
+                            }
+                        }
 
-                        var finalElem = index.GetCharElement(tentativeIdx);
-                        return new AvatarIdentifyResult(
-                            Matched: true,
-                            CharacterName: index.GetCharName(tentativeIdx),
-                            CharacterId: index.CharIds[tentativeIdx],
-                            Element: string.IsNullOrEmpty(finalElem) ? null : finalElem,
-                            ElementUnknown: false,
-                            MatchMode: tentativeMode,
-                            Score: bestScore,
-                            Margin: familyMargin,
-                            Skin: index.GetCharSkin(tentativeIdx),
-                            Template: index.CharTemplates[tentativeIdx],
-                            IsLowstar: true,
-                            Reason: tentativeMode == "direct" ? "direct" : "patch");
+                        var bestIdx = candList[bestPos];
+                        var bestAlign = whichAlign[bestPos];
+                        var bestGid = (int)groupIds[bestIdx];
+                        var bestFid = familyIds[bestIdx];
+
+                        var rivalFamilyScore = -1.0f;
+                        for (var ci = 0; ci < candCount; ci++)
+                        {
+                            if (familyIds[candList[ci]] != bestFid && peaks[ci] > rivalFamilyScore)
+                                rivalFamilyScore = peaks[ci];
+                        }
+                        var familyMargin = bestScore - rivalFamilyScore;
+
+                        var passStrict = bestScore >= MinScore && familyMargin >= MinMargin;
+                        var passRelaxed = bestScore >= RelaxedMinScore && familyMargin >= RelaxedMinMargin;
+                        if (!(passStrict || passRelaxed))
+                        {
+                            var reason = bestScore >= MinScore ? "coarse_margin" : "coarse_low";
+                            return Rejected(reason, bestScore, familyMargin);
+                        }
+
+                        // High-star fast path: family == card identity, direct match!
+                        if (!index.CharIsLowstar[bestIdx])
+                        {
+                            var elem = index.GetCharElement(bestIdx);
+                            return new AvatarIdentifyResult(
+                                Matched: true,
+                                CharacterName: index.GetCharName(bestIdx),
+                                CharacterId: index.CharIds[bestIdx],
+                                Element: string.IsNullOrEmpty(elem) ? null : elem,
+                                ElementUnknown: false,
+                                MatchMode: "direct",
+                                Score: bestScore,
+                                Margin: familyMargin,
+                                Skin: index.GetCharSkin(bestIdx),
+                                Template: index.CharTemplates[bestIdx],
+                                IsLowstar: false,
+                                Reason: "direct");
+                        }
+
+                        // Low-star mob: family is confirmed; disambiguate element & validate color trust
+                        var bestIdKey = identityIds[bestIdx];
+                        var rivalIdScore = -1.0f;
+                        for (var ci = 0; ci < candCount; ci++)
+                        {
+                            if (identityIds[candList[ci]] != bestIdKey && peaks[ci] > rivalIdScore)
+                                rivalIdScore = peaks[ci];
+                        }
+                        var idMargin = bestScore - rivalIdScore;
+
+                        int tentativeIdx;
+                        string tentativeMode;
+                        var rgbLen = checked(rw * rh * 3);
+                        float[]? rgbBuf = null;
+
+                        try
+                        {
+                            if (idMargin >= MinMargin)
+                            {
+                                tentativeIdx = bestIdx;
+                                tentativeMode = "direct";
+                            }
+                            else
+                            {
+                                // Check cross-skin conflict outside best_gid without heap-allocating a HashSet
+                                var s0 = gmOffsets[bestGid];
+                                var s1 = gmOffsets[bestGid + 1];
+
+                                for (var ci = 0; ci < candCount; ci++)
+                                {
+                                    var j = candList[ci];
+                                    if (groupIds[j] != bestGid &&
+                                        identityIds[j] != bestIdKey &&
+                                        (bestScore - peaks[ci]) < MinMargin &&
+                                        !GroupContainsIdentity(gmIndices, s0, s1, identityIds, excludedMask, identityIds[j]))
+                                    {
+                                        return FamilyOnly(index, bestIdx, bestScore, familyMargin, "skin_conflict");
+                                    }
+                                }
+
+                                // Stage 3: Local chroma patch RMS disambiguation (89 low-star banks)
+                                if (!index.BankByGroup.TryGetValue(bestGid, out var bank))
+                                    return FamilyOnly(index, bestIdx, bestScore, familyMargin, "no_bank");
+
+                                int[]? rentedValidMembers = null;
+                                Span<int> validMembers = bank.MemberCount <= 64
+                                    ? stackalloc int[bank.MemberCount]
+                                    : (rentedValidMembers = ArrayPool<int>.Shared.Rent(bank.MemberCount)).AsSpan(0, bank.MemberCount);
+                                try
+                                {
+                                    var validMemberCount = 0;
+                                    for (var mi = 0; mi < bank.MemberCount; mi++)
+                                    {
+                                        var charIdx = bank.MemberCharIndices[mi];
+                                        if (excludedMask is null || !excludedMask[charIdx])
+                                            validMembers[validMemberCount++] = mi;
+                                    }
+                                    if (validMemberCount < 2)
+                                        return FamilyOnly(index, bestIdx, bestScore, familyMargin, "no_bank");
+
+                                    rgbBuf = ArrayPool<float>.Shared.Rent(rgbLen);
+                                    FillRgbFloatRegion(frame, rx, ry, rw, rh, bgrOrder, rgbBuf.AsSpan(0, rgbLen));
+                                    var (alignedRgb, alignedW, alignedH, rentedAligned) = ApplyAlignmentRgbPooled(rgbBuf, rw, rh, bestAlign);
+                                    Span<float> c16 = stackalloc float[16 * 16 * 2];
+                                    try
+                                    {
+                                        ExtractChroma16Rgb(alignedRgb.AsSpan(0, checked(alignedW * alignedH * 3)), alignedW, alignedH, c16);
+                                    }
+                                    finally
+                                    {
+                                        if (rentedAligned is not null)
+                                            ArrayPool<float>.Shared.Return(rentedAligned);
+                                    }
+
+                                    var nPts = bank.PointCount;
+                                    if (nPts <= 0)
+                                        return FamilyOnly(index, bestIdx, bestScore, familyMargin, "no_bank");
+
+                                    float[]? rentedZPts = null;
+                                    Span<float> zPts = nPts <= MaxStackChromaPoints
+                                        ? stackalloc float[nPts * 2]
+                                        : (rentedZPts = ArrayPool<float>.Shared.Rent(checked(nPts * 2))).AsSpan(0, nPts * 2);
+                                    int bestMemberLocal;
+                                    float bestDist1;
+                                    float bestDist2;
+                                    try
+                                    {
+                                        for (var p = 0; p < nPts; p++)
+                                        {
+                                            var idx16 = (bank.Ys[p] * 16 + bank.Xs[p]) * 2;
+                                            zPts[p * 2] = c16[idx16];
+                                            zPts[p * 2 + 1] = c16[idx16 + 1];
+                                        }
+
+                                        bestDist1 = float.PositiveInfinity;
+                                        bestDist2 = float.PositiveInfinity;
+                                        bestMemberLocal = -1;
+                                        var invDenom = 1.0f / (nPts * 2);
+
+                                        for (var vi = 0; vi < validMemberCount; vi++)
+                                        {
+                                            var mi = validMembers[vi];
+                                            var protoBase = mi * nPts * 2;
+                                            var sumSq = 0.0f;
+                                            for (var k = 0; k < nPts * 2; k++)
+                                            {
+                                                var diff = bank.MemberProtos[protoBase + k] - zPts[k];
+                                                sumSq += diff * diff;
+                                            }
+                                            var rms = MathF.Sqrt(sumSq * invDenom);
+                                            if (rms < bestDist1)
+                                            {
+                                                bestDist2 = bestDist1;
+                                                bestDist1 = rms;
+                                                bestMemberLocal = mi;
+                                            }
+                                            else if (rms < bestDist2)
+                                            {
+                                                bestDist2 = rms;
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (rentedZPts is not null)
+                                            ArrayPool<float>.Shared.Return(rentedZPts);
+                                    }
+
+                                    if (bestMemberLocal < 0 ||
+                                        bestDist1 > ChromaMaxRms ||
+                                        bestDist1 > ChromaMaxRatio * bestDist2 ||
+                                        (bestDist2 - bestDist1) < ChromaMinGap)
+                                    {
+                                        return FamilyOnly(index, bestIdx, bestScore, familyMargin, "chroma_weak");
+                                    }
+
+                                    tentativeIdx = bank.MemberCharIndices[bestMemberLocal];
+                                    tentativeMode = "chroma_patch";
+                                }
+                                finally
+                                {
+                                    if (rentedValidMembers is not null)
+                                        ArrayPool<int>.Shared.Return(rentedValidMembers);
+                                }
+                            }
+
+                            // Color gain & chroma presence guard
+                            if (rgbBuf is null)
+                            {
+                                rgbBuf = ArrayPool<float>.Shared.Rent(rgbLen);
+                                FillRgbFloatRegion(frame, rx, ry, rw, rh, bgrOrder, rgbBuf.AsSpan(0, rgbLen));
+                            }
+                            var (okColor, colorReason) = CheckLowstarColorTrust(rgbBuf.AsSpan(0, rgbLen), rw, rh, index, tentativeIdx);
+                            if (!okColor)
+                                return FamilyOnly(index, bestIdx, bestScore, familyMargin, colorReason);
+
+                            var finalElem = index.GetCharElement(tentativeIdx);
+                            return new AvatarIdentifyResult(
+                                Matched: true,
+                                CharacterName: index.GetCharName(tentativeIdx),
+                                CharacterId: index.CharIds[tentativeIdx],
+                                Element: string.IsNullOrEmpty(finalElem) ? null : finalElem,
+                                ElementUnknown: false,
+                                MatchMode: tentativeMode,
+                                Score: bestScore,
+                                Margin: familyMargin,
+                                Skin: index.GetCharSkin(tentativeIdx),
+                                Template: index.CharTemplates[tentativeIdx],
+                                IsLowstar: true,
+                                Reason: tentativeMode == "direct" ? "direct" : "patch");
+                        }
+                        finally
+                        {
+                            if (rgbBuf is not null)
+                                ArrayPool<float>.Shared.Return(rgbBuf);
+                        }
                     }
                     finally
                     {
-                        // rgbBuf is small (~30KB), GC-managed.
+                        ArrayPool<float>.Shared.Return(candVecs);
+                        ArrayPool<float>.Shared.Return(peaks);
+                        ArrayPool<int>.Shared.Return(whichAlign);
                     }
                 }
                 finally
                 {
-                    ArrayPool<float>.Shared.Return(candVecs);
-                    ArrayPool<float>.Shared.Return(peaks);
-                    ArrayPool<int>.Shared.Return(whichAlign);
+                    ArrayPool<int>.Shared.Return(candList);
                 }
             }
             finally
@@ -1123,17 +1151,28 @@ public static class AvatarIdentifierV2
         ReadOnlySpan<float> qVec,
         float[] outScores)
     {
-        Span<float> qProj = svdDim <= 128 ? stackalloc float[svdDim] : new float[svdDim];
-        for (var k = 0; k < svdDim; k++)
-            qProj[k] = DotSimd(qVec, svdBasisT.AsSpan(k * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim));
+        float[]? rentedQProj = null;
+        Span<float> qProj = svdDim <= 128
+            ? stackalloc float[svdDim]
+            : (rentedQProj = ArrayPool<float>.Shared.Rent(svdDim)).AsSpan(0, svdDim);
+        try
+        {
+            for (var k = 0; k < svdDim; k++)
+                qProj[k] = DotSimd(qVec, svdBasisT.AsSpan(k * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim));
 
-        var projSpan = projScaled.AsSpan();
-        for (var r = 0; r < rowCount; r++)
-            outScores[r] = DotSimd(projSpan.Slice(r * svdDim, svdDim), qProj);
+            var projSpan = projScaled.AsSpan();
+            for (var r = 0; r < rowCount; r++)
+                outScores[r] = DotSimd(projSpan.Slice(r * svdDim, svdDim), qProj);
+        }
+        finally
+        {
+            if (rentedQProj is not null)
+                ArrayPool<float>.Shared.Return(rentedQProj);
+        }
     }
 
     private static (bool Ok, string Reason) CheckLowstarColorTrust(
-        float[] rgb,
+        ReadOnlySpan<float> rgb,
         int width,
         int height,
         AvatarIndexV2 index,
@@ -1181,9 +1220,8 @@ public static class AvatarIdentifierV2
         return (true, "ok");
     }
 
-    private static float[] ExtractRgbFloatRegion(MaaBgrFrame frame, int rx, int ry, int rw, int rh, bool bgrOrder)
+    private static void FillRgbFloatRegion(MaaBgrFrame frame, int rx, int ry, int rw, int rh, bool bgrOrder, Span<float> rgb)
     {
-        var rgb = new float[checked(rw * rh * 3)];
         var src = frame.Data;
         var stride = frame.Stride;
         var ch = frame.Channels;
@@ -1213,20 +1251,18 @@ public static class AvatarIdentifierV2
                 }
             }
         }
-
-        return rgb;
     }
 
-    private static (float[] Rgb, int Width, int Height) ApplyAlignmentRgb(float[] rgb, int w, int h, int alignIdx)
+    private static (float[] Rgb, int Width, int Height, float[]? RentedAligned) ApplyAlignmentRgbPooled(float[] rgb, int w, int h, int alignIdx)
     {
         if (alignIdx == 4)
-            return (rgb, w, h);
+            return (rgb, w, h, null);
 
         if (alignIdx >= 0 && alignIdx < 9)
         {
             var dx = (alignIdx / 3 - 1) * 2;
             var dy = (alignIdx % 3 - 1) * 2;
-            var shifted = new float[checked(w * h * 3)];
+            var shifted = ArrayPool<float>.Shared.Rent(checked(w * h * 3));
             for (var y = 0; y < h; y++)
             {
                 var sy = Math.Clamp(y - dy, 0, h - 1);
@@ -1240,7 +1276,7 @@ public static class AvatarIdentifierV2
                     shifted[dstIdx + 2] = rgb[srcIdx + 2];
                 }
             }
-            return (shifted, w, h);
+            return (shifted, w, h, shifted);
         }
 
         var px = Math.Max(1, (int)Math.Round(w * 0.025));
@@ -1251,17 +1287,17 @@ public static class AvatarIdentifierV2
             {
                 var nw = w - 2 * px;
                 var nh = h - 2 * py;
-                var cropped = new float[checked(nw * nh * 3)];
+                var cropped = ArrayPool<float>.Shared.Rent(checked(nw * nh * 3));
                 for (var y = 0; y < nh; y++)
                     Array.Copy(rgb, ((y + py) * w + px) * 3, cropped, y * nw * 3, nw * 3);
-                return (cropped, nw, nh);
+                return (cropped, nw, nh, cropped);
             }
-            return (rgb, w, h);
+            return (rgb, w, h, null);
         }
 
         var ow = w + 2 * px;
         var oh = h + 2 * py;
-        var padded = new float[checked(ow * oh * 3)];
+        var padded = ArrayPool<float>.Shared.Rent(checked(ow * oh * 3));
         for (var y = 0; y < oh; y++)
         {
             var sy = Math.Clamp(y - py, 0, h - 1);
@@ -1275,10 +1311,10 @@ public static class AvatarIdentifierV2
                 padded[dstIdx + 2] = rgb[srcIdx + 2];
             }
         }
-        return (padded, ow, oh);
+        return (padded, ow, oh, padded);
     }
 
-    private static void ExtractChroma16Rgb(float[] rgb, int w, int h, Span<float> dst16x16x2)
+    private static void ExtractChroma16Rgb(ReadOnlySpan<float> rgb, int w, int h, Span<float> dst16x16x2)
     {
         var planeSize = checked(w * h);
         var buf = ArrayPool<float>.Shared.Rent(planeSize * 3);
@@ -1511,41 +1547,51 @@ public static class AvatarIdentifierV2
         var starts = new int[dstLen];
         var ends = new int[dstLen];
         var compact = new List<float>(dstLen * Math.Max(2, (int)MathF.Ceiling(2.0f * support) + 1));
-        var rowBuf = srcLen <= 256 ? stackalloc float[srcLen] : new float[srcLen];
-
-        for (var d = 0; d < dstLen; d++)
+        float[]? rentedRowBuf = null;
+        Span<float> rowBuf = srcLen <= 256
+            ? stackalloc float[srcLen]
+            : (rentedRowBuf = ArrayPool<float>.Shared.Rent(srcLen)).AsSpan(0, srcLen);
+        try
         {
-            var center = (d + 0.5f) * scale;
-            var sum = 0.0f;
-            var first = srcLen;
-            var last = 0;
-            for (var s = 0; s < srcLen; s++)
+            for (var d = 0; d < dstLen; d++)
             {
-                var dist = MathF.Abs((s + 0.5f) - center) / support;
-                var val = MathF.Max(0.0f, 1.0f - dist);
-                rowBuf[s] = val;
-                if (val > 0.0f)
+                var center = (d + 0.5f) * scale;
+                var sum = 0.0f;
+                var first = srcLen;
+                var last = 0;
+                for (var s = 0; s < srcLen; s++)
                 {
-                    if (s < first) first = s;
-                    last = s + 1;
+                    var dist = MathF.Abs((s + 0.5f) - center) / support;
+                    var val = MathF.Max(0.0f, 1.0f - dist);
+                    rowBuf[s] = val;
+                    if (val > 0.0f)
+                    {
+                        if (s < first) first = s;
+                        last = s + 1;
+                    }
+                    sum += val;
                 }
-                sum += val;
-            }
 
-            rowOffsets[d] = compact.Count;
-            if (first < last)
-            {
-                var inv = 1.0f / MathF.Max(sum, 1e-8f);
-                starts[d] = first;
-                ends[d] = last;
-                for (var s = first; s < last; s++)
-                    compact.Add(rowBuf[s] * inv);
+                rowOffsets[d] = compact.Count;
+                if (first < last)
+                {
+                    var inv = 1.0f / MathF.Max(sum, 1e-8f);
+                    starts[d] = first;
+                    ends[d] = last;
+                    for (var s = first; s < last; s++)
+                        compact.Add(rowBuf[s] * inv);
+                }
+                else
+                {
+                    starts[d] = 0;
+                    ends[d] = 0;
+                }
             }
-            else
-            {
-                starts[d] = 0;
-                ends[d] = 0;
-            }
+        }
+        finally
+        {
+            if (rentedRowBuf is not null)
+                ArrayPool<float>.Shared.Return(rentedRowBuf);
         }
 
         return new BilinearKernel(srcLen, dstLen, compact.ToArray(), rowOffsets, starts, ends);
@@ -1880,6 +1926,23 @@ public static class AvatarIdentifierV2
             }
         }
         return bestIdx;
+    }
+
+    private static bool GroupContainsIdentity(
+        int[] gmIndices,
+        int s0,
+        int s1,
+        short[] identityIds,
+        bool[]? excludedMask,
+        short targetIdentity)
+    {
+        for (var p = s0; p < s1; p++)
+        {
+            var m = gmIndices[p];
+            if ((excludedMask is null || !excludedMask[m]) && identityIds[m] == targetIdentity)
+                return true;
+        }
+        return false;
     }
 
     private static bool Contains(ReadOnlySpan<int> span, int value)

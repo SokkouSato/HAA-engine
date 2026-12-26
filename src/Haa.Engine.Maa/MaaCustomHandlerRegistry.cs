@@ -685,6 +685,7 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
         var nodeName = "";
         var recoName = "";
         string? sessionKey = null;
+        PooledBufferLease frameLease = default;
 
         try
         {
@@ -707,9 +708,15 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
             }
             var recoParam = customRecoParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customRecoParamUtf8) ?? "" : "";
 
-            var frame = slot.ImageCopyFunc is not null
-                ? slot.ImageCopyFunc(imageBufferHandle)
-                : NativeMaaActionContext.CopyImageBuffer(imageBufferHandle);
+            MaaBgrFrame? frame;
+            if (slot.ImageCopyFunc is not null)
+            {
+                frame = slot.ImageCopyFunc(imageBufferHandle);
+            }
+            else if (!NativeMaaActionContext.TryCopyImageBufferPooled(imageBufferHandle, out frame, out frameLease))
+            {
+                frame = null;
+            }
             if (frame is null)
                 return 0;
 
@@ -750,6 +757,10 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
                     Exception: ex));
             // Never let managed exceptions cross unmanaged C-ABI boundary.
             return 0;
+        }
+        finally
+        {
+            frameLease.Dispose();
         }
     }
 }

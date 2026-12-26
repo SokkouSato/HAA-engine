@@ -224,6 +224,7 @@ public static class Program
             ("Wave2A: Wave2NativeAgentModule registered in NativeAgentCatalog.Default (auto/wave1/wave2)", Wave2ActionTests.TestWave2ModuleRegistrationAndCatalogAsync),
             ("Wave2B: AvatarIndexV2 missing/corrupt/pickle/truncated fail-closed NPY/NPZ loader", VisionAndRecognizerTests.TestAvatarIndexV2ErrorHandlingAsync),
             ("Wave2B: AvatarIdentifierV2 synthetic Y24C8/11-variants/chroma-bank/color-trust/AR parity", VisionAndRecognizerTests.TestAvatarIdentifierV2SyntheticParityAsync),
+            ("Wave2B: AvatarIdentifierV2 zero-LOH steady-state GC allocation regression (720p crops & low-star chroma)", VisionAndRecognizerTests.TestAvatarIdentifierV2AllocationRegressionAsync),
             ("Wave2B: AvatarIdentifierV2 real-index 4,091-char parity and latency benchmark", VisionAndRecognizerTests.TestAvatarIdentifierV2RealIndexAndBenchmarkAsync),
             ("Wave2B: TraverseMatchRecognizer early-stop, dominance, portrait verification, and jpg fallback", VisionAndRecognizerTests.TestTraverseMatchRecognizerUnitAsync),
             ("Wave2B: GroupAvatarInfoRecognizer AvatarIdentifierV2 fast path, fallback, fuzzy OCR, and seed stats", VisionAndRecognizerTests.TestGroupAvatarInfoRecognizerUnitAsync),

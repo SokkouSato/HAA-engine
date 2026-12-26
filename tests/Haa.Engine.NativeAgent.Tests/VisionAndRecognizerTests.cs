@@ -390,6 +390,94 @@ internal static class VisionAndRecognizerTests
         return Task.CompletedTask;
     }
 
+    public static Task TestAvatarIdentifierV2AllocationRegressionAsync()
+    {
+        var (index, kyoumaFrame, _, mobFireFrame, _, arAlphaFrame) = BuildSyntheticIndexAndFrames();
+
+        // Embed 104x124 crops into a full 1280x720 BGR24 support-screen frame to exercise real 720p stride slicing
+        static MaaBgrFrame EmbedInto720p(MaaBgrFrame patch, int rx, int ry, int rw, int rh)
+        {
+            var buf = new byte[1280 * 720 * 3];
+            for (var dy = 0; dy < rh; dy++)
+            {
+                var sy = Math.Clamp(dy * patch.Height / rh, 0, patch.Height - 1);
+                for (var dx = 0; dx < rw; dx++)
+                {
+                    var sx = Math.Clamp(dx * patch.Width / rw, 0, patch.Width - 1);
+                    var dstOff = ((ry + dy) * 1280 + (rx + dx)) * 3;
+                    var srcOff = (sy * patch.Width + sx) * 3;
+                    buf[dstOff] = patch.Data[srcOff];
+                    buf[dstOff + 1] = patch.Data[srcOff + 1];
+                    buf[dstOff + 2] = patch.Data[srcOff + 2];
+                }
+            }
+            return new MaaBgrFrame(buf, 1280, 720, 3);
+        }
+
+        var avRoi = new MaaRect(488, 178, 104, 124);
+        var arRoi = new MaaRect(611, 178, 104, 124);
+        var highStar720p = EmbedInto720p(kyoumaFrame, avRoi.X, avRoi.Y, avRoi.Width, avRoi.Height);
+        // Shift mobFireFrame by (2, -2) so Stage 3 chroma bank exercises BOTH ExtractRgbFloatRegion AND ApplyAlignmentRgbPooled!
+        var shiftedMob720p = EmbedInto720p(ShiftFrame(mobFireFrame, dx: 2, dy: -2), avRoi.X, avRoi.Y, avRoi.Width, avRoi.Height);
+        var ar720p = EmbedInto720p(arAlphaFrame, arRoi.X, arRoi.Y, arRoi.Width, arRoi.Height);
+
+        // Warm up ArrayPool buckets & BilinearKernelCache
+        for (var w = 0; w < 3; w++)
+        {
+            var r1 = AvatarIdentifierV2.IdentifyAvatarRegion(highStar720p, avRoi, index);
+            Assert.True(r1.Matched && r1.CharacterName == "kyouma", $"Warmup high-star failed: {r1.Reason}");
+            var r2 = AvatarIdentifierV2.IdentifyAvatarRegion(shiftedMob720p, avRoi, index);
+            Assert.True(r2.Matched && r2.CharacterName == "agent" && r2.Element == "fire", $"Warmup low-star failed: {r2.Reason} elem={r2.Element}");
+            var r3 = AvatarIdentifierV2.IdentifyArRegion(ar720p, arRoi, index);
+            Assert.True(r3.Matched && r3.ArKey == "ar_alpha", $"Warmup AR failed: {r3.ArKey} score={r3.Score}");
+            _ = Haa.Engine.NativeAgent.Actions.SelectSupportAction.IsEmptyArSlot(ar720p, 178, 302);
+        }
+
+        const int iterations = 20;
+
+        var highStart = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < iterations; i++)
+        {
+            var hit = AvatarIdentifierV2.IdentifyAvatarRegion(highStar720p, avRoi, index);
+            Assert.True(hit.Matched);
+        }
+        var highBytesPerCall = (GC.GetAllocatedBytesForCurrentThread() - highStart) / (double)iterations;
+        Assert.True(highBytesPerCall < 2048, $"Expected high-star IdentifyAvatarRegion < 2048 B/call, got {highBytesPerCall:F1} B/call.");
+
+        var lowStart = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < iterations; i++)
+        {
+            var hit = AvatarIdentifierV2.IdentifyAvatarRegion(shiftedMob720p, avRoi, index);
+            Assert.True(hit.Matched && hit.Element == "fire");
+        }
+        var lowBytesPerCall = (GC.GetAllocatedBytesForCurrentThread() - lowStart) / (double)iterations;
+        // Prior to pooling, 104x124 low-star chroma + alignment allocated ~310 KiB LOH per call!
+        Assert.True(lowBytesPerCall < 2048, $"Expected low-star Stage 3 IdentifyAvatarRegion < 2048 B/call, got {lowBytesPerCall:F1} B/call.");
+
+        var arStart = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < iterations; i++)
+        {
+            var hit = AvatarIdentifierV2.IdentifyArRegion(ar720p, arRoi, index);
+            Assert.True(hit.Matched);
+        }
+        var arBytesPerCall = (GC.GetAllocatedBytesForCurrentThread() - arStart) / (double)iterations;
+        Assert.True(arBytesPerCall < 2048, $"Expected IdentifyArRegion < 2048 B/call, got {arBytesPerCall:F1} B/call.");
+
+        var emptySlotStart = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < iterations; i++)
+        {
+            Assert.False(Haa.Engine.NativeAgent.Actions.SelectSupportAction.IsEmptyArSlot(ar720p, 178, 302));
+        }
+        var emptySlotBytesPerCall = (GC.GetAllocatedBytesForCurrentThread() - emptySlotStart) / (double)iterations;
+        Assert.True(emptySlotBytesPerCall < 256, $"Expected IsEmptyArSlot < 256 B/call, got {emptySlotBytesPerCall:F1} B/call.");
+
+        Console.WriteLine(
+            $"  [PERF] Vision 720p 104x124 hot-path allocs: high_star={highBytesPerCall:F1} B/call, " +
+            $"low_star_stage3={lowBytesPerCall:F1} B/call, ar={arBytesPerCall:F1} B/call, empty_ar_slot={emptySlotBytesPerCall:F1} B/call");
+
+        return Task.CompletedTask;
+    }
+
     public static Task TestAvatarIdentifierV2RealIndexAndBenchmarkAsync()
     {
         // Unconditional CI parity against committed compact mini-NPZ fixture (< 200 KiB)

@@ -190,8 +190,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         double sum = 0.0;
         double sumSq = 0.0;
         var count = 0;
-        var pixCount = (y1 - y0) * (706 - 620);
-        var chromas = new int[pixCount];
+        Span<int> chromaHist = stackalloc int[256];
         var pIdx = 0;
         double chromaSum = 0.0;
         double chromaSumSq = 0.0;
@@ -212,7 +211,8 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 var mx = Math.Max(b, Math.Max(g, r));
                 var mn = Math.Min(b, Math.Min(g, r));
                 var c = mx - mn;
-                chromas[pIdx++] = c;
+                chromaHist[c]++;
+                pIdx++;
                 chromaSum += c;
                 chromaSumSq += c * c;
             }
@@ -226,8 +226,18 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         if (std < 18.0)
             return true;
 
-        Array.Sort(chromas, 0, pIdx);
-        var p90 = chromas[Math.Min(pIdx - 1, (int)(0.9 * (pIdx - 1)))];
+        var targetRank = Math.Min(pIdx - 1, (int)(0.9 * (pIdx - 1)));
+        var seen = 0;
+        var p90 = 255;
+        for (var v = 0; v < 256; v++)
+        {
+            seen += chromaHist[v];
+            if (seen > targetRank)
+            {
+                p90 = v;
+                break;
+            }
+        }
         if (p90 < 12)
             return true;
 
