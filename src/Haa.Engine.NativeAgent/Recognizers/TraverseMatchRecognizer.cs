@@ -151,9 +151,9 @@ public sealed class TraverseMetadataCatalog
         new Dictionary<string, string>(StringComparer.Ordinal),
         new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal));
 
-    public static TraverseMetadataCatalog LoadFromWorkspace(string? workspaceRoot)
+    public static TraverseMetadataCatalog LoadFromWorkspace(string? workspaceRoot, string? assetsDirectory = null)
     {
-        var indexDir = ResolveIndexDirectory(workspaceRoot);
+        var indexDir = ResolveIndexDirectory(workspaceRoot, assetsDirectory);
         if (indexDir is null)
             return Empty;
 
@@ -164,32 +164,8 @@ public sealed class TraverseMetadataCatalog
         return new TraverseMetadataCatalog(chars, lowstar, arPaths, arEntries, charEntries, lowstarEntries, uiMeta);
     }
 
-    public static string? ResolveIndexDirectory(string? workspaceRoot)
-    {
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(workspaceRoot))
-        {
-            candidates.Add(Path.Combine(workspaceRoot, "assets", "index"));
-            candidates.Add(Path.Combine(workspaceRoot, "resource", "index"));
-            candidates.Add(Path.Combine(workspaceRoot, "index"));
-        }
-
-        var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
-        if (!string.IsNullOrWhiteSpace(legacyRepo))
-            candidates.Add(Path.Combine(legacyRepo, "assets", "index"));
-
-        foreach (var dir in candidates)
-        {
-            if (Directory.Exists(dir) &&
-                (File.Exists(Path.Combine(dir, "characters.json")) ||
-                 File.Exists(Path.Combine(dir, "ar.json")) ||
-                 File.Exists(Path.Combine(dir, "ui.json"))))
-            {
-                return Path.GetFullPath(dir);
-            }
-        }
-        return null;
-    }
+    public static string? ResolveIndexDirectory(string? workspaceRoot, string? assetsDirectory = null)
+        => new NativeAssetLocator(workspaceRoot, assetsDirectory).ResolveTraverseIndexDirectory();
 
     private static (
         Dictionary<string, IReadOnlyDictionary<string, string>> Paths,
@@ -444,6 +420,7 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
     ];
 
     private readonly string _workspaceRoot;
+    private readonly NativeAssetLocator _assetLocator;
     private readonly string? _explicitImageBaseDir;
     private readonly Lazy<TraverseMetadataCatalog> _metadata;
     private readonly Lazy<AvatarIndexV2?> _avatarIndex;
@@ -465,20 +442,22 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
         string? imageBaseDir = null,
         Func<string, IReadOnlyList<string>>? templateEnumerator = null,
         Func<string, bool>? pathExistsOverride = null,
-        Func<TraverseMetadataCatalog>? metadataProvider = null)
+        Func<TraverseMetadataCatalog>? metadataProvider = null,
+        string? assetsDirectory = null)
     {
         _workspaceRoot = workspaceRoot ?? "";
+        _assetLocator = new NativeAssetLocator(_workspaceRoot, assetsDirectory);
         _explicitImageBaseDir = imageBaseDir;
         _metadata = metadata is not null
             ? new Lazy<TraverseMetadataCatalog>(metadata)
             : metadataProvider is not null
                 ? new Lazy<TraverseMetadataCatalog>(metadataProvider)
-                : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(_workspaceRoot));
+                : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(_workspaceRoot, _assetLocator.AssetsDirectory));
         _avatarIndex = avatarIndexProvider is not null
             ? new Lazy<AvatarIndexV2?>(avatarIndexProvider)
             : new Lazy<AvatarIndexV2?>(() =>
             {
-                var path = AvatarIndexV2.ResolveIndexPath(_workspaceRoot);
+                var path = _assetLocator.ResolveAvatarIndexPath();
                 return path is not null ? AvatarIndexV2.TryLoad(path, out _) : null;
             });
         _templateEnumerator = templateEnumerator;
@@ -749,28 +728,14 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
             return _resolvedImageBaseDir;
         }
 
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(_workspaceRoot))
+        var resolved = _assetLocator.ResolveTraverseImageDirectory();
+        if (resolved is not null)
         {
-            candidates.Add(Path.Combine(_workspaceRoot, "resource", "base", "image"));
-            candidates.Add(Path.Combine(_workspaceRoot, "assets", "resource", "base", "image"));
-            candidates.Add(Path.Combine(_workspaceRoot, "resource", "image"));
-            candidates.Add(Path.Combine(_workspaceRoot, "assets", "resource", "image"));
+            _resolvedImageBaseDir = resolved;
+            return _resolvedImageBaseDir;
         }
 
-        var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
-        if (!string.IsNullOrWhiteSpace(legacyRepo))
-            candidates.Add(Path.Combine(legacyRepo, "assets", "resource", "base", "image"));
-
-        foreach (var c in candidates)
-        {
-            if (Directory.Exists(c))
-            {
-                _resolvedImageBaseDir = Path.GetFullPath(c);
-                return _resolvedImageBaseDir;
-            }
-        }
-
+        var candidates = _assetLocator.GetTraverseImageDirectoryCandidates();
         _resolvedImageBaseDir = candidates.Count > 0 ? candidates[0] : "";
         return _resolvedImageBaseDir;
     }

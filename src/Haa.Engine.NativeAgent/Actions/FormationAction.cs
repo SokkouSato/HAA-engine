@@ -88,8 +88,9 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
     private static readonly int[] FastWaitScheduleMs = [350];
 
     private readonly string _workspaceRoot;
+    private readonly string? _assetsDirectory;
     private readonly NativeSessionStore _sessions;
-    private readonly ITinyOcrEngine? _tinyOcr;
+    private readonly Func<ITinyOcrEngine?>? _tinyOcrProvider;
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Func<AvatarIndexV2?> _avatarIndexProvider;
     private readonly Func<TraverseMetadataCatalog> _metadataProvider;
@@ -102,11 +103,14 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         NativeTimeoutGuard? timeoutGuard = null,
         Func<AvatarIndexV2?>? avatarIndexProvider = null,
         Func<TraverseMetadataCatalog>? metadataProvider = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        string? assetsDirectory = null,
+        Func<ITinyOcrEngine?>? tinyOcrProvider = null)
     {
         _workspaceRoot = workspaceRoot ?? "";
+        _assetsDirectory = assetsDirectory;
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
-        _tinyOcr = tinyOcr;
+        _tinyOcrProvider = tinyOcrProvider ?? (tinyOcr is not null ? () => tinyOcr : null);
         _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard();
         _avatarIndexProvider = avatarIndexProvider ?? (() => null);
         _metadataProvider = metadataProvider ?? (() => TraverseMetadataCatalog.Empty);
@@ -493,7 +497,7 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
             return true;
         }
 
-        var rawData = AutoCombatAction.FindCombatConfig(_workspaceRoot, targetName);
+        var rawData = AutoCombatAction.FindCombatConfig(_workspaceRoot, targetName, _assetsDirectory);
         if (rawData is null)
         {
             _log?.Invoke($"[Formation] combat config not found: {targetName}");
@@ -1037,28 +1041,31 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
     private MaaRect? FindActiveModalRowBox(IMaaActionContext context, MaaBgrFrame image, string lang)
     {
         if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) &&
-            _tinyOcr is not null && _tinyOcr.IsAvailable &&
             image.IsStandard720pBgr && IsRealNonBlankImage(image))
         {
-            try
+            var tinyOcr = _tinyOcrProvider?.Invoke();
+            if (tinyOcr is { IsAvailable: true })
             {
-                var crops = new TinyOcrCrop[TeamModalRowBtnRois.Length];
-                for (var i = 0; i < TeamModalRowBtnRois.Length; i++)
-                    crops[i] = TinyOcrBridge.SliceFrameRoi(image, TeamModalRowBtnRois[i]);
-                var results = _tinyOcr.RecognizeBatchBgr(crops, targetWidth: 160, digitOnly: false);
-                var count = Math.Min(TeamModalRowBtnRois.Length, results.Count);
-                for (var i = 0; i < count; i++)
+                try
                 {
-                    if (results[i].Confidence >= 0.70f &&
-                        (results[i].Text ?? "").Contains("选择中", StringComparison.Ordinal))
+                    var crops = new TinyOcrCrop[TeamModalRowBtnRois.Length];
+                    for (var i = 0; i < TeamModalRowBtnRois.Length; i++)
+                        crops[i] = TinyOcrBridge.SliceFrameRoi(image, TeamModalRowBtnRois[i]);
+                    var results = tinyOcr.RecognizeBatchBgr(crops, targetWidth: 160, digitOnly: false);
+                    var count = Math.Min(TeamModalRowBtnRois.Length, results.Count);
+                    for (var i = 0; i < count; i++)
                     {
-                        return TeamModalRowBtnRois[i];
+                        if (results[i].Confidence >= 0.70f &&
+                            (results[i].Text ?? "").Contains("选择中", StringComparison.Ordinal))
+                        {
+                            return TeamModalRowBtnRois[i];
+                        }
                     }
                 }
-            }
-            catch
-            {
-                // Fall back to narrow UtilsOCR.
+                catch
+                {
+                    // Fall back to narrow UtilsOCR.
+                }
             }
         }
 
@@ -1229,9 +1236,12 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
             if (frame is null)
                 return null;
 
-            var tinyCost = TryReadTeamCostTiny(frame, _tinyOcr);
-            if (tinyCost.HasValue)
-                return tinyCost;
+            if (frame.IsStandard720pBgr)
+            {
+                var tinyCost = TryReadTeamCostTiny(frame, _tinyOcrProvider?.Invoke());
+                if (tinyCost.HasValue)
+                    return tinyCost;
+            }
 
             var res = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(TeamCostRoi, [""]));
             if (res is not null)

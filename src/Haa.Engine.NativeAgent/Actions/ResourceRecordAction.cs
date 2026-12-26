@@ -36,7 +36,7 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
     public string Name => HandlerName;
 
     private readonly AtomicStateStore _stateStore;
-    private readonly ITinyOcrEngine? _tinyOcr;
+    private readonly Func<ITinyOcrEngine?>? _tinyOcrProvider;
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Func<DateTimeOffset> _clock;
     private readonly NativeSessionStore? _sessions;
@@ -46,10 +46,11 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
         ITinyOcrEngine? tinyOcr = null,
         NativeTimeoutGuard? timeoutGuard = null,
         Func<DateTimeOffset>? clock = null,
-        NativeSessionStore? sessions = null)
+        NativeSessionStore? sessions = null,
+        Func<ITinyOcrEngine?>? tinyOcrProvider = null)
     {
         _stateStore = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
-        _tinyOcr = tinyOcr;
+        _tinyOcrProvider = tinyOcrProvider ?? (tinyOcr is not null ? () => tinyOcr : null);
         _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _sessions = sessions;
@@ -81,17 +82,21 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
             if (metric is "Stone" or "RF" or "AP" or "Coin" or "Batch" or "All")
             {
                 var cachedFrame = context.GetCachedImage();
-                if (cachedFrame is not null && cachedFrame.IsStandard720pBgr && _tinyOcr is { IsAvailable: true })
+                if (cachedFrame is not null && cachedFrame.IsStandard720pBgr)
                 {
-                    var parsed = ReadHomepageWithTinyOcr(cachedFrame, _tinyOcr, HomepageMinConfidence);
-                    if (parsed.Stone.HasValue) { stone = parsed.Stone; tinyHits.Add("Stone"); }
-                    if (parsed.Rf.HasValue) { rf = parsed.Rf; tinyHits.Add("RF"); }
-                    if (parsed.Coin.HasValue) { coin = parsed.Coin; tinyHits.Add("Coin"); }
-                    if (parsed.ApValue.HasValue && parsed.ApUpperLimit.HasValue)
+                    var tinyOcr = _tinyOcrProvider?.Invoke();
+                    if (tinyOcr is { IsAvailable: true })
                     {
-                        apVal = parsed.ApValue;
-                        apUpper = parsed.ApUpperLimit;
-                        tinyHits.Add("AP");
+                        var parsed = ReadHomepageWithTinyOcr(cachedFrame, tinyOcr, HomepageMinConfidence);
+                        if (parsed.Stone.HasValue) { stone = parsed.Stone; tinyHits.Add("Stone"); }
+                        if (parsed.Rf.HasValue) { rf = parsed.Rf; tinyHits.Add("RF"); }
+                        if (parsed.Coin.HasValue) { coin = parsed.Coin; tinyHits.Add("Coin"); }
+                        if (parsed.ApValue.HasValue && parsed.ApUpperLimit.HasValue)
+                        {
+                            apVal = parsed.ApValue;
+                            apUpper = parsed.ApUpperLimit;
+                            tinyHits.Add("AP");
+                        }
                     }
                 }
             }

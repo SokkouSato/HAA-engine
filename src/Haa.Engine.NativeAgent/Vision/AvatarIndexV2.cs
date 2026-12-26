@@ -201,35 +201,8 @@ public sealed partial class AvatarIndexV2
         ArTemplates = arTemplates;
     }
 
-    public static string? ResolveIndexPath(string? workspaceRoot = null, string? explicitPath = null)
-    {
-        if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
-            return Path.GetFullPath(explicitPath);
-
-        var envPath = Environment.GetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH");
-        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
-            return Path.GetFullPath(envPath);
-
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(workspaceRoot))
-        {
-            candidates.Add(Path.Combine(workspaceRoot, "assets", "index", "avatar_descriptors_v2.npz"));
-            candidates.Add(Path.Combine(workspaceRoot, "resource", "index", "avatar_descriptors_v2.npz"));
-            candidates.Add(Path.Combine(workspaceRoot, "index", "avatar_descriptors_v2.npz"));
-        }
-
-        var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
-        if (!string.IsNullOrWhiteSpace(legacyRepo))
-            candidates.Add(Path.Combine(legacyRepo, "assets", "index", "avatar_descriptors_v2.npz"));
-
-        foreach (var candidate in candidates)
-        {
-            if (File.Exists(candidate))
-                return Path.GetFullPath(candidate);
-        }
-
-        return null;
-    }
+    public static string? ResolveIndexPath(string? workspaceRoot = null, string? explicitPath = null, string? assetsDirectory = null)
+        => new NativeAssetLocator(workspaceRoot, assetsDirectory).ResolveAvatarIndexPath(explicitPath);
 
     public static AvatarIndexV2? TryLoad(string? npzPath, out string? error)
     {

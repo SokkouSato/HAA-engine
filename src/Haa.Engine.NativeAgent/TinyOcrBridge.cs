@@ -141,10 +141,10 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
     public TinyOcrAssetPaths AssetPaths { get; }
     public int InitializedMaxWidth { get; }
 
-    public TinyOcrBridge(string workspaceRoot, string? explicitDirectory = null, int maxWidth = 560)
+    public TinyOcrBridge(string workspaceRoot, string? explicitDirectory = null, int maxWidth = 560, string? assetsDirectory = null)
     {
         InitializedMaxWidth = AlignWidth(Math.Clamp(maxWidth, 96, MaxWidth), MaxWidth);
-        AssetPaths = ResolveAssetPaths(workspaceRoot, explicitDirectory);
+        AssetPaths = ResolveAssetPaths(workspaceRoot, explicitDirectory, assetsDirectory);
         if (!AssetPaths.Found || AssetPaths.DllPath is null || AssetPaths.WeightsPath is null || AssetPaths.KeysPath is null)
         {
             IsAvailable = false;
@@ -229,59 +229,8 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
         }
     }
 
-    public static TinyOcrAssetPaths ResolveAssetPaths(string? workspaceRoot, string? explicitDirectory = null)
-    {
-        var dirs = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        void Add(string? p)
-        {
-            if (string.IsNullOrWhiteSpace(p))
-                return;
-            try
-            {
-                var full = Path.GetFullPath(p.Trim());
-                if (seen.Add(full))
-                    dirs.Add(full);
-            }
-            catch
-            {
-                // Ignore invalid path strings.
-            }
-        }
-
-        Add(explicitDirectory);
-        Add(Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR"));
-        if (!string.IsNullOrWhiteSpace(workspaceRoot))
-        {
-            Add(Path.Combine(workspaceRoot, "assets", "model", "ocr_tiny"));
-            Add(Path.Combine(workspaceRoot, "src", "native", "ocr_tiny", "build"));
-            Add(Path.Combine(workspaceRoot, "native", "ocr_tiny"));
-        }
-        Add(AppContext.BaseDirectory);
-
-        foreach (var dir in dirs)
-        {
-            var dll = Path.Combine(dir, DllFileName);
-            var weights = Path.Combine(dir, WeightsFileName);
-            var keys = Path.Combine(dir, KeysFileName);
-            if (!File.Exists(keys))
-            {
-                var parent = Directory.GetParent(dir)?.FullName;
-                if (!string.IsNullOrWhiteSpace(parent))
-                {
-                    var parentKeys = Path.Combine(parent, KeysFileName);
-                    if (File.Exists(parentKeys))
-                        keys = parentKeys;
-                }
-            }
-
-            if (File.Exists(dll) && File.Exists(weights) && File.Exists(keys))
-                return new TinyOcrAssetPaths(true, dll, weights, keys, dirs);
-        }
-
-        return new TinyOcrAssetPaths(false, null, null, null, dirs);
-    }
+    public static TinyOcrAssetPaths ResolveAssetPaths(string? workspaceRoot, string? explicitDirectory = null, string? assetsDirectory = null)
+        => new NativeAssetLocator(workspaceRoot, assetsDirectory).ResolveTinyOcrAssets(explicitDirectory);
 
     public static TinyOcrCrop SliceFrameRoi(MaaBgrFrame frame, MaaRect roi)
     {

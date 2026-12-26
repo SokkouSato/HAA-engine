@@ -593,6 +593,17 @@ public static class SupportRuleEngine
     public static List<SupportTargetCharacter> ExtractTargetCharacters(
         NormalizedSupportRule rule,
         TraverseMetadataCatalog? metadata = null)
+        => ExtractCharactersCore(rule, metadata, includeNegated: false);
+
+    public static List<SupportTargetCharacter> ExtractIdentificationCharacters(
+        NormalizedSupportRule rule,
+        TraverseMetadataCatalog? metadata = null)
+        => ExtractCharactersCore(rule, metadata, includeNegated: true);
+
+    private static List<SupportTargetCharacter> ExtractCharactersCore(
+        NormalizedSupportRule rule,
+        TraverseMetadataCatalog? metadata,
+        bool includeNegated)
     {
         var targets = new List<SupportTargetCharacter>();
         var seen = new HashSet<(string Name, int VariantId)>();
@@ -618,11 +629,12 @@ public static class SupportRuleEngine
             if (compiled.IsValid && compiled.Program is not null)
             {
                 var prog = compiled.Program;
-                foreach (var inst in prog.Instructions)
+                foreach (var (instIndex, isNegated) in CollectCustomCharacterInstructions(prog))
                 {
-                    if ((StringFieldSlot)inst.Slot != StringFieldSlot.Character)
+                    if (!includeNegated && isNegated)
                         continue;
 
+                    var inst = prog.Instructions[instIndex];
                     if (inst.Opcode == FilterOpcode.PushStrEq)
                     {
                         AppendChar(prog.StringPool[inst.SubOp]);
@@ -643,12 +655,78 @@ public static class SupportRuleEngine
 
         foreach (var f in rule.Filters)
         {
-            if (f.Field != "character" || f.IsNot || f.Logic == "not" || IsNegatedOp(f.Op))
+            if (f.Field != "character")
+                continue;
+            if (!includeNegated && (f.IsNot || f.Logic == "not" || IsNegatedOp(f.Op)))
                 continue;
             AppendChar(f.StringValue, f.VariantId, f.Element);
         }
 
         return targets;
+    }
+
+    private static List<(int InstIndex, bool IsNegated)> CollectCustomCharacterInstructions(CompiledFilterExpression prog)
+    {
+        var stack = new Stack<List<(int InstIndex, bool IsNegated)>>();
+        var code = prog.Instructions;
+
+        for (var ip = 0; ip < code.Length; ip++)
+        {
+            var inst = code[ip];
+            switch (inst.Opcode)
+            {
+                case FilterOpcode.PushStrEq:
+                case FilterOpcode.PushStrRegex:
+                    if ((StringFieldSlot)inst.Slot == StringFieldSlot.Character)
+                        stack.Push([(ip, inst.Negate)]);
+                    else
+                        stack.Push([]);
+                    break;
+                case FilterOpcode.PushTrue:
+                case FilterOpcode.PushFriendTruthy:
+                case FilterOpcode.PushNumCmp:
+                    stack.Push([]);
+                    break;
+                case FilterOpcode.Not:
+                    if (stack.Count > 0)
+                    {
+                        var top = stack.Peek();
+                        for (var i = 0; i < top.Count; i++)
+                            top[i] = (top[i].InstIndex, !top[i].IsNegated);
+                    }
+                    break;
+                case FilterOpcode.And:
+                case FilterOpcode.Or:
+                    if (stack.Count >= 2)
+                    {
+                        var right = stack.Pop();
+                        var left = stack.Pop();
+                        if (left.Count == 0)
+                        {
+                            stack.Push(right);
+                        }
+                        else if (right.Count == 0)
+                        {
+                            stack.Push(left);
+                        }
+                        else
+                        {
+                            left.AddRange(right);
+                            stack.Push(left);
+                        }
+                    }
+                    break;
+            }
+        }
+
+        if (stack.Count == 0)
+            return [];
+
+        var result = new List<(int InstIndex, bool IsNegated)>();
+        foreach (var item in stack)
+            result.AddRange(item);
+        result.Sort((a, b) => a.InstIndex.CompareTo(b.InstIndex));
+        return result;
     }
 
     public static HashSet<string> ResolveArFilterNames(

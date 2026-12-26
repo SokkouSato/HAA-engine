@@ -37,10 +37,10 @@ public sealed class Wave2NativeAgentModule : INativeHandlerModule
             QuestSelectAction.HandlerName => new QuestSelectAction(
                 context.SessionStore,
                 context.StateStore,
-                context.TinyOcrEngine,
-                context.TimeoutGuard,
-                context.Clock,
-                context.Log),
+                timeoutGuard: context.TimeoutGuard,
+                clock: context.Clock,
+                log: context.Log,
+                tinyOcrProvider: context.GetTinyOcrEngine),
             TeamSelectAction.HandlerName => new TeamSelectAction(context.TimeoutGuard, context.Log),
             WeeklyMissionAction.HandlerName => new WeeklyMissionAction(
                 context.SessionStore,

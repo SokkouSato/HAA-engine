@@ -1754,4 +1754,232 @@ internal static class Wave3ActionTests
 
         public void Dispose() { }
     }
+
+    public static Task TestNegatedCharacterFiltersEndToEndAsync()
+    {
+        var metadata = new TraverseMetadataCatalog(
+            characterPaths: new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
+            {
+                ["leib"] = new Dictionary<string, string>(StringComparer.Ordinal) { ["01"] = "char/leib_01.png" },
+                ["cthugha"] = new Dictionary<string, string>(StringComparer.Ordinal) { ["01"] = "char/cthugha_01.png" },
+                ["leannan"] = new Dictionary<string, string>(StringComparer.Ordinal) { ["01"] = "char/leannan_01.png" }
+            },
+            lowstarPaths: new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal),
+            arPaths: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["ar_coin_master"] = "ar/ar_coin_master.png"
+            },
+            arEntries: new Dictionary<string, TraverseArEntry>(StringComparer.Ordinal)
+            {
+                ["ar_coin_master"] = new TraverseArEntry("ar_coin_master", "ar/ar_coin_master.png", ["coin"], 5)
+            },
+            characterEntries: new Dictionary<string, IReadOnlyDictionary<string, TraverseCharacterEntry>>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["leib"] = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["01"] = new TraverseCharacterEntry("leib", "01", "shadow", 5, "magic", "char/leib_01.png")
+                },
+                ["cthugha"] = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["01"] = new TraverseCharacterEntry("cthugha", "01", "fire", 5, "all", "char/cthugha_01.png")
+                },
+                ["leannan"] = new Dictionary<string, TraverseCharacterEntry>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["01"] = new TraverseCharacterEntry("leannan", "01", "wood", 4, "none", "char/leannan_01.png")
+                }
+            });
+
+        // 1. Custom negated character expressions omit excluded characters from ExtractTargetCharacters & PlanSearchTabs
+        //    while collecting them in ExtractIdentificationCharacters.
+        static NormalizedSupportRule BuildCustomRule(string expr, string searchLevel = "preferred")
+            => SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse($$"""
+            {
+              "rule": {
+                "search_level": "{{searchLevel}}",
+                "custom_filter": true,
+                "filter_expression": {{JsonValue.Create(expr)!.ToJsonString()}},
+                "sort": { "mode": "atk", "descending": true },
+                "fallback": "fail"
+              }
+            }
+            """)!.AsObject())!;
+
+        foreach (var expr in new[]
+        {
+            "char != \"leib\" && ATK >= 6000",
+            "char !~ \"leib\"",
+            "!(char == \"leib\")",
+            "!(char == \"leib\" || char == \"cthugha\")"
+        })
+        {
+            var r = BuildCustomRule(expr, "preferred");
+            Assert.Equal(0, SupportRuleEngine.ExtractTargetCharacters(r, metadata).Count, $"Expected 0 positive targets for '{expr}'.");
+            var idChars = SupportRuleEngine.ExtractIdentificationCharacters(r, metadata);
+            Assert.True(idChars.Any(c => c.Name == "leib"), $"Expected 'leib' in ExtractIdentificationCharacters for '{expr}'.");
+
+            var prefTabs = SupportRuleEngine.PlanSearchTabs(r, metadata, preferredElement: "water");
+            Assert.Equal("water", prefTabs[0], $"Preferred tab should remain 'water' for negated expression '{expr}'.");
+            Assert.False(prefTabs.Contains("shadow"), $"Excluded character element 'shadow' must not be added to preferred tabs for '{expr}'.");
+        }
+
+        // Double negation and mixed positive + negated expressions keep positive targets only
+        var doubleNegRule = BuildCustomRule("!(char != \"leib\")");
+        var doubleNegTargets = SupportRuleEngine.ExtractTargetCharacters(doubleNegRule, metadata);
+        Assert.Equal(1, doubleNegTargets.Count);
+        Assert.Equal("leib", doubleNegTargets[0].Name);
+
+        var mixedRule = BuildCustomRule("char == \"leannan\" && char != \"leib\"");
+        var mixedTargets = SupportRuleEngine.ExtractTargetCharacters(mixedRule, metadata);
+        Assert.Equal(1, mixedTargets.Count);
+        Assert.Equal("leannan", mixedTargets[0].Name);
+        var mixedIdChars = SupportRuleEngine.ExtractIdentificationCharacters(mixedRule, metadata);
+        Assert.Equal(2, mixedIdChars.Count);
+        Assert.True(mixedIdChars.Any(c => c.Name == "leannan") && mixedIdChars.Any(c => c.Name == "leib"));
+
+        // 2. Structured negated character filter populates ExtractIdentificationCharacters
+        var structNegRule = SupportRuleEngine.NormalizeSupportRule(JsonNode.Parse("""
+        {
+          "rule": {
+            "search_level": "free",
+            "max_pages_per_tab": 1,
+            "filters": [
+              { "field": "character", "op": "ne", "value": "cthugha" }
+            ],
+            "sort": { "mode": "atk", "descending": true },
+            "fallback": "fail"
+          }
+        }
+        """)!.AsObject())!;
+        Assert.Equal(0, SupportRuleEngine.ExtractTargetCharacters(structNegRule, metadata).Count);
+        var structIdChars = SupportRuleEngine.ExtractIdentificationCharacters(structNegRule, metadata);
+        Assert.Equal(1, structIdChars.Count);
+        Assert.Equal("cthugha", structIdChars[0].Name);
+
+        // 3. End-to-end SelectSupportAction with structured `character ne cthugha` identifies avatars via TraverseMatch fallback
+        //    and excludes higher-ATK cthugha (slot 0, ATK 8000) to select slot 1 (ATK 6000).
+        using var tmp = new TempDir();
+        var sessions = new NativeSessionStore();
+        sessions.BeginRun("sess-neg-sup", Path.Combine(tmp.Root, "session.json"));
+        sessions.Update("sess-neg-sup", s => s.CurrentLang = "cn");
+
+        var nonBlankFrame = CreateNonBlankSupportFrame();
+        var pageItems = new List<MaaOcrItem>();
+        pageItems.AddRange(MakeSupportPageOcr("PlayerCthugha", 120, 240, 80, 12000, 8000, isFriend: true));
+        pageItems.AddRange(MakeSupportPageOcr("PlayerOther", 110, 440, 70, 9500, 6000, isFriend: false));
+
+        int traverseCharCalls = 0;
+        var ctxStruct = new ScriptedWave2ActionContext
+        {
+            SessionKey = "sess-neg-sup",
+            OnRunRecognition = (entry, _, overrideJson) =>
+            {
+                if (entry == "UtilsOCR" && overrideJson.Contains("10", StringComparison.Ordinal) && overrideJson.Contains("108", StringComparison.Ordinal))
+                    return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(18, 108, 70, 32), "{}", [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)]);
+                if (entry == "UtilsOCR" && overrideJson.Contains("913", StringComparison.Ordinal))
+                    return new MaaRecognitionDetail(2, entry, "OCR", true, new MaaRect(1080, 104, 120, 40), "{}", [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)]);
+                if (entry == "UtilsOCR")
+                    return new MaaRecognitionDetail(3, entry, "OCR", true, new MaaRect(40, 175, 1100, 500), "{}", pageItems, pageItems);
+                if (entry == "TraverseMatch" && overrideJson.Contains("cthugha", StringComparison.OrdinalIgnoreCase))
+                {
+                    traverseCharCalls++;
+                    // Slot 0 (y ~ 225) is cthugha
+                    return new MaaRecognitionDetail(4, entry, "Custom", true, new MaaRect(495, 200, 90, 90), """{"box":[495,200,90,90]}""", [], []);
+                }
+                return null;
+            }
+        };
+        for (var i = 0; i < 6; i++)
+            ctxStruct.Frames.Add(nonBlankFrame);
+
+        var action = new SelectSupportAction(
+            tmp.Root,
+            sessions,
+            metadataProvider: () => metadata);
+
+        var structParam = """
+        {
+          "rule": {
+            "search_level": "free",
+            "max_pages_per_tab": 1,
+            "filters": [
+              { "field": "character", "op": "ne", "value": "cthugha" }
+            ],
+            "sort": { "mode": "atk", "descending": true },
+            "fallback": "fail"
+          }
+        }
+        """;
+        Assert.True(action.Run(ctxStruct, new MaaActionParam(1, "SelectSupport.NegStruct", "SelectSupport", structParam, 0, default)));
+        Assert.True(traverseCharCalls > 0, "SelectSupportAction must invoke TraverseMatch character identification for negated structured filter.");
+        Assert.True(ctxStruct.ClickedBoxes.Count > 0 || ctxStruct.ClickedPoints.Count > 0, "SelectSupportAction should click the non-excluded slot.");
+        var finalYStruct = ctxStruct.ClickedPoints.Count > 0 ? ctxStruct.ClickedPoints[^1].Y : ctxStruct.ClickedBoxes[^1].Y;
+        Assert.True(finalYStruct >= 360, $"Expected click on slot 1 (y >= 360), got y={finalYStruct}.");
+
+        // 4. End-to-end SelectSupportAction with negated character + positive AR in AND mode:
+        //    AND-mode AR fallback pruning must NOT prune non-cthugha slot 1!
+        var traverseArCalls = 0;
+        var ctxNegCharAndAr = new ScriptedWave2ActionContext
+        {
+            SessionKey = "sess-neg-sup",
+            OnRunRecognition = (entry, _, overrideJson) =>
+            {
+                if (entry == "UtilsOCR" && overrideJson.Contains("10", StringComparison.Ordinal) && overrideJson.Contains("108", StringComparison.Ordinal))
+                    return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(18, 108, 70, 32), "{}", [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)]);
+                if (entry == "UtilsOCR" && overrideJson.Contains("913", StringComparison.Ordinal))
+                    return new MaaRecognitionDetail(2, entry, "OCR", true, new MaaRect(1080, 104, 120, 40), "{}", [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)]);
+                if (entry == "UtilsOCR")
+                    return new MaaRecognitionDetail(3, entry, "OCR", true, new MaaRect(40, 175, 1100, 500), "{}", pageItems, pageItems);
+                if (entry == "TraverseMatch" && overrideJson.Contains("cthugha", StringComparison.OrdinalIgnoreCase))
+                    return new MaaRecognitionDetail(4, entry, "Custom", true, new MaaRect(495, 200, 90, 90), """{"box":[495,200,90,90]}""", [], []);
+                if (entry == "TraverseMatch" && overrideJson.Contains("ar_coin_master", StringComparison.OrdinalIgnoreCase))
+                {
+                    traverseArCalls++;
+                    return new MaaRecognitionDetail(5, entry, "Custom", true, new MaaRect(615, 400, 90, 90), """{"box":[615,400,90,90]}""", [], []);
+                }
+                return null;
+            }
+        };
+        for (var i = 0; i < 6; i++)
+            ctxNegCharAndAr.Frames.Add(nonBlankFrame);
+
+        var negCharAndArParam = """
+        {
+          "rule": {
+            "search_level": "free",
+            "max_pages_per_tab": 1,
+            "match_logic": "AND",
+            "filters": [
+              { "field": "character", "op": "ne", "value": "cthugha" },
+              { "field": "ar", "op": "eq", "value": "ar_coin_master" }
+            ],
+            "sort": { "mode": "atk", "descending": true },
+            "fallback": "fail"
+          }
+        }
+        """;
+        Assert.True(action.Run(ctxNegCharAndAr, new MaaActionParam(2, "SelectSupport.NegCharAndAr", "SelectSupport", negCharAndArParam, 0, default)));
+        Assert.True(traverseArCalls > 0, "AND-mode AR fallback must not be pruned by negated character filters.");
+        var finalYAr = ctxNegCharAndAr.ClickedPoints.Count > 0 ? ctxNegCharAndAr.ClickedPoints[^1].Y : ctxNegCharAndAr.ClickedBoxes[^1].Y;
+        Assert.True(finalYAr >= 360, $"Expected click on slot 1 (y >= 360), got y={finalYAr}.");
+
+        sessions.EndRun("sess-neg-sup");
+        return Task.CompletedTask;
+    }
+
+    private static MaaBgrFrame CreateNonBlankSupportFrame()
+    {
+        var data = new byte[1280 * 720 * 3];
+        for (var y = 0; y < 720; y++)
+        {
+            for (var x = 0; x < 1280; x++)
+            {
+                var idx = (y * 1280 + x) * 3;
+                var v = (byte)(((x + y) & 1) == 0 ? 40 : 80);
+                data[idx] = v;
+                data[idx + 1] = v;
+                data[idx + 2] = v;
+            }
+        }
+        return new MaaBgrFrame(data, 1280, 720, 3);
+    }
 }

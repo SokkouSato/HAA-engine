@@ -106,8 +106,9 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly string _workspaceRoot;
+    private readonly string? _assetsDirectory;
     private readonly NativeSessionStore _sessions;
-    private readonly ITinyOcrEngine? _tinyOcr;
+    private readonly Func<ITinyOcrEngine?>? _tinyOcrProvider;
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Func<AvatarIndexV2?> _avatarIndexProvider;
     private readonly Func<TraverseMetadataCatalog> _metadataProvider;
@@ -126,11 +127,14 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         Func<DateTimeOffset>? clock = null,
         Func<int, int, int>? randomInt = null,
         string? replayDumpPathOverride = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        string? assetsDirectory = null,
+        Func<ITinyOcrEngine?>? tinyOcrProvider = null)
     {
         _workspaceRoot = workspaceRoot ?? "";
+        _assetsDirectory = assetsDirectory;
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
-        _tinyOcr = tinyOcr;
+        _tinyOcrProvider = tinyOcrProvider ?? (tinyOcr is not null ? () => tinyOcr : null);
         _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard(clock);
         _avatarIndexProvider = avatarIndexProvider ?? (() => null);
         _metadataProvider = metadataProvider ?? (() => TraverseMetadataCatalog.Empty);
@@ -583,7 +587,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         if (string.IsNullOrEmpty(trimmed))
             return new JsonObject();
 
-        var fileData = AutoCombatAction.FindCombatConfig(_workspaceRoot, trimmed);
+        var fileData = AutoCombatAction.FindCombatConfig(_workspaceRoot, trimmed, _assetsDirectory);
         if (fileData is null)
         {
             _log?.Invoke($"[SelectSupport] combat config not found: {trimmed}");
@@ -607,6 +611,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         var tabs = PlanRuleTabs(rule, rawSupport, preferredElement, metadata);
         var (needsInfo1, needsInfo2, needsSeed) = SupportRuleEngine.RequiredInfoViews(rule);
         var targetChars = SupportRuleEngine.ExtractTargetCharacters(rule, metadata);
+        var identifyChars = SupportRuleEngine.ExtractIdentificationCharacters(rule, metadata);
         var targetArNames = SupportRuleEngine.ResolveArFilterNames(rule, metadata);
         var maxPages = rule.MaxPagesPerTab;
         var matchLogic = rule.MatchLogic;
@@ -819,7 +824,8 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                     targetArNames,
                     matchLogic,
                     metadata,
-                    needsElement);
+                    needsElement,
+                    identifyChars);
 
                 allCandidates.AddRange(cards);
                 lastFingerprint = curFp;
@@ -1550,10 +1556,14 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         bool requireOcr,
         bool readLevel)
     {
-        if (!requireOcr && _tinyOcr is not null && _tinyOcr.IsAvailable && frame.IsStandard720pBgr)
+        if (!requireOcr && frame.IsStandard720pBgr)
         {
-            if (TryScanInfo1Tiny(frame, activeElement, pageOffset, readLevel, out var fastCards, out var fastFps))
+            var tinyOcr = _tinyOcrProvider?.Invoke();
+            if (tinyOcr is { IsAvailable: true } &&
+                TryScanInfo1Tiny(frame, tinyOcr, activeElement, pageOffset, readLevel, out var fastCards, out var fastFps))
+            {
                 return (fastCards, fastFps);
+            }
         }
 
         var res = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(SupportListOcrRoi, [@"\d+"]));
@@ -1573,11 +1583,14 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         int pageOffset,
         int globalIdxStart)
     {
-        if (!useTypeB && !requireOcr && string.IsNullOrEmpty(arName) &&
-            _tinyOcr is not null && _tinyOcr.IsAvailable && frame.IsStandard720pBgr)
+        if (!useTypeB && !requireOcr && string.IsNullOrEmpty(arName) && frame.IsStandard720pBgr)
         {
-            if (TryScanInfo2Tiny(frame, activeElement, pageOffset, out var fastCards, out var fastFps))
+            var tinyOcr = _tinyOcrProvider?.Invoke();
+            if (tinyOcr is { IsAvailable: true } &&
+                TryScanInfo2Tiny(frame, tinyOcr, activeElement, pageOffset, out var fastCards, out var fastFps))
+            {
                 return (fastCards, fastFps);
+            }
         }
 
         var res = context.RunRecognition("UtilsOCR", frame, Wave2ActionHelpers.BuildUtilsOcrOverride(SupportListOcrRoi, [@"\d+"]));
@@ -1589,6 +1602,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
     private bool TryScanInfo2Tiny(
         MaaBgrFrame frame,
+        ITinyOcrEngine tinyOcr,
         string? activeElement,
         int pageOffset,
         out List<SupportCandidateCard> cards,
@@ -1609,7 +1623,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             foreach (var r in rows) crops.Add(TinyOcrBridge.SliceFrameRoi(frame, r.LvBox));
             crops.Add(TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(732, rows[0].AtkBox.Y, 80, rows[0].AtkBox.Height)));
 
-            var ocrOut = _tinyOcr!.RecognizeBatchBgr(crops, targetWidth: 80, digitOnly: false);
+            var ocrOut = tinyOcr.RecognizeBatchBgr(crops, targetWidth: 80, digitOnly: false);
             if (ocrOut.Count != crops.Count)
                 return false;
 
@@ -1665,6 +1679,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
     private bool TryScanInfo1Tiny(
         MaaBgrFrame frame,
+        ITinyOcrEngine tinyOcr,
         string? activeElement,
         int pageOffset,
         bool readLevel,
@@ -1686,7 +1701,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 foreach (var r in rows) crops.Add(TinyOcrBridge.SliceFrameRoi(frame, r.LvBox));
             crops.Add(TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(732, rows[0].AtkBox.Y, 80, rows[0].AtkBox.Height)));
 
-            var ocrOut = _tinyOcr!.RecognizeBatchBgr(crops, targetWidth: 80, digitOnly: false);
+            var ocrOut = tinyOcr.RecognizeBatchBgr(crops, targetWidth: 80, digitOnly: false);
             if (ocrOut.Count != crops.Count)
                 return false;
 
@@ -1985,9 +2000,11 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         HashSet<string> targetArNames,
         string matchLogic,
         TraverseMetadataCatalog metadata,
-        bool needsElement)
+        bool needsElement,
+        List<SupportTargetCharacter>? identifyChars = null)
     {
-        if (cards.Count == 0 || (targetChars.Count == 0 && targetArNames.Count == 0))
+        var charsToIdentify = identifyChars ?? targetChars;
+        if (cards.Count == 0 || (charsToIdentify.Count == 0 && targetArNames.Count == 0))
             return;
 
         var charFallback = new List<SupportCandidateCard>();
@@ -1996,7 +2013,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         var realFrame = IsRealImage(frame);
         var v2CharReady = avatarIndex is not null && avatarIndex.CharCount > 0 && realFrame;
         var v2ArReady = avatarIndex is not null && avatarIndex.ArCount > 0 && realFrame;
-        var v2Ready = (targetChars.Count > 0 && v2CharReady) || (targetArNames.Count > 0 && v2ArReady);
+        var v2Ready = (charsToIdentify.Count > 0 && v2CharReady) || (targetArNames.Count > 0 && v2ArReady);
 
         if (v2Ready)
         {
@@ -2004,12 +2021,12 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             {
                 if (card.BandY1 <= card.BandY0)
                 {
-                    if (targetChars.Count > 0) charFallback.Add(card);
+                    if (charsToIdentify.Count > 0) charFallback.Add(card);
                     if (targetArNames.Count > 0) arFallback.Add(card);
                     continue;
                 }
 
-                if (targetChars.Count > 0)
+                if (charsToIdentify.Count > 0)
                 {
                     if (!v2CharReady)
                     {
@@ -2076,13 +2093,13 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         }
         else
         {
-            if (targetChars.Count > 0) charFallback.AddRange(cards);
+            if (charsToIdentify.Count > 0) charFallback.AddRange(cards);
             if (targetArNames.Count > 0) arFallback.AddRange(cards);
         }
 
-        if (targetChars.Count > 0 && charFallback.Count > 0)
+        if (charsToIdentify.Count > 0 && charFallback.Count > 0)
         {
-            foreach (var tchar in targetChars)
+            foreach (var tchar in charsToIdentify)
             {
                 var variantIds = new List<int>();
                 if (tchar.VariantId > 0)

@@ -1,0 +1,238 @@
+namespace Haa.Engine.NativeAgent;
+
+/// <summary>
+/// Centralized, NativeAOT-safe native asset path resolver unifying lookup precedence across
+/// external --assets directories, environment overrides, workspace fallbacks, and legacy repos.
+/// </summary>
+public sealed class NativeAssetLocator
+{
+    public const string AvatarIndexFileName = "avatar_descriptors_v2.npz";
+
+    public string WorkspaceRoot { get; }
+    public string? AssetsDirectory { get; }
+
+    public NativeAssetLocator(string? workspaceRoot, string? assetsDirectory = null)
+    {
+        WorkspaceRoot = NormalizeDirectoryPath(workspaceRoot) ?? "";
+        AssetsDirectory = NormalizeDirectoryPath(assetsDirectory);
+    }
+
+    public TinyOcrAssetPaths ResolveTinyOcrAssets(string? explicitDirectory = null)
+    {
+        var dirs = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string? p)
+        {
+            var full = NormalizeDirectoryPath(p);
+            if (full is not null && seen.Add(full))
+                dirs.Add(full);
+        }
+
+        Add(explicitDirectory);
+        Add(Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR"));
+        if (!string.IsNullOrWhiteSpace(AssetsDirectory))
+            Add(Path.Combine(AssetsDirectory, "model", "ocr_tiny"));
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+        {
+            Add(Path.Combine(WorkspaceRoot, "assets", "model", "ocr_tiny"));
+            Add(Path.Combine(WorkspaceRoot, "src", "native", "ocr_tiny", "build"));
+            Add(Path.Combine(WorkspaceRoot, "native", "ocr_tiny"));
+        }
+        Add(AppContext.BaseDirectory);
+
+        foreach (var dir in dirs)
+        {
+            var dll = Path.Combine(dir, TinyOcrBridge.DllFileName);
+            var weights = Path.Combine(dir, TinyOcrBridge.WeightsFileName);
+            var keys = Path.Combine(dir, TinyOcrBridge.KeysFileName);
+            if (!File.Exists(keys))
+            {
+                var parent = Directory.GetParent(dir)?.FullName;
+                if (!string.IsNullOrWhiteSpace(parent))
+                {
+                    var parentKeys = Path.Combine(parent, TinyOcrBridge.KeysFileName);
+                    if (File.Exists(parentKeys))
+                        keys = parentKeys;
+                }
+            }
+
+            if (File.Exists(dll) && File.Exists(weights) && File.Exists(keys))
+                return new TinyOcrAssetPaths(true, dll, weights, keys, dirs);
+        }
+
+        return new TinyOcrAssetPaths(false, null, null, null, dirs);
+    }
+
+    public string? ResolveAvatarIndexPath(string? explicitPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
+            return Path.GetFullPath(explicitPath);
+
+        var envPath = Environment.GetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH");
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+            return Path.GetFullPath(envPath);
+
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddCandidate(string path)
+        {
+            var full = NormalizeDirectoryPath(path);
+            if (full is not null && seen.Add(full))
+                candidates.Add(full);
+        }
+
+        if (!string.IsNullOrWhiteSpace(AssetsDirectory))
+            AddCandidate(Path.Combine(AssetsDirectory, "index", AvatarIndexFileName));
+
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+        {
+            AddCandidate(Path.Combine(WorkspaceRoot, "assets", "index", AvatarIndexFileName));
+            AddCandidate(Path.Combine(WorkspaceRoot, "resource", "index", AvatarIndexFileName));
+            AddCandidate(Path.Combine(WorkspaceRoot, "index", AvatarIndexFileName));
+        }
+
+        var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+        if (!string.IsNullOrWhiteSpace(legacyRepo))
+            AddCandidate(Path.Combine(legacyRepo, "assets", "index", AvatarIndexFileName));
+
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    public string? ResolveTraverseIndexDirectory()
+    {
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddCandidate(string path)
+        {
+            var full = NormalizeDirectoryPath(path);
+            if (full is not null && seen.Add(full))
+                candidates.Add(full);
+        }
+
+        if (!string.IsNullOrWhiteSpace(AssetsDirectory))
+            AddCandidate(Path.Combine(AssetsDirectory, "index"));
+
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+        {
+            AddCandidate(Path.Combine(WorkspaceRoot, "assets", "index"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "resource", "index"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "index"));
+        }
+
+        var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+        if (!string.IsNullOrWhiteSpace(legacyRepo))
+            AddCandidate(Path.Combine(legacyRepo, "assets", "index"));
+
+        foreach (var dir in candidates)
+        {
+            if (Directory.Exists(dir) &&
+                (File.Exists(Path.Combine(dir, "characters.json")) ||
+                 File.Exists(Path.Combine(dir, "ar.json")) ||
+                 File.Exists(Path.Combine(dir, "ui.json"))))
+            {
+                return dir;
+            }
+        }
+
+        return null;
+    }
+
+    public IReadOnlyList<string> GetTraverseImageDirectoryCandidates()
+    {
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddCandidate(string path)
+        {
+            var full = NormalizeDirectoryPath(path);
+            if (full is not null && seen.Add(full))
+                candidates.Add(full);
+        }
+
+        if (!string.IsNullOrWhiteSpace(AssetsDirectory))
+        {
+            AddCandidate(Path.Combine(AssetsDirectory, "resource", "base", "image"));
+            AddCandidate(Path.Combine(AssetsDirectory, "resource", "image"));
+        }
+
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+        {
+            AddCandidate(Path.Combine(WorkspaceRoot, "resource", "base", "image"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "assets", "resource", "base", "image"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "resource", "image"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "assets", "resource", "image"));
+        }
+
+        var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+        if (!string.IsNullOrWhiteSpace(legacyRepo))
+            AddCandidate(Path.Combine(legacyRepo, "assets", "resource", "base", "image"));
+
+        return candidates;
+    }
+
+    public string? ResolveTraverseImageDirectory(string? explicitImageBaseDir = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitImageBaseDir))
+        {
+            var fullExplicit = NormalizeDirectoryPath(explicitImageBaseDir);
+            if (fullExplicit is not null && Directory.Exists(fullExplicit))
+                return fullExplicit;
+        }
+
+        foreach (var candidate in GetTraverseImageDirectoryCandidates())
+        {
+            if (Directory.Exists(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    public IReadOnlyList<string> GetCombatConfigRoots()
+    {
+        var roots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddRoot(string path)
+        {
+            var full = NormalizeDirectoryPath(path);
+            if (full is not null && seen.Add(full))
+                roots.Add(full);
+        }
+
+        // Local workspace user presets always take priority over shared external --assets configs.
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+            AddRoot(Path.Combine(WorkspaceRoot, "data", "auto_combat"));
+
+        if (!string.IsNullOrWhiteSpace(AssetsDirectory))
+            AddRoot(Path.Combine(AssetsDirectory, "data", "auto_combat"));
+
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+            AddRoot(Path.Combine(WorkspaceRoot, "assets", "data", "auto_combat"));
+
+        return roots;
+    }
+
+    private static string? NormalizeDirectoryPath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return null;
+        try
+        {
+            return Path.GetFullPath(rawPath.Trim());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
