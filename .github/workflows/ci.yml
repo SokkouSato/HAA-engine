@@ -87,7 +87,55 @@ jobs:
           "- haa.exe size: $($metrics.haaExeMb) MB ($($metrics.haaExeBytes) bytes, ideal < 5 MB: $($metrics.meetsIdealUnder5Mb))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Peak RSS: $($metrics.peakRssMb) MiB (limit <= $($metrics.maxRssMb) MiB, within budget: $($metrics.rssWithinBudget))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Peak RSS: $($metrics.peakRssMb) MiB (eager doctor: $($metrics.rssEagerDoctorPeakMb) MiB, limit <= $($metrics.maxRssMb) MiB, within budget: $($metrics.rssWithinBudget))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Eager-loaded assets verified: $($metrics.eagerLoadVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Zero Python/OpenBLAS bloat check: $($metrics.bloatCheckPassed)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Zero-Python verified (--backend maa --agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified) (maaBackendVerified=$($metrics.maaBackendVerified))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol), standaloneMaa=$($metrics.mcpStandaloneMaaVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+  native-aot-linux-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build-and-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install NativeAOT Linux build prerequisites and official MCP Python SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang zlib1g-dev
+          python3 -m pip install --upgrade mcp
+
+      - name: Publish NativeAOT single-file haa (linux-x64, zero AOT/trim warnings)
+        run: |
+          dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r linux-x64 -p:PublishAot=true -warnaserror -o dist/linux-x64
+
+      - name: Verify NativeAOT binary size, cold-start latency, eager-loaded peak RSS, bloat, zero-Python MAA mode, and live MCP E2E smoke
+        shell: bash
+        run: |
+          json_out=$(python3 tools/verify_aot_release.py --haa-exe dist/linux-x64/haa --max-size-mb 8.0 --max-cold-start-ms 1500.0 --max-rss-mb 46.0)
+          echo "$json_out"
+          python3 - "$json_out" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          m = json.loads(sys.argv[1])
+          print("### NativeAOT linux-x64 Verification")
+          print(f"- haa ({m['binaryFormat']}) size: {m['haaExeMb']} MiB ({m['haaExeBytes']} bytes, ideal < 5 MiB: {m['meetsIdealUnder5Mb']})")
+          print(f"- Cold-start (--help): first={m['coldStartHelpFirstMs']} ms, median={m['coldStartHelpMedianMs']} ms (limit <= {m['maxColdStartMs']} ms)")
+          print(f"- Cold-start (doctor): first={m['coldStartDoctorFirstMs']} ms, median={m['coldStartDoctorMedianMs']} ms (limit <= {m['maxColdStartMs']} ms)")
+          print(f"- Peak RSS: {m['peakRssMb']} MiB (eager doctor: {m['rssEagerDoctorPeakMb']} MiB, limit <= {m['maxRssMb']} MiB, within budget: {m['rssWithinBudget']})")
+          print(f"- Eager-loaded assets verified: {m['eagerLoadVerified']}")
+          print(f"- Zero Python/OpenBLAS bloat check: {m['bloatCheckPassed']}")
+          print(f"- Zero-Python verified (--backend maa --agent-mode disabled, Python-free PATH): {m['zeroPythonVerified']} (maaBackendVerified={m['maaBackendVerified']})")
+          print(f"- MCP E2E smoke: ok={m['mcpSmokeOk']}, tools={m['mcpToolCount']}, protocol={m['mcpNegotiatedProtocol']}, standaloneMaa={m['mcpStandaloneMaaVerified']}")
+          PY

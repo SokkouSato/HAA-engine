@@ -98,6 +98,10 @@ jobs:
 
       - name: Package zip archive and SHA256SUMS.txt
         shell: pwsh
+        env:
+          HAA_ASSETS_DIR_VAR: ${{ vars.HAA_ASSETS_DIR }}
+          HAA_LEGACY_REPO_DIR_VAR: ${{ vars.HAA_LEGACY_REPO_DIR }}
+          HAA_MAA_DIR_VAR: ${{ vars.HAA_MAA_DIR }}
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $stage = "release/stage"
@@ -107,6 +111,61 @@ jobs:
           Copy-Item "release/bin/haa.exe" "$stage/haa.exe"
           Copy-Item "README.md" "$stage/README.md"
           Copy-Item "skills/haa-operator/SKILL.md" "$stage/skills/haa-operator/SKILL.md"
+
+          # Stage available in-repo or configured runtime/vision assets without failing if optional external binaries are absent
+          $assetCandidates = @("assets")
+          if (-not [string]::IsNullOrWhiteSpace($env:HAA_ASSETS_DIR_VAR)) {
+            $assetCandidates += $env:HAA_ASSETS_DIR_VAR
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:HAA_LEGACY_REPO_DIR_VAR)) {
+            $assetCandidates += (Join-Path $env:HAA_LEGACY_REPO_DIR_VAR "assets")
+          }
+          $assetSource = $null
+          foreach ($cand in $assetCandidates) {
+            if ($cand -and (Test-Path $cand -PathType Container)) {
+              $assetSource = $cand
+              break
+            }
+          }
+          if ($assetSource) {
+            $stageAssets = Join-Path $stage "assets"
+            New-Item -ItemType Directory -Force -Path $stageAssets | Out-Null
+            foreach ($relFile in @("interface.json")) {
+              $srcFile = Join-Path $assetSource $relFile
+              if (Test-Path $srcFile -PathType Leaf) {
+                Copy-Item $srcFile (Join-Path $stageAssets $relFile) -Force
+              }
+            }
+            foreach ($relDir in @("index", "resource", "model/ocr_tiny", "data")) {
+              $srcDir = Join-Path $assetSource $relDir
+              if (Test-Path $srcDir -PathType Container) {
+                $dstDir = Join-Path $stageAssets $relDir
+                New-Item -ItemType Directory -Force -Path (Split-Path $dstDir -Parent) | Out-Null
+                Copy-Item $srcDir $dstDir -Recurse -Force
+              }
+            }
+            Write-Host "Staged vision/runtime assets from $assetSource"
+          } else {
+            Write-Host "No optional assets directory found; staging core CLI bundle only."
+          }
+
+          $maaDirs = @("release/bin", "assets/runtime", "runtimes/win-x64/native")
+          if (-not [string]::IsNullOrWhiteSpace($env:HAA_MAA_DIR_VAR)) {
+            $maaDirs = @($env:HAA_MAA_DIR_VAR) + $maaDirs
+          }
+          $maaDllNames = @("MaaFramework.dll", "MaaToolkit.dll", "MaaAdbControlUnit.dll", "MaaWin32ControlUnit.dll", "MaaThriftControlUnit.dll", "MaaDbgControlUnit.dll")
+          foreach ($dir in $maaDirs) {
+            if ($dir -and (Test-Path $dir -PathType Container)) {
+              foreach ($dll in $maaDllNames) {
+                $srcDll = Join-Path $dir $dll
+                $dstDll = Join-Path $stage $dll
+                if ((Test-Path $srcDll -PathType Leaf) -and -not (Test-Path $dstDll)) {
+                  Copy-Item $srcDll $dstDll -Force
+                  Write-Host "Staged MaaFramework runtime binary: $srcDll"
+                }
+              }
+            }
+          }
 
           $zipName = "HAA-engine-$tag-win-x64.zip"
           $zipPath = Join-Path $outDir $zipName
@@ -128,13 +187,21 @@ jobs:
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $zipPath = "release/out/HAA-engine-$tag-win-x64.zip"
-          $json = python tools/verify_aot_release.py `
-            --haa-exe release/out/haa.exe `
-            --zip $zipPath `
-            --sha256sums release/out/SHA256SUMS.txt `
-            --max-size-mb 8.0 `
-            --max-cold-start-ms 1500.0 `
-            --max-rss-mb 46.0
+          $verifyArgs = @(
+            "tools/verify_aot_release.py",
+            "--haa-exe", "release/out/haa.exe",
+            "--zip", $zipPath,
+            "--sha256sums", "release/out/SHA256SUMS.txt",
+            "--max-size-mb", "8.0",
+            "--max-cold-start-ms", "1500.0",
+            "--max-rss-mb", "46.0",
+            "--require-zip-entry", "README.md",
+            "--require-zip-entry", "skills/haa-operator/SKILL.md"
+          )
+          if (Test-Path "release/stage/assets/interface.json" -PathType Leaf) {
+            $verifyArgs += @("--assets", "release/stage/assets")
+          }
+          $json = python @verifyArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $json
           $metrics = $json | ConvertFrom-Json
@@ -142,7 +209,8 @@ jobs:
           "- haa.exe size: $($metrics.haaExeMb) MB ($($metrics.haaExeBytes) bytes)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Peak RSS: $($metrics.peakRssMb) MiB (limit <= $($metrics.maxRssMb) MiB, within budget: $($metrics.rssWithinBudget))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Peak RSS: $($metrics.peakRssMb) MiB (eager doctor: $($metrics.rssEagerDoctorPeakMb) MiB, limit <= $($metrics.maxRssMb) MiB, within budget: $($metrics.rssWithinBudget))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Eager-loaded assets verified: $($metrics.eagerLoadVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Zero Python/OpenBLAS bloat check: $($metrics.bloatCheckPassed)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- SHA256 verified: $($metrics.sha256Verified), Zip verified: $($metrics.zipVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Zero-Python verified (--backend maa --agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified) (maaBackendVerified=$($metrics.maaBackendVerified))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

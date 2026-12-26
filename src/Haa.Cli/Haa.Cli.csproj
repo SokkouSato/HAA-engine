@@ -10,11 +10,18 @@
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <InvariantTimeZone>true</InvariantTimeZone>
+    <PredefinedCulturesOnly>true</PredefinedCulturesOnly>
     <OptimizationPreference>Size</OptimizationPreference>
     <EventSourceSupport>false</EventSourceSupport>
     <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
     <MetricsSupport>false</MetricsSupport>
     <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <StartupHookSupport>false</StartupHookSupport>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <EnableUnsafeUTF7Encoding>false</EnableUnsafeUTF7Encoding>
+    <AutoreleasePoolSupport>false</AutoreleasePoolSupport>
+    <XmlResolverIsNetworkingEnabledByDefault>false</XmlResolverIsNetworkingEnabledByDefault>
     <RootNamespace>Haa.Cli</RootNamespace>
     <AssemblyName>haa</AssemblyName>
     <Version>0.1.0</Version>
@@ -26,9 +33,19 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <IlcScanReflection>false</IlcScanReflection>
+    <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <StackTraceSupport>false</StackTraceSupport>
+    <UseSystemZlib Condition="$(RuntimeIdentifier.StartsWith('linux-'))">true</UseSystemZlib>
   </PropertyGroup>
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <IlcArg Include="--noinlinetls" />
+    <IlcArg Include="--codegenopt:JitAlignLoops=0" />
+    <IlcArg Include="--codegenopt:JitInlineMethodsWithEH=0" />
+    <IlcArg Include="--codegenopt:JitCloneLoopsSizeLimit=0" />
+    <IlcArg Include="--codegenopt:JitLoopInversionSizeLimit=0" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />
     <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />

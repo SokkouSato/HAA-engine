@@ -1,18 +1,20 @@
-"""Verify a published NativeAOT single-file `haa.exe` release artifact.
+"""Verify a published NativeAOT single-file `haa` / `haa.exe` release artifact.
 
 Checks enforced:
-1. Single-file NativeAOT verification: `haa.exe` exists, begins with PE `MZ` header,
-   and has no managed `haa.dll` companion in its directory.
-2. Size gate: `haa.exe` byte size <= `--max-size-mb` (default 8.0 MB; reports `< 5.0 MB` ideal target).
-3. Cold-start latency and peak RSS measurement for `haa.exe --help`, `haa.exe version`, and
-   `haa.exe doctor --standalone [--backend maa --agent-mode disabled]` (enforcing
-   `--max-cold-start-ms` default 1500.0 ms on both `--help` and `doctor`, and
-   `--max-rss-mb` default 46.0 MiB peak resident memory), executed under a Python-free
-   child environment by default.
+1. Single-file NativeAOT verification: binary exists, begins with Windows PE (`MZ`) or
+   Linux ELF (`\\x7fELF`) header, and has no managed companion files (`haa.dll`,
+   `haa.runtimeconfig.json`, `haa.deps.json`) in its directory.
+2. Size gate: binary byte size <= `--max-size-mb` (default 8.0 MiB; reports `< 5.0 MiB` ideal target).
+3. Cold-start latency and peak RSS measurement for `haa --help`, `haa version`,
+   idle `haa doctor --standalone [--backend maa --agent-mode disabled]`, and an
+   eager-loaded `haa doctor` pass (`HAA_DOCTOR_EAGER_LOAD_ASSETS=1`) against staged or
+   fixture vision assets (enforcing `--max-cold-start-ms` default 1500.0 ms on `--help`
+   and idle `doctor`, and `--max-rss-mb` default 46.0 MiB peak resident memory across all
+   passes), executed under a Python-free and ADB-scrubbed child environment by default.
 4. Bundle/publish bloat check (forbidding Python/OpenBLAS artifacts) and optional
-   `SHA256SUMS.txt` + release `.zip` archive verification.
-5. Full live official MCP Python SDK E2E smoke test directly against the NativeAOT `haa.exe`
-   binary (`tools/e2e_mcp_smoke.py`), using `--agent-mode disabled`, `--backend maa` on
+   `SHA256SUMS.txt` + release `.zip` archive verification (including required bundle entries).
+5. Full live official MCP Python SDK E2E smoke test directly against the NativeAOT binary
+   (`tools/e2e_mcp_smoke.py`), using `--agent-mode disabled`, `--backend maa` on
    standalone read-only `haa mcp`, and the scrubbed Python-free environment by default.
 """
 
@@ -30,6 +32,7 @@ from pathlib import Path
 import re
 import selectors
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -82,6 +85,159 @@ FORBIDDEN_BLOAT_PATTERNS = (
 )
 DEFAULT_MAX_COLD_START_MS = 1500.0
 DEFAULT_MAX_RSS_MB = 46.0
+EAGER_LOAD_ASSETS_ENV_VAR = "HAA_DOCTOR_EAGER_LOAD_ASSETS"
+
+
+def detect_binary_format(binary_path: Path) -> str:
+    """Detect whether a published NativeAOT binary is Windows PE (`MZ`) or Linux ELF (`\\x7fELF`)."""
+    with binary_path.open("rb") as f:
+        header = f.read(4)
+    if header.startswith(b"MZ"):
+        return "pe"
+    if header == b"\x7fELF":
+        return "elf"
+    raise ValueError(
+        f"Expected Windows PE (MZ) or Linux ELF (\\x7fELF) binary, got {header!r}"
+    )
+
+
+def check_no_managed_companions(binary_path: Path) -> None:
+    """Reject framework-dependent managed companion artifacts next to a NativeAOT binary."""
+    stems = {binary_path.stem.lower(), "haa"}
+    candidates: list[str] = []
+    for stem in sorted(stems):
+        candidates.extend(
+            [
+                f"{stem}.dll",
+                f"{stem}.runtimeconfig.json",
+                f"{stem}.deps.json",
+            ]
+        )
+    for name in candidates:
+        companion = binary_path.parent / name
+        if companion.exists():
+            raise RuntimeError(
+                f"Found managed companion '{companion}' next to '{binary_path}'; "
+                "expected standalone NativeAOT single-file binary."
+            )
+
+
+def _encode_npy(dtype_descr: str, shape: tuple[int, ...], payload: bytes) -> bytes:
+    """Encode a NumPy .npy v1.0 binary buffer using Python stdlib only."""
+    shape_str = f"({shape[0]},)" if len(shape) == 1 else "(" + ", ".join(str(d) for d in shape) + ")"
+    header_dict = f"{{'descr': '{dtype_descr}', 'fortran_order': False, 'shape': {shape_str}, }}"
+    header_bytes = header_dict.encode("latin-1") + b"\n"
+    # Total preamble (6 magic + 2 version + 2 header_len + len(header_bytes)) must be 64-byte aligned
+    preamble_len = 10 + len(header_bytes)
+    pad = (64 - (preamble_len % 64)) % 64
+    padded_header = header_bytes[:-1] + (b" " * pad) + b"\n"
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(padded_header)) + padded_header + payload
+
+
+def _encode_u_strings(values: list[str], width: int) -> bytes:
+    buf = bytearray()
+    for val in values:
+        encoded = val.encode("utf-32-le")
+        target_len = width * 4
+        if len(encoded) > target_len:
+            encoded = encoded[:target_len]
+        buf.extend(encoded.ljust(target_len, b"\x00"))
+    return bytes(buf)
+
+
+def create_synthetic_vision_assets(assets_dir: Path) -> Path:
+    """Populate minimal valid vision/metadata assets under `assets_dir` for eager-load verification."""
+    index_dir = assets_dir / "index"
+    image_dir = assets_dir / "resource" / "base" / "image"
+    index_dir.mkdir(parents=True, exist_ok=True)
+    image_dir.mkdir(parents=True, exist_ok=True)
+
+    npz_path = index_dir / "avatar_descriptors_v2.npz"
+    svd_dim = 4
+    arrays: dict[str, bytes] = {
+        "format_version.npy": _encode_npy("<i2", (1,), struct.pack("<h", 2)),
+        "char_y24.npy": _encode_npy("|u1", (1, 576), bytes(576)),
+        "char_c8.npy": _encode_npy("|i1", (1, 128), bytes(128)),
+        "svd_basis.npy": _encode_npy("<f4", (704, svd_dim), bytes(704 * svd_dim * 4)),
+        "ar_svd_basis.npy": _encode_npy("<f4", (704, svd_dim), bytes(704 * svd_dim * 4)),
+        "char_proj.npy": _encode_npy("|i1", (1, svd_dim), bytes(svd_dim)),
+        "char_proj_scale.npy": _encode_npy("<f4", (1,), struct.pack("<f", 1.0)),
+        "ar_y24.npy": _encode_npy("|u1", (1, 576), bytes(576)),
+        "ar_c8.npy": _encode_npy("|i1", (1, 128), bytes(128)),
+        "ar_proj.npy": _encode_npy("|i1", (1, svd_dim), bytes(svd_dim)),
+        "ar_proj_scale.npy": _encode_npy("<f4", (1,), struct.pack("<f", 1.0)),
+        "char_name_vocab.npy": _encode_npy("<U8", (1,), _encode_u_strings(["Kyouma"], 8)),
+        "char_name_idx.npy": _encode_npy("<u2", (1,), struct.pack("<H", 0)),
+        "char_ids.npy": _encode_npy("<i2", (1,), struct.pack("<h", 1001)),
+        "char_elem_vocab.npy": _encode_npy("<U8", (1,), _encode_u_strings(["fire"], 8)),
+        "char_elem_idx.npy": _encode_npy("|u1", (1,), bytes([0])),
+        "char_skin_vocab.npy": _encode_npy("<U8", (1,), _encode_u_strings(["default"], 8)),
+        "char_skin_idx.npy": _encode_npy("|u1", (1,), bytes([0])),
+        "char_is_lowstar.npy": _encode_npy("|b1", (1,), bytes([0])),
+        "char_templates.npy": _encode_npy("<U16", (1,), _encode_u_strings(["char/kyouma.png"], 16)),
+        "char_group_ids.npy": _encode_npy("<i2", (1,), struct.pack("<h", 0)),
+        "char_family_ids.npy": _encode_npy("<i2", (1,), struct.pack("<h", 0)),
+        "char_identity_ids.npy": _encode_npy("<i2", (1,), struct.pack("<h", 0)),
+        "group_member_offsets.npy": _encode_npy("<i4", (2,), struct.pack("<ii", 0, 1)),
+        "group_member_indices.npy": _encode_npy("<i4", (1,), struct.pack("<i", 0)),
+        "group_keys.npy": _encode_npy("<U8", (1,), _encode_u_strings(["grp0"], 8)),
+        "family_keys.npy": _encode_npy("<U8", (1,), _encode_u_strings(["fam0"], 8)),
+        "bank_group_ids.npy": _encode_npy("<i4", (0,), b""),
+        "bank_yx.npy": _encode_npy("|u1", (0, 1, 2), b""),
+        "bank_n_pts.npy": _encode_npy("<i4", (0,), b""),
+        "bank_member_offsets.npy": _encode_npy("<i4", (1,), struct.pack("<i", 0)),
+        "bank_member_char_idx.npy": _encode_npy("<i4", (0,), b""),
+        "bank_member_protos.npy": _encode_npy("|i1", (0, 1, 2), b""),
+        "colorcheck_char_idx.npy": _encode_npy("<i4", (0,), b""),
+        "colorcheck_mask_bits.npy": _encode_npy("|u1", (0, 32), b""),
+        "colorcheck_ref_energy.npy": _encode_npy("<f4", (0,), b""),
+        "ar_keys.npy": _encode_npy("<U16", (1,), _encode_u_strings(["ar_alpha"], 16)),
+        "ar_templates.npy": _encode_npy("<U16", (1,), _encode_u_strings(["ar/ar_alpha.png"], 16)),
+    }
+    with zipfile.ZipFile(npz_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name, data in arrays.items():
+            zf.writestr(name, data)
+
+    (index_dir / "characters.json").write_text(
+        json.dumps(
+            {
+                "Kyouma": {
+                    "1001": {
+                        "path": "char/kyouma.png",
+                        "element": "fire",
+                        "weapon": "slash",
+                        "rarity": 5,
+                    }
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (index_dir / "characters_lowstar.json").write_text("{}", encoding="utf-8")
+    (index_dir / "ar.json").write_text(
+        json.dumps(
+            {
+                "ar_alpha": {
+                    "path": "ar/ar_alpha.png",
+                    "effects": ["coin_bonus"],
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (index_dir / "ui.json").write_text("{}", encoding="utf-8")
+    return assets_dir
+
+
+def has_staged_vision_assets(assets_dir: Path) -> bool:
+    """Return True if `assets_dir` has required native vision/metadata asset paths."""
+    index_dir = assets_dir / "index"
+    has_avatar = (index_dir / "avatar_descriptors_v2.npz").is_file()
+    has_meta = any((index_dir / name).is_file() for name in ("characters.json", "ar.json", "ui.json"))
+    has_images = (assets_dir / "resource" / "base" / "image").is_dir() or (assets_dir / "resource" / "image").is_dir()
+    return has_avatar and has_meta and has_images
 
 
 def _normalize_path_entry(entry: str) -> str:
@@ -458,12 +614,18 @@ def measure_command_ms(
     return first_ms, median_ms, last_stdout
 
 
-def validate_maa_doctor_checks(doc_report: dict) -> dict[str, str]:
+def validate_maa_doctor_checks(
+    doc_report: dict,
+    *,
+    strict_native_assets: bool = False,
+    require_maa_runtime: bool = False,
+) -> dict[str, str]:
     """Validate `haa doctor --backend maa` checks array.
 
     Requires `maa.runtime`, `maa.adb`, `maa.devices`, and `native_agent.handlers` to be
-    present, requires zero checks to have status `error`, and accepts `ok` or `warn` on
-    `native_agent.handlers`.
+    present, requires zero checks to have status `error`. By default accepts `ok` or `warn`
+    on `native_agent.handlers`; when `strict_native_assets=True`, requires `native_agent.handlers`
+    to report `ok`. When `require_maa_runtime=True`, requires `maa.runtime` to report `ok`.
     """
     checks = doc_report.get("checks")
     if not isinstance(checks, list):
@@ -496,11 +658,25 @@ def validate_maa_doctor_checks(doc_report: dict) -> dict[str, str]:
         )
 
     native_status = status_by_id["native_agent.handlers"]
-    if native_status not in {"ok", "warn"}:
+    if strict_native_assets:
+        if native_status != "ok":
+            raise RuntimeError(
+                f"haa doctor --backend maa strict mode expected 'native_agent.handlers' status 'ok', "
+                f"got {native_status!r}"
+            )
+    elif native_status not in {"ok", "warn"}:
         raise RuntimeError(
             f"haa doctor --backend maa expected 'native_agent.handlers' status in {{'ok', 'warn'}}, "
             f"got {native_status!r}"
         )
+
+    if require_maa_runtime:
+        runtime_status = status_by_id["maa.runtime"]
+        if runtime_status != "ok":
+            raise RuntimeError(
+                f"haa doctor --backend maa strict mode expected 'maa.runtime' status 'ok', "
+                f"got {runtime_status!r}"
+            )
 
     return {cid: status_by_id[cid] for cid in REQUIRED_MAA_DOCTOR_CHECKS}
 
@@ -528,21 +704,17 @@ def verify_aot_release(
     assets_dir: Path | None = None,
     skip_mcp: bool = False,
     zero_python: bool = True,
+    strict_native_assets: bool = False,
+    require_maa_runtime: bool = False,
+    required_zip_entries: Iterable[str] | None = None,
 ) -> dict:
     haa_exe = haa_exe.resolve()
     if not haa_exe.is_file():
         raise FileNotFoundError(f"NativeAOT binary not found: {haa_exe}")
 
-    # 1. Verify true NativeAOT PE single-file (no companion haa.dll)
-    header = haa_exe.read_bytes()[:2]
-    if header != b"MZ":
-        raise ValueError(f"Expected Windows PE binary starting with MZ, got {header!r}")
-
-    companion_dll = haa_exe.parent / "haa.dll"
-    if companion_dll.exists():
-        raise RuntimeError(
-            f"Found managed companion '{companion_dll}' next to '{haa_exe}'; expected standalone NativeAOT single-file binary."
-        )
+    # 1. Verify true NativeAOT PE or ELF single-file (no managed companion files)
+    binary_format = detect_binary_format(haa_exe)
+    check_no_managed_companions(haa_exe)
 
     # 2. Enforce binary size gate
     size_bytes = haa_exe.stat().st_size
@@ -588,11 +760,17 @@ def verify_aot_release(
 
     maa_backend_verified = False
     maa_doctor_checks: dict[str, str] = {}
+    eager_load_verified = False
+    eager_doctor_checks: dict[str, str] = {}
+    eager_doc_first_ms: float | None = None
+    eager_doc_rss_mb: float | None = None
+
     with tempfile.TemporaryDirectory(prefix="haa_aot_doctor_") as tmp:
         tmp_path = Path(tmp)
+        using_caller_assets = assets_dir is not None and (assets_dir / "interface.json").is_file()
         syn_assets = (
             assets_dir
-            if assets_dir is not None and (assets_dir / "interface.json").is_file()
+            if using_caller_assets
             else e2e_mcp_smoke.create_synthetic_assets(tmp_path)
         )
         doctor_args = [
@@ -619,8 +797,54 @@ def verify_aot_release(
                 f"haa doctor failed on NativeAOT binary (cmd={doctor_args}): {doc_report}"
             )
         if zero_python:
-            maa_doctor_checks = validate_maa_doctor_checks(doc_report)
+            maa_doctor_checks = validate_maa_doctor_checks(
+                doc_report,
+                strict_native_assets=strict_native_assets,
+                require_maa_runtime=require_maa_runtime,
+            )
             maa_backend_verified = True
+
+        # 3b. Eager-loaded asset RSS pass (`HAA_DOCTOR_EAGER_LOAD_ASSETS=1`)
+        if using_caller_assets:
+            eager_assets = syn_assets
+            eager_strict = strict_native_assets or has_staged_vision_assets(eager_assets)
+        else:
+            eager_assets = create_synthetic_vision_assets(syn_assets)
+            eager_strict = True
+
+        eager_env = dict(child_env) if child_env is not None else dict(os.environ)
+        eager_env[EAGER_LOAD_ASSETS_ENV_VAR] = "1"
+        eager_doctor_args = [
+            str(haa_exe),
+            "doctor",
+            "--root",
+            str(tmp_path / "ws_eager"),
+            "--assets",
+            str(eager_assets),
+            "--standalone",
+        ]
+        if zero_python:
+            eager_doctor_args.extend(["--backend", "maa"])
+        if agent_mode is not None:
+            eager_doctor_args.extend(["--agent-mode", agent_mode])
+
+        eager_doc_first_ms, _, eager_doc_rss_mb, eager_doc_out = measure_command_with_rss(
+            eager_doctor_args,
+            runs=1,
+            env=eager_env,
+        )
+        eager_doc_report = json.loads(eager_doc_out)
+        if not eager_doc_report.get("ok") or not eager_doc_report.get("catalogLoaded"):
+            raise RuntimeError(
+                f"Eager-loaded haa doctor failed on NativeAOT binary (cmd={eager_doctor_args}): {eager_doc_report}"
+            )
+        if zero_python:
+            eager_doctor_checks = validate_maa_doctor_checks(
+                eager_doc_report,
+                strict_native_assets=eager_strict,
+                require_maa_runtime=require_maa_runtime,
+            )
+        eager_load_verified = True
 
     if help_median_ms > max_cold_start_ms:
         raise RuntimeError(
@@ -631,7 +855,7 @@ def verify_aot_release(
             f"Cold-start median latency for doctor ({doc_median_ms:.2f} ms) exceeds limit {max_cold_start_ms:.2f} ms."
         )
 
-    rss_samples = [v for v in (help_rss_mb, ver_rss_mb, doc_rss_mb) if v is not None]
+    rss_samples = [v for v in (help_rss_mb, ver_rss_mb, doc_rss_mb, eager_doc_rss_mb) if v is not None]
     peak_rss_mb = round(max(rss_samples), 3) if rss_samples else None
     if peak_rss_mb is None:
         raise RuntimeError(
@@ -642,7 +866,7 @@ def verify_aot_release(
             f"Peak resident memory ({peak_rss_mb:.3f} MiB) exceeds limit {max_rss_mb:.2f} MiB."
         )
 
-    # 4. Optional zip & SHA256SUMS verification + zip bloat check
+    # 4. Optional zip & SHA256SUMS verification + zip bloat check + required bundle entries
     zip_entries: list[str] = []
     if zip_path is not None:
         zip_path = zip_path.resolve()
@@ -653,13 +877,28 @@ def verify_aot_release(
             if bad is not None:
                 raise RuntimeError(f"Corrupt entry in release zip: {bad}")
             zip_entries = zf.namelist()
-            if not any(Path(n).name.lower() == "haa.exe" for n in zip_entries):
-                raise RuntimeError(f"Release zip missing haa.exe: {zip_entries}")
+            expected_bin_name = haa_exe.name.lower()
+            if not any(Path(n).name.lower() == expected_bin_name for n in zip_entries):
+                raise RuntimeError(f"Release zip missing {haa_exe.name}: {zip_entries}")
             zip_bloat = find_forbidden_bloat_artifacts(zip_entries)
             if zip_bloat:
                 raise RuntimeError(
                     f"Release zip contains forbidden Python/OpenBLAS artifact(s): {zip_bloat}"
                 )
+            if required_zip_entries:
+                normalized_entries = {
+                    entry.replace("\\", "/").lstrip("./").lower()
+                    for entry in zip_entries
+                }
+                missing_bundle = [
+                    req
+                    for req in required_zip_entries
+                    if req.replace("\\", "/").lstrip("./").lower() not in normalized_entries
+                ]
+                if missing_bundle:
+                    raise RuntimeError(
+                        f"Release zip missing required bundle entry/entries: {missing_bundle}"
+                    )
 
     sha256_verified: dict[str, str] = {}
     if sha256sums_path is not None:
@@ -692,6 +931,7 @@ def verify_aot_release(
 
     return {
         "ok": True,
+        "binaryFormat": binary_format,
         "haaExePath": str(haa_exe),
         "haaExeBytes": size_bytes,
         "haaExeMb": size_mb,
@@ -705,12 +945,16 @@ def verify_aot_release(
         "coldStartVersionMedianMs": ver_median_ms,
         "coldStartDoctorFirstMs": doc_first_ms,
         "coldStartDoctorMedianMs": doc_median_ms,
+        "coldStartEagerDoctorMs": eager_doc_first_ms,
         "maxRssMb": max_rss_mb,
         "peakRssMb": peak_rss_mb,
         "rssHelpPeakMb": help_rss_mb,
         "rssVersionPeakMb": ver_rss_mb,
         "rssDoctorPeakMb": doc_rss_mb,
+        "rssEagerDoctorPeakMb": eager_doc_rss_mb,
         "rssWithinBudget": peak_rss_mb <= max_rss_mb,
+        "eagerLoadVerified": eager_load_verified,
+        "eagerDoctorChecks": eager_doctor_checks,
         "bloatCheckPassed": True,
         "forbiddenArtifactsFound": [],
         "publishDirFileCount": len(publish_rel_files),
@@ -755,6 +999,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Disable zero-Python environment scrubbing and --backend maa --agent-mode disabled verification",
     )
+    parser.add_argument(
+        "--strict-native-assets",
+        action="store_true",
+        help="Require native_agent.handlers check to report status 'ok' (reject 'warn')",
+    )
+    parser.add_argument(
+        "--require-maa-runtime",
+        action="store_true",
+        help="Require maa.runtime check to report status 'ok' (reject 'warn')",
+    )
+    parser.add_argument(
+        "--require-zip-entry",
+        action="append",
+        default=[],
+        help="Require relative path entry to exist inside --zip archive (repeatable)",
+    )
     args = parser.parse_args(argv)
 
     result = verify_aot_release(
@@ -767,6 +1027,9 @@ def main(argv: list[str] | None = None) -> int:
         assets_dir=Path(args.assets) if args.assets else None,
         skip_mcp=args.skip_mcp,
         zero_python=not args.no_zero_python,
+        strict_native_assets=args.strict_native_assets,
+        require_maa_runtime=args.require_maa_runtime,
+        required_zip_entries=args.require_zip_entry or None,
     )
     print(json.dumps(result, indent=2))
     return 0

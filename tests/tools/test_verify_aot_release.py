@@ -204,10 +204,18 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
         result = aot_gate.verify_aot_release(exe, max_size_mb=8.0, skip_mcp=False)
 
     assert result["ok"] is True
+    assert result["binaryFormat"] == "pe"
     assert result["zeroPythonVerified"] is True
     assert result["maaBackendVerified"] is True
+    assert result["eagerLoadVerified"] is True
     assert result["doctorBackend"] == "maa"
     assert result["maaDoctorChecks"] == {
+        "maa.runtime": "warn",
+        "maa.adb": "warn",
+        "maa.devices": "info",
+        "native_agent.handlers": "ok",
+    }
+    assert result["eagerDoctorChecks"] == {
         "maa.runtime": "warn",
         "maa.adb": "warn",
         "maa.devices": "info",
@@ -216,13 +224,19 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
     assert result["maxColdStartMs"] == 1500.0
     assert result["maxRssMb"] == 46.0
     assert result["peakRssMb"] == 12.0
+    assert result["rssEagerDoctorPeakMb"] == 12.0
     assert result["rssWithinBudget"] is True
     assert result["bloatCheckPassed"] is True
     assert result["mcpSmokeOk"] is True
     assert result["mcpStandaloneMaaVerified"] is True
 
     doctor_invocations = [(args, env) for args, env in recorded_runs if "doctor" in args]
-    assert len(doctor_invocations) == 3
+    # 3 idle doctor runs + 1 eager-loaded doctor run
+    assert len(doctor_invocations) == 4
+    idle_doctor = [(args, env) for args, env in doctor_invocations if not (env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")]
+    eager_doctor = [(args, env) for args, env in doctor_invocations if env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1"]
+    assert len(idle_doctor) == 3
+    assert len(eager_doctor) == 1
     for doc_args, doc_env in doctor_invocations:
         assert "--standalone" in doc_args
         assert "--backend" in doc_args
@@ -552,4 +566,171 @@ def test_run_command_with_rss_windows_uses_temp_files_and_bounded_timeout(
     with pytest.raises(subprocess.TimeoutExpired):
         aot_gate._run_command_with_rss(["haa.exe", "doctor"], timeout=15.0)
     assert timeout_events == ["wait:15.0", "kill", "wait:5", "exit_popen"]
+
+
+def test_detect_binary_format_accepts_pe_and_elf_and_rejects_invalid() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_aot_hdr_") as tmp:
+        tmp_path = Path(tmp)
+        pe = tmp_path / "haa.exe"
+        pe.write_bytes(b"MZ\x90\x00" + b"\x00" * 64)
+        assert aot_gate.detect_binary_format(pe) == "pe"
+
+        elf = tmp_path / "haa"
+        elf.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64)
+        assert aot_gate.detect_binary_format(elf) == "elf"
+
+        bad = tmp_path / "bad.bin"
+        bad.write_bytes(b"#!/bin/sh\necho hi\n")
+        with pytest.raises(ValueError, match=r"Expected Windows PE \(MZ\) or Linux ELF"):
+            aot_gate.detect_binary_format(bad)
+
+
+def test_verify_aot_release_accepts_linux_elf_and_rejects_managed_companions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run_ok(args, env=None, timeout=15.0):
+        if "--help" in args:
+            return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
+        if "version" in args:
+            return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
+        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()}), "", 18 * 1024 * 1024
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_ok)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_elf_") as tmp:
+        tmp_path = Path(tmp)
+        elf = tmp_path / "haa"
+        elf.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 1024)
+
+        # Managed companion runtimeconfig.json must be rejected on Linux
+        rcfg = tmp_path / "haa.runtimeconfig.json"
+        rcfg.write_text("{}", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="managed companion"):
+            aot_gate.verify_aot_release(elf, skip_mcp=True)
+        rcfg.unlink()
+
+        # Managed companion deps.json must also be rejected
+        deps = tmp_path / "haa.deps.json"
+        deps.write_text("{}", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="managed companion"):
+            aot_gate.verify_aot_release(elf, skip_mcp=True)
+        deps.unlink()
+
+        result = aot_gate.verify_aot_release(elf, skip_mcp=True)
+        assert result["ok"] is True
+        assert result["binaryFormat"] == "elf"
+        assert result["eagerLoadVerified"] is True
+        assert result["peakRssMb"] == 18.0
+
+
+def test_validate_maa_doctor_checks_strict_mode_rejects_warn() -> None:
+    # Strict native assets mode must reject warn on native_agent.handlers
+    with pytest.raises(RuntimeError, match="strict mode expected 'native_agent.handlers' status 'ok'"):
+        aot_gate.validate_maa_doctor_checks(
+            {"checks": _sample_maa_checks(native_status="warn")},
+            strict_native_assets=True,
+        )
+
+    ok_strict = aot_gate.validate_maa_doctor_checks(
+        {"checks": _sample_maa_checks(native_status="ok")},
+        strict_native_assets=True,
+    )
+    assert ok_strict["native_agent.handlers"] == "ok"
+
+    # Strict maa.runtime requirement must reject warn on maa.runtime
+    with pytest.raises(RuntimeError, match="strict mode expected 'maa.runtime' status 'ok'"):
+        aot_gate.validate_maa_doctor_checks(
+            {"checks": _sample_maa_checks(native_status="ok", maa_runtime_status="warn")},
+            strict_native_assets=True,
+            require_maa_runtime=True,
+        )
+
+    ok_runtime = aot_gate.validate_maa_doctor_checks(
+        {"checks": _sample_maa_checks(native_status="ok", maa_runtime_status="ok")},
+        strict_native_assets=True,
+        require_maa_runtime=True,
+    )
+    assert ok_runtime["maa.runtime"] == "ok"
+
+
+def test_verify_aot_release_fails_when_eager_load_rss_exceeds_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run_eager_spike(args, env=None, timeout=15.0):
+        if "--help" in args:
+            return 0, "haa - HAA-engine CLI\n", "", 12 * 1024 * 1024
+        if "version" in args:
+            return 0, "haa-engine 0.1.0\n", "", 12 * 1024 * 1024
+        is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+        rss_bytes = (49 if is_eager else 16) * 1024 * 1024  # eager spikes over 46 MiB
+        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()}), "", rss_bytes
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_eager_spike)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_eager_rss_") as tmp:
+        elf = Path(tmp) / "haa"
+        elf.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 1024)
+        with pytest.raises(RuntimeError, match="Peak resident memory"):
+            aot_gate.verify_aot_release(elf, skip_mcp=True)
+
+
+def test_verify_aot_release_fails_when_eager_doctor_warns_under_strict_assets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run_eager_warn(args, env=None, timeout=15.0):
+        if "--help" in args:
+            return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
+        if "version" in args:
+            return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
+        # Idle doctor warns (allowed); eager doctor ALSO warns (must fail strict check)
+        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks(native_status="warn")}), "", 14 * 1024 * 1024
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_eager_warn)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_eager_warn_") as tmp:
+        exe = Path(tmp) / "haa.exe"
+        exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 1024)
+        with pytest.raises(RuntimeError, match="strict mode expected 'native_agent.handlers' status 'ok'"):
+            aot_gate.verify_aot_release(exe, skip_mcp=True)
+
+
+def test_verify_aot_release_checks_required_zip_bundle_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run_ok(args, env=None, timeout=15.0):
+        if "--help" in args:
+            return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
+        if "version" in args:
+            return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
+        return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()}), "", 15 * 1024 * 1024
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_ok)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_bundle_") as tmp:
+        tmp_path = Path(tmp)
+        exe = tmp_path / "haa.exe"
+        exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 1024)
+        zpath = tmp_path / "HAA-engine-v0.1.0-win-x64.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.write(exe, arcname="haa.exe")
+            zf.writestr("README.md", b"# HAA-engine\n")
+            zf.writestr("skills/haa-operator/SKILL.md", b"# Skill\n")
+
+        ok = aot_gate.verify_aot_release(
+            exe,
+            zip_path=zpath,
+            skip_mcp=True,
+            required_zip_entries=["README.md", "skills/haa-operator/SKILL.md"],
+        )
+        assert ok["zipVerified"] is True
+        assert ok["zipEntryCount"] == 3
+
+        with pytest.raises(RuntimeError, match="missing required bundle entry"):
+            aot_gate.verify_aot_release(
+                exe,
+                zip_path=zpath,
+                skip_mcp=True,
+                required_zip_entries=["README.md", "assets/index/avatar_descriptors_v2.npz"],
+            )
+
 
