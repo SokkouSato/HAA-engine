@@ -458,3 +458,86 @@ def test_main_wires_run_dotnet_tests_flag() -> None:
     assert captured["run_dotnet_tests"] is True
     assert captured["dry_run"] is True
     assert captured["streams"] == ("quality",)
+
+
+def test_find_remote_contexts_paginates_with_page_size_and_page_token() -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_stitch_json(stitch_cmd: list[str], args: list[str], cwd: Path, timeout_s: int = 60) -> dict:
+        calls.append(list(args))
+        if "--page-token" not in args:
+            return {
+                "success": True,
+                "data": {
+                    "items": [
+                        {
+                            "id": "ctx-mig-p1",
+                            "dataSource": "haa-engine-migration-audit",
+                            "annotations": {
+                                "repo": stitch_ctx.DEFAULT_REPO_SLUG,
+                                "stream": "haa_engine_migration_coverage",
+                            },
+                            "updatedAt": "2026-12-25T10:00:00Z",
+                        }
+                    ],
+                    "nextPageToken": "tok-page-2",
+                },
+            }
+        return {
+            "success": True,
+            "data": {
+                "items": [
+                    {
+                        "id": "ctx-health-p2",
+                        "dataSource": "haa-engine-doctor-and-ledger",
+                        "annotations": {
+                            "repo": stitch_ctx.DEFAULT_REPO_SLUG,
+                            "stream": "haa_engine_runtime_health",
+                        },
+                        "updatedAt": "2026-12-25T11:00:00Z",
+                    }
+                ],
+                "nextPageToken": "tok-page-2",  # Repeated token must terminate loop safely
+            },
+        }
+
+    envelopes = [
+        stitch_ctx.ContextEnvelope(
+            stream_key="migration",
+            stream_name="haa_engine_migration_coverage",
+            data_source="haa-engine-migration-audit",
+            description="mig",
+            schema="{}",
+            annotations={"repo": stitch_ctx.DEFAULT_REPO_SLUG, "stream": "haa_engine_migration_coverage"},
+            data={},
+        ),
+        stitch_ctx.ContextEnvelope(
+            stream_key="health",
+            stream_name="haa_engine_runtime_health",
+            data_source="haa-engine-doctor-and-ledger",
+            description="health",
+            schema="{}",
+            annotations={"repo": stitch_ctx.DEFAULT_REPO_SLUG, "stream": "haa_engine_runtime_health"},
+            data={},
+        ),
+    ]
+
+    with mock.patch.object(stitch_ctx, "run_stitch_json", side_effect=fake_run_stitch_json):
+        found = stitch_ctx.find_remote_contexts_by_stream(
+            ["stitch"],
+            "ws-paged",
+            stitch_ctx.DEFAULT_REPO_SLUG,
+            envelopes,
+            REPO_ROOT,
+        )
+
+    assert found == {
+        "haa_engine_migration_coverage": "ctx-mig-p1",
+        "haa_engine_runtime_health": "ctx-health-p2",
+    }
+    assert len(calls) == 2
+    assert "--page-size" in calls[0]
+    assert calls[0][calls[0].index("--page-size") + 1] == "100"
+    assert "--page-token" not in calls[0]
+    assert "--page-token" in calls[1]
+    assert calls[1][calls[1].index("--page-token") + 1] == "tok-page-2"

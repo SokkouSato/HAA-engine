@@ -397,6 +397,7 @@ public sealed class NativeMaaActionContext : IMaaActionContext, IDisposable
     public const int Cv8UC3 = 16;
     public const int Cv8UC4 = 24;
     internal const int DefaultSleepPollIntervalMs = 25;
+    internal const int MaxTrackedLeases = 8;
 
     private readonly nint _contextHandle;
     private readonly nint _taskerHandle;
@@ -423,10 +424,11 @@ public sealed class NativeMaaActionContext : IMaaActionContext, IDisposable
     internal NativeMaaActionContext(
         string? sessionKey,
         Func<bool>? refreshScreenOverride,
-        TryGetCachedImagePooledDelegate? tryGetCachedImagePooledOverride)
+        TryGetCachedImagePooledDelegate? tryGetCachedImagePooledOverride,
+        nint taskerHandleForTesting = default)
     {
         _contextHandle = nint.Zero;
-        _taskerHandle = nint.Zero;
+        _taskerHandle = taskerHandleForTesting;
         _sessionKey = string.IsNullOrWhiteSpace(sessionKey) ? null : sessionKey.Trim();
         _controllerContext = new NativeMaaControllerContext(GetControllerHandle);
         _resourceContext = new NativeMaaResourceContext(GetResourceHandle);
@@ -699,6 +701,12 @@ public sealed class NativeMaaActionContext : IMaaActionContext, IDisposable
 
     public MaaBgrFrame? GetCachedImage()
     {
+        if (IsDisposed)
+            return null;
+
+        if (!CanTrackAdditionalLease())
+            return GetCachedImageManagedFallback();
+
         if (!TryGetCachedImagePooled(out var lease) || lease.Frame is null)
         {
             lease.Dispose();
@@ -709,12 +717,75 @@ public sealed class NativeMaaActionContext : IMaaActionContext, IDisposable
 
     public MaaBgrFrame? CaptureScreen()
     {
+        if (IsDisposed)
+            return null;
+
+        if (!CanTrackAdditionalLease())
+        {
+            if (!RefreshScreen())
+                return null;
+            return GetCachedImageManagedFallback();
+        }
+
         if (!TryCaptureScreenPooled(out var lease) || lease.Frame is null)
         {
             lease.Dispose();
             return null;
         }
         return TrackFrameLease(lease);
+    }
+
+    private bool CanTrackAdditionalLease()
+    {
+        lock (_leaseLock)
+            return !_disposed && (_trackedLeases is null || _trackedLeases.Count < MaxTrackedLeases);
+    }
+
+    private MaaBgrFrame? GetCachedImageManagedFallback()
+    {
+        if (_tryGetCachedImagePooledOverride is not null)
+        {
+            if (!_tryGetCachedImagePooledOverride(out var lease) || lease.Frame is null)
+            {
+                lease.Dispose();
+                return null;
+            }
+            try
+            {
+                return CopyToManagedFrame(lease.Frame);
+            }
+            finally
+            {
+                lease.Dispose();
+            }
+        }
+
+        var ctrl = GetControllerHandle();
+        if (ctrl == nint.Zero)
+            return null;
+
+        var imgBuf = MaaNativeInterop.MaaImageBufferCreate();
+        if (imgBuf == nint.Zero)
+            return null;
+
+        try
+        {
+            if (MaaNativeInterop.MaaControllerCachedImage(ctrl, imgBuf) == 0)
+                return null;
+            return CopyImageBuffer(imgBuf);
+        }
+        finally
+        {
+            MaaNativeInterop.MaaImageBufferDestroy(imgBuf);
+        }
+    }
+
+    private static MaaBgrFrame CopyToManagedFrame(MaaBgrFrame frame)
+    {
+        var byteCount = checked(frame.Stride * frame.Height);
+        var copy = new byte[byteCount];
+        Buffer.BlockCopy(frame.Data, 0, copy, 0, byteCount);
+        return new MaaBgrFrame(copy, frame.Width, frame.Height, frame.Channels, frame.Stride);
     }
 
     private MaaBgrFrame? TrackFrameLease(PooledFrameLease lease)
@@ -734,9 +805,21 @@ public sealed class NativeMaaActionContext : IMaaActionContext, IDisposable
                 return null;
             }
             _trackedLeases ??= [];
-            _trackedLeases.Add(lease);
+            if (_trackedLeases.Count < MaxTrackedLeases)
+            {
+                _trackedLeases.Add(lease);
+                return frame;
+            }
         }
-        return frame;
+
+        try
+        {
+            return CopyToManagedFrame(frame);
+        }
+        finally
+        {
+            lease.Dispose();
+        }
     }
 
     public bool Click(int x, int y, int contact = 0, int pressure = 1)
@@ -753,7 +836,7 @@ public sealed class NativeMaaActionContext : IMaaActionContext, IDisposable
 
     public MaaRecognitionDetail? GetRecognitionDetail(long recoId)
     {
-        if (_taskerHandle == nint.Zero || recoId == 0)
+        if (IsDisposed || _taskerHandle == nint.Zero || recoId == 0)
             return null;
 
         var nameBuf = MaaNativeInterop.MaaStringBufferCreate();

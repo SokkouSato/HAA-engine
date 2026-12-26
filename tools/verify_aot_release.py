@@ -633,7 +633,11 @@ def verify_aot_release(
 
     rss_samples = [v for v in (help_rss_mb, ver_rss_mb, doc_rss_mb) if v is not None]
     peak_rss_mb = round(max(rss_samples), 3) if rss_samples else None
-    if peak_rss_mb is not None and peak_rss_mb > max_rss_mb:
+    if peak_rss_mb is None:
+        raise RuntimeError(
+            "Failed to measure peak RSS (resident memory) for NativeAOT commands."
+        )
+    if peak_rss_mb > max_rss_mb:
         raise RuntimeError(
             f"Peak resident memory ({peak_rss_mb:.3f} MiB) exceeds limit {max_rss_mb:.2f} MiB."
         )
@@ -706,7 +710,7 @@ def verify_aot_release(
         "rssHelpPeakMb": help_rss_mb,
         "rssVersionPeakMb": ver_rss_mb,
         "rssDoctorPeakMb": doc_rss_mb,
-        "rssWithinBudget": (peak_rss_mb <= max_rss_mb) if peak_rss_mb is not None else None,
+        "rssWithinBudget": peak_rss_mb <= max_rss_mb,
         "bloatCheckPassed": True,
         "forbiddenArtifactsFound": [],
         "publishDirFileCount": len(publish_rel_files),

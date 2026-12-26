@@ -313,6 +313,27 @@ def test_verify_aot_release_fails_when_peak_rss_exceeds_limit(monkeypatch: pytes
             aot_gate.verify_aot_release(exe, skip_mcp=True)
 
 
+def test_verify_aot_release_fails_closed_when_rss_measurement_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run_no_rss(args, env=None, timeout=15.0):
+        if "--help" in args:
+            stdout = "haa - HAA-engine CLI\n"
+        elif "version" in args:
+            stdout = "haa-engine 0.1.0\n"
+        else:
+            stdout = json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+        return 0, stdout, "", None
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_no_rss)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_rss_none_") as tmp:
+        exe = Path(tmp) / "haa.exe"
+        exe.write_bytes(b"MZ" + b"\x00" * 1024)
+        with pytest.raises(RuntimeError, match="Failed to measure peak RSS"):
+            aot_gate.verify_aot_release(exe, skip_mcp=True)
+
+
 def test_verify_aot_release_fails_when_doctor_latency_exceeds_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_measure(args, runs=3, env=None):
         if "--help" in args:

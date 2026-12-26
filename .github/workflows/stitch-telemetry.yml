@@ -105,13 +105,18 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           npm install -g @google/stitch
           stitch enable loop
-          python tools/push_stitch_context.py `
-            --workspace "$env:STITCH_WORKSPACE" `
-            --mode "${{ inputs.mode || 'upsert' }}" `
-            --dry-run `
-            --run-dotnet-tests `
-            --haa-exe dist/win-x64/haa.exe `
-            --aot-metrics-json aot-metrics.json
+          $precheckArgs = @(
+            "tools/push_stitch_context.py",
+            "--workspace", "$env:STITCH_WORKSPACE",
+            "--mode", "${{ inputs.mode || 'upsert' }}",
+            "--dry-run",
+            "--haa-exe", "dist/win-x64/haa.exe",
+            "--aot-metrics-json", "aot-metrics.json"
+          )
+          if ("${{ inputs.dry_run }}" -eq "true") {
+            $precheckArgs += "--run-dotnet-tests"
+          }
+          python @precheckArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ("${{ inputs.dry_run }}" -ne "true") {
             $argsList = @(

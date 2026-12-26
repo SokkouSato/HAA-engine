@@ -2206,6 +2206,44 @@ os.replace(tmp, p)
                 {
                     recoPin.Free();
                 }
+
+                // 5. Bounded lease cap: 20+ CaptureScreen/GetCachedImage calls cap _trackedLeases at MaxTrackedLeases (8)
+                //    and fall back to GC-managed copies so long poll loops never pin gigabytes of pooled buffers.
+                using (var cappedCtx = CreateContext())
+                {
+                    var capturedFrames = new List<MaaBgrFrame>();
+                    for (var i = 0; i < 24; i++)
+                    {
+                        var frame = (i % 2 == 0) ? cappedCtx.CaptureScreen() : cappedCtx.GetCachedImage();
+                        Assert.NotNull(frame);
+                        Assert.Equal((byte)42, frame!.AsSpan()[0]);
+                        Assert.Equal((byte)84, frame.AsSpan()[^1]);
+                        capturedFrames.Add(frame);
+                        Assert.True(
+                            cappedCtx.TrackedLeaseCount <= NativeMaaActionContext.MaxTrackedLeases,
+                            $"TrackedLeaseCount {cappedCtx.TrackedLeaseCount} exceeded cap {NativeMaaActionContext.MaxTrackedLeases} on call {i + 1}");
+                    }
+                    Assert.Equal(NativeMaaActionContext.MaxTrackedLeases, cappedCtx.TrackedLeaseCount);
+                    Assert.Equal(24, capturedFrames.Count);
+                    // Fallback frames beyond the cap have exact managed backing array length (not oversized pooled bucket).
+                    Assert.Equal(expectedBgr720, capturedFrames[NativeMaaActionContext.MaxTrackedLeases].Data.Length);
+
+                    cappedCtx.Dispose();
+                    Assert.True(cappedCtx.IsDisposed);
+                    Assert.Equal(0, cappedCtx.TrackedLeaseCount);
+                }
+
+                // 6. GetRecognitionDetail after Dispose returns null without invoking native P/Invoke even with non-zero handle.
+                using (var disposedRecoCtx = new NativeMaaActionContext(
+                    sessionKey: "disposed-reco-guard",
+                    refreshScreenOverride: null,
+                    tryGetCachedImagePooledOverride: null,
+                    taskerHandleForTesting: (nint)0xBEEF))
+                {
+                    disposedRecoCtx.Dispose();
+                    Assert.True(disposedRecoCtx.IsDisposed);
+                    Assert.Null(disposedRecoCtx.GetRecognitionDetail(42));
+                }
             }
             finally
             {

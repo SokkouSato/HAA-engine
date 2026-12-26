@@ -817,22 +817,37 @@ public static class Program
         }
 
         // 2. MCP `haa_diagnose_inspect` reports Wave 1 native handlers by default
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
-            tmp.Root,
-            assets,
-            preferPipe: false,
-            maaOptions: new MaaBackendOptions(NativeHandlersMode: "auto"));
-        using var log = new StringWriter();
-        var mcp = new McpServer(client, PermissionPolicy.ReadOnly, log);
-        using var input = new StringReader("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"haa_diagnose_inspect","arguments":{}}}""" + "\n");
-        using var output = new StringWriter();
-        await mcp.RunAsync(input, output);
-        var resp = JsonNode.Parse(output.ToString().Trim())!.AsObject();
-        var checks = resp["result"]!["structuredContent"]!["checks"]!.AsArray();
-        var mcpNative = checks.OfType<JsonObject>().Single(c => c["id"]!.GetValue<string>() == "native_agent.handlers");
-        Assert.Equal("warn", mcpNative["status"]!.GetValue<string>());
-        Assert.Contains("ResourceRecord", mcpNative["message"]!.GetValue<string>());
-        Assert.Contains("missing_assets=avatar_index,traverse_metadata,traverse_images", mcpNative["detail"]!.GetValue<string>());
+        var prevLegacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+        var prevAvatarIndex = Environment.GetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH");
+        var prevOcrTiny = Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR");
+        Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", null);
+        Environment.SetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH", null);
+        Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", null);
+        try
+        {
+            await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
+                tmp.Root,
+                assets,
+                preferPipe: false,
+                maaOptions: new MaaBackendOptions(NativeHandlersMode: "auto"));
+            using var log = new StringWriter();
+            var mcp = new McpServer(client, PermissionPolicy.ReadOnly, log);
+            using var input = new StringReader("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"haa_diagnose_inspect","arguments":{}}}""" + "\n");
+            using var output = new StringWriter();
+            await mcp.RunAsync(input, output);
+            var resp = JsonNode.Parse(output.ToString().Trim())!.AsObject();
+            var checks = resp["result"]!["structuredContent"]!["checks"]!.AsArray();
+            var mcpNative = checks.OfType<JsonObject>().Single(c => c["id"]!.GetValue<string>() == "native_agent.handlers");
+            Assert.Equal("warn", mcpNative["status"]!.GetValue<string>());
+            Assert.Contains("ResourceRecord", mcpNative["message"]!.GetValue<string>());
+            Assert.Contains("missing_assets=avatar_index,traverse_metadata,traverse_images", mcpNative["detail"]!.GetValue<string>());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", prevLegacyRepo);
+            Environment.SetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH", prevAvatarIndex);
+            Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", prevOcrTiny);
+        }
     }
 
     private static string FindGoldenPath()
@@ -1540,6 +1555,26 @@ public static class Program
     }
 
     private static async Task TestNativeAssetLocatorAndExternalAssetsDoctorAsync()
+    {
+        var prevLegacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+        var prevAvatarIndex = Environment.GetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH");
+        var prevOcrTiny = Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR");
+        Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", null);
+        Environment.SetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH", null);
+        Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", null);
+        try
+        {
+            await RunNativeAssetLocatorAndExternalAssetsDoctorCoreAsync();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", prevLegacyRepo);
+            Environment.SetEnvironmentVariable("HAA_AVATAR_INDEX_V2_PATH", prevAvatarIndex);
+            Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", prevOcrTiny);
+        }
+    }
+
+    private static async Task RunNativeAssetLocatorAndExternalAssetsDoctorCoreAsync()
     {
         using var rootTmp = new TempDir();
         using var extTmp = new TempDir();

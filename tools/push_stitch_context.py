@@ -1009,6 +1009,19 @@ def _context_sort_timestamp(item: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_next_page_token(response: Any) -> str | None:
+    if not isinstance(response, dict):
+        return None
+    for container in (response, response.get("data"), response.get("pagination"), response.get("meta")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("nextPageToken", "next_page_token", "pageToken"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
 def find_remote_contexts_by_stream(
     stitch_cmd: list[str],
     workspace: str,
@@ -1016,13 +1029,26 @@ def find_remote_contexts_by_stream(
     envelopes: list[ContextEnvelope],
     cwd: Path,
 ) -> dict[str, str]:
-    """Query existing Stitch workspace contexts and match them by repo + stream annotations.
+    """Query existing Stitch workspace contexts across all pages and match them by repo + stream annotations.
 
     Selects the newest matching context ID deterministically when duplicates exist.
     Fails closed if the Stitch CLI command returns a non-zero exit code.
     """
-    resp = run_stitch_json(stitch_cmd, ["find", "contexts", "-w", workspace, "--json"], cwd=cwd)
-    items = _extract_context_items(resp)
+    items: list[dict[str, Any]] = []
+    page_token: str | None = None
+    seen_tokens: set[str] = set()
+    for _ in range(20):
+        cmd_args = ["find", "contexts", "-w", workspace, "--page-size", "100", "--json"]
+        if page_token:
+            cmd_args.extend(["--page-token", page_token])
+        resp = run_stitch_json(stitch_cmd, cmd_args, cwd=cwd)
+        items.extend(_extract_context_items(resp))
+        next_token = _extract_next_page_token(resp)
+        if not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+
     if not items:
         return {}
 
