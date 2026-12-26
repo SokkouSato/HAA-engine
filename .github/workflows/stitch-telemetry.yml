@@ -76,6 +76,9 @@ jobs:
       - name: Run Python telemetry unit tests
         run: python -m pytest tests/tools/test_stitch_context.py
 
+      - name: Build full solution (Release, warnings as errors) for live .NET test metrics
+        run: dotnet build Haa.Engine.sln -c Release -warnaserror
+
       - name: Publish NativeAOT haa.exe for live metrics
         run: |
           dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -warnaserror -o dist/win-x64
@@ -83,31 +86,46 @@ jobs:
       - name: Collect NativeAOT metrics (skip MCP for fast telemetry)
         shell: pwsh
         run: |
-          python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-size-mb 8.0 --skip-mcp | Out-File -FilePath aot-metrics.json -Encoding utf8
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $json = python tools/verify_aot_release.py `
+            --haa-exe dist/win-x64/haa.exe `
+            --max-size-mb 8.0 `
+            --max-cold-start-ms 1500.0 `
+            --max-rss-mb 46.0 `
+            --skip-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json | Out-File -FilePath aot-metrics.json -Encoding utf8
 
       - name: Install Stitch CLI and push telemetry contexts
         if: ${{ steps.stitch_auth.outputs.has_key == 'true' }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           npm install -g @google/stitch
           stitch enable loop
           python tools/push_stitch_context.py `
             --workspace "$env:STITCH_WORKSPACE" `
             --mode "${{ inputs.mode || 'upsert' }}" `
             --dry-run `
+            --run-dotnet-tests `
             --haa-exe dist/win-x64/haa.exe `
             --aot-metrics-json aot-metrics.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ("${{ inputs.dry_run }}" -ne "true") {
             $argsList = @(
               "tools/push_stitch_context.py",
               "--workspace", "$env:STITCH_WORKSPACE",
               "--mode", "${{ inputs.mode || 'upsert' }}",
+              "--run-dotnet-tests",
               "--haa-exe", "dist/win-x64/haa.exe",
               "--aot-metrics-json", "aot-metrics.json"
             )
             if ("${{ inputs.upload_docs }}" -eq "true") { $argsList += "--upload-docs" }
             if ("${{ inputs.trigger_loop }}" -eq "true") { $argsList += "--trigger-loop" }
             python @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
       - name: Note skipped live push when STITCH_API_KEY is unset

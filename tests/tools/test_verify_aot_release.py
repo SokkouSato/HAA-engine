@@ -121,32 +121,68 @@ def test_build_python_free_env_strips_on_disk_python_executable_dir() -> None:
         assert r"C:\Windows\System32" in entries
 
 
+def _sample_maa_checks(
+    *,
+    native_status: str = "ok",
+    maa_runtime_status: str = "warn",
+) -> list[dict[str, str]]:
+    return [
+        {"id": "runtime.identity", "category": "runtime", "status": "ok", "message": "identity ok"},
+        {"id": "maa.runtime", "category": "maa", "status": maa_runtime_status, "message": "MaaFramework.dll not found"},
+        {"id": "maa.adb", "category": "adb", "status": "warn", "message": "ADB not found"},
+        {"id": "maa.devices", "category": "device", "status": "info", "message": "No online devices"},
+        {
+            "id": "native_agent.handlers",
+            "category": "native_agent",
+            "status": native_status,
+            "message": "Registered 17 native handler(s).",
+        },
+    ]
+
+
 def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.MonkeyPatch) -> None:
     recorded_runs: list[tuple[list[str], dict[str, str] | None]] = []
     recorded_mcp_calls: list[dict] = []
 
-    def fake_run(args, **kwargs):
-        recorded_runs.append((list(args), kwargs.get("env")))
+    def fake_run_with_rss(args, env=None, timeout=15.0):
+        recorded_runs.append((list(args), env))
         if "--help" in args:
             stdout = "haa - HAA-engine CLI and stdio MCP server\n"
         elif "version" in args:
             stdout = "haa-engine 0.1.0\n"
         elif "doctor" in args:
-            stdout = json.dumps({"ok": True, "catalogLoaded": True})
+            stdout = json.dumps(
+                {
+                    "ok": True,
+                    "catalogLoaded": True,
+                    "checks": _sample_maa_checks(),
+                }
+            )
         else:
             raise AssertionError(f"Unexpected command: {args}")
-        return subprocess.CompletedProcess(args=args, returncode=0, stdout=stdout, stderr="")
+        return 0, stdout, "", 12 * 1024 * 1024  # 12.0 MiB peak RSS
 
-    async def fake_run_e2e(repo_root, dotnet_exe, assets_dir, haa_bin=None, agent_mode=None, child_env=None):
+    async def fake_run_e2e(
+        repo_root,
+        dotnet_exe,
+        assets_dir,
+        haa_bin=None,
+        agent_mode=None,
+        child_env=None,
+        standalone_backend=None,
+    ):
         recorded_mcp_calls.append(
             {
                 "haa_bin": haa_bin,
                 "agent_mode": agent_mode,
                 "child_env": child_env,
+                "standalone_backend": standalone_backend,
             }
         )
         return {
             "launchMode": "native-bin",
+            "standaloneBackend": standalone_backend or "dry-run",
+            "standaloneMaaChecksVerified": standalone_backend == "maa",
             "toolCount": 12,
             "negotiatedProtocol": "2025-03-26",
             "mcpSdkVersion": "1.0.0",
@@ -155,7 +191,10 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
     monkeypatch.setenv("PYTHON", "/fake/python")
     monkeypatch.setenv("PYTHONHOME", "/fake/pyhome")
     monkeypatch.setenv("PYTHONPATH", "/fake/pypath")
-    monkeypatch.setattr(aot_gate.subprocess, "run", fake_run)
+    monkeypatch.setenv("ANDROID_HOME", r"C:\Android\android-sdk")
+    monkeypatch.setenv("ANDROID_SDK_ROOT", r"C:\Android\android-sdk")
+    monkeypatch.setenv("HAA_ADB_PATH", r"C:\Android\android-sdk\platform-tools\adb.exe")
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_with_rss)
     monkeypatch.setattr(aot_gate.e2e_mcp_smoke, "run_e2e", fake_run_e2e)
 
     with tempfile.TemporaryDirectory(prefix="haa_aot_zero_py_") as tmp:
@@ -166,25 +205,48 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
 
     assert result["ok"] is True
     assert result["zeroPythonVerified"] is True
+    assert result["maaBackendVerified"] is True
+    assert result["doctorBackend"] == "maa"
+    assert result["maaDoctorChecks"] == {
+        "maa.runtime": "warn",
+        "maa.adb": "warn",
+        "maa.devices": "info",
+        "native_agent.handlers": "ok",
+    }
+    assert result["maxColdStartMs"] == 1500.0
+    assert result["maxRssMb"] == 46.0
+    assert result["peakRssMb"] == 12.0
+    assert result["rssWithinBudget"] is True
+    assert result["bloatCheckPassed"] is True
     assert result["mcpSmokeOk"] is True
+    assert result["mcpStandaloneMaaVerified"] is True
 
     doctor_invocations = [(args, env) for args, env in recorded_runs if "doctor" in args]
     assert len(doctor_invocations) == 3
     for doc_args, doc_env in doctor_invocations:
         assert "--standalone" in doc_args
+        assert "--backend" in doc_args
+        assert doc_args[doc_args.index("--backend") + 1] == "maa"
         assert "--agent-mode" in doc_args
         assert doc_args[doc_args.index("--agent-mode") + 1] == "disabled"
         assert doc_env is not None
         assert "PYTHON" not in doc_env
         assert "PYTHONHOME" not in doc_env
         assert "PYTHONPATH" not in doc_env
+        assert "ANDROID_HOME" not in doc_env
+        assert "ANDROID_SDK_ROOT" not in doc_env
+        assert "HAA_ADB_PATH" not in doc_env
 
     assert len(recorded_mcp_calls) == 1
     assert recorded_mcp_calls[0]["agent_mode"] == "disabled"
+    assert recorded_mcp_calls[0]["standalone_backend"] == "maa"
     assert recorded_mcp_calls[0]["child_env"] is not None
     assert "PYTHONPATH" not in recorded_mcp_calls[0]["child_env"]
+    assert "ANDROID_HOME" not in recorded_mcp_calls[0]["child_env"]
+    assert "ANDROID_SDK_ROOT" not in recorded_mcp_calls[0]["child_env"]
+    assert "HAA_ADB_PATH" not in recorded_mcp_calls[0]["child_env"]
 
-    # Opting out of zero_python reports zeroPythonVerified=False and omits --agent-mode disabled
+    # Opting out of zero_python reports zeroPythonVerified=False and omits --backend maa / --agent-mode disabled
     recorded_runs.clear()
     with tempfile.TemporaryDirectory(prefix="haa_aot_py_optout_") as tmp:
         exe = Path(tmp) / "haa.exe"
@@ -193,6 +255,280 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
         optout_result = aot_gate.verify_aot_release(exe, max_size_mb=8.0, skip_mcp=True, zero_python=False)
 
     assert optout_result["zeroPythonVerified"] is False
+    assert optout_result["maaBackendVerified"] is False
+    assert optout_result["doctorBackend"] == "dry-run"
     doctor_optout = [args for args, _ in recorded_runs if "doctor" in args]
     assert doctor_optout
+    assert all("--backend" not in args for args in doctor_optout)
     assert all("--agent-mode" not in args for args in doctor_optout)
+
+
+def test_validate_maa_doctor_checks_accepts_warn_and_rejects_missing_or_error() -> None:
+    # Standalone deployment without optional asset pack may emit warn on native_agent.handlers
+    warn_ok = aot_gate.validate_maa_doctor_checks({"checks": _sample_maa_checks(native_status="warn")})
+    assert warn_ok["native_agent.handlers"] == "warn"
+
+    # Missing maa.runtime must fail
+    missing_runtime = [c for c in _sample_maa_checks() if c["id"] != "maa.runtime"]
+    with pytest.raises(RuntimeError, match="missing required diagnostic check"):
+        aot_gate.validate_maa_doctor_checks({"checks": missing_runtime})
+
+    # Missing native_agent.handlers must fail
+    missing_handlers = [c for c in _sample_maa_checks() if c["id"] != "native_agent.handlers"]
+    with pytest.raises(RuntimeError, match="missing required diagnostic check"):
+        aot_gate.validate_maa_doctor_checks({"checks": missing_handlers})
+
+    # Error on native_agent.handlers must fail
+    with pytest.raises(RuntimeError, match="status 'error'"):
+        aot_gate.validate_maa_doctor_checks({"checks": _sample_maa_checks(native_status="error")})
+
+    # Error on maa.runtime must fail
+    with pytest.raises(RuntimeError, match="status 'error'"):
+        aot_gate.validate_maa_doctor_checks({"checks": _sample_maa_checks(maa_runtime_status="error")})
+
+    # Missing checks array altogether must fail
+    with pytest.raises(RuntimeError, match="missing 'checks' array"):
+        aot_gate.validate_maa_doctor_checks({"ok": True, "catalogLoaded": True})
+
+
+def test_verify_aot_release_fails_when_peak_rss_exceeds_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run_high_rss(args, env=None, timeout=15.0):
+        if "--help" in args:
+            stdout = "haa - HAA-engine CLI\n"
+            rss_bytes = 20 * 1024 * 1024
+        elif "version" in args:
+            stdout = "haa-engine 0.1.0\n"
+            rss_bytes = 20 * 1024 * 1024
+        else:
+            stdout = json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+            rss_bytes = 50 * 1024 * 1024  # 50 MiB > 46 MiB default limit
+        return 0, stdout, "", rss_bytes
+
+    monkeypatch.setattr(aot_gate, "_run_command_with_rss", fake_run_high_rss)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_rss_") as tmp:
+        exe = Path(tmp) / "haa.exe"
+        exe.write_bytes(b"MZ" + b"\x00" * 1024)
+        with pytest.raises(RuntimeError, match="Peak resident memory"):
+            aot_gate.verify_aot_release(exe, skip_mcp=True)
+
+
+def test_verify_aot_release_fails_when_doctor_latency_exceeds_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_measure(args, runs=3, env=None):
+        if "--help" in args:
+            return 120.0, 100.0, 10.0, "haa - HAA-engine CLI\n"
+        if "version" in args:
+            return 90.0, 80.0, 10.0, "haa-engine 0.1.0\n"
+        return 1700.0, 1600.0, 15.0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+
+    monkeypatch.setattr(aot_gate, "measure_command_with_rss", fake_measure)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_latency_") as tmp:
+        exe = Path(tmp) / "haa.exe"
+        exe.write_bytes(b"MZ" + b"\x00" * 1024)
+        with pytest.raises(RuntimeError, match="Cold-start median latency for doctor"):
+            aot_gate.verify_aot_release(exe, skip_mcp=True)
+
+
+def test_verify_aot_release_rejects_forbidden_bloat_in_publish_dir_and_zip(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = aot_gate.find_forbidden_bloat_artifacts(
+        [
+            "haa.exe",
+            "README.md",
+            "skills/haa-operator/SKILL.md",
+            "python312.dll",
+            "bin/Python.exe",
+            "libs/libopenblas64_.dll",
+            "ext/cv2.pyd",
+            "__pycache__/mod.pyc",
+        ]
+    )
+    assert found == [
+        "__pycache__/mod.pyc",
+        "bin/Python.exe",
+        "ext/cv2.pyd",
+        "libs/libopenblas64_.dll",
+        "python312.dll",
+    ]
+
+    # Publish directory bloat must fail before invoking binary
+    with tempfile.TemporaryDirectory(prefix="haa_aot_pub_bloat_") as tmp:
+        tmp_path = Path(tmp)
+        exe = tmp_path / "haa.exe"
+        exe.write_bytes(b"MZ" + b"\x00" * 1024)
+        (tmp_path / "python312.dll").write_bytes(b"MZ")
+        with pytest.raises(RuntimeError, match="Publish output directory contains forbidden"):
+            aot_gate.verify_aot_release(exe, skip_mcp=True)
+
+    # Zip archive bloat must fail
+    def fake_measure(args, runs=3, env=None):
+        if "--help" in args:
+            return 50.0, 40.0, 10.0, "haa - HAA-engine CLI\n"
+        if "version" in args:
+            return 40.0, 35.0, 10.0, "haa-engine 0.1.0\n"
+        return 80.0, 75.0, 12.0, json.dumps({"ok": True, "catalogLoaded": True, "checks": _sample_maa_checks()})
+
+    monkeypatch.setattr(aot_gate, "measure_command_with_rss", fake_measure)
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_zip_bloat_") as tmp:
+        tmp_path = Path(tmp)
+        exe = tmp_path / "haa.exe"
+        exe.write_bytes(b"MZ" + b"\x00" * 1024)
+        zpath = tmp_path / "release.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.write(exe, arcname="haa.exe")
+            zf.writestr("deps/libopenblas_64.dll", b"fake-blas")
+        with pytest.raises(RuntimeError, match="Release zip contains forbidden"):
+            aot_gate.verify_aot_release(exe, zip_path=zpath, skip_mcp=True)
+
+
+def test_parse_proc_status_rss_and_real_subprocess_rss_measurement() -> None:
+    sample_status = "Name:\thaa\nVmPeak:\t   65536 kB\nVmHWM:\t   18432 kB\nVmRSS:\t   12288 kB\n"
+    assert aot_gate._parse_proc_status_rss_bytes(sample_status) == 18432 * 1024
+
+    rss_only = "Name:\thaa\nVmRSS:\t   10240 kB\n"
+    assert aot_gate._parse_proc_status_rss_bytes(rss_only) == 10240 * 1024
+
+    rc, stdout, stderr, peak_rss_bytes = aot_gate._run_command_with_rss(
+        [sys.executable, "-c", "print('haa-rss-ok')"]
+    )
+    assert rc == 0
+    assert stdout.strip() == "haa-rss-ok"
+    assert stderr == ""
+    assert peak_rss_bytes is not None and peak_rss_bytes > 0
+
+
+def test_strip_adb_env_strips_android_vars_and_platform_tools_preserving_system_dirs() -> None:
+    base_env = {
+        "Path": ";".join(
+            [
+                r"C:\Android\android-sdk\platform-tools",
+                r"C:\Users\runneradmin\AppData\Local\Android\Sdk\platform-tools",
+                r"D:\tools\adb.exe",
+                r"C:\Program Files\dotnet",
+                r"C:\Windows\System32",
+                r"C:\Windows",
+                r"C:\Windows\System32\Wbem",
+            ]
+        ),
+        "ANDROID_HOME": r"C:\Android\android-sdk",
+        "ANDROID_SDK_ROOT": r"C:\Android\android-sdk",
+        "HAA_ADB_PATH": r"C:\Android\android-sdk\platform-tools\adb.exe",
+        "SYSTEMROOT": r"C:\Windows",
+        "DOTNET_ROOT": r"C:\Program Files\dotnet",
+    }
+
+    scrubbed = aot_gate.strip_adb_env(base_env, pathsep=";")
+
+    assert "ANDROID_HOME" not in scrubbed
+    assert "ANDROID_SDK_ROOT" not in scrubbed
+    assert "HAA_ADB_PATH" not in scrubbed
+    assert scrubbed["SYSTEMROOT"] == r"C:\Windows"
+    assert scrubbed["DOTNET_ROOT"] == r"C:\Program Files\dotnet"
+
+    entries = scrubbed["Path"].split(";")
+    assert entries == [
+        r"C:\Program Files\dotnet",
+        r"C:\Windows\System32",
+        r"C:\Windows",
+        r"C:\Windows\System32\Wbem",
+    ]
+
+
+def test_strip_adb_env_strips_on_disk_adb_executable_dir() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_adb_dir_") as tmp:
+        tmp_path = Path(tmp)
+        adb_dir = tmp_path / "custom_adb"
+        keep_dir = tmp_path / "native_tools"
+        adb_dir.mkdir()
+        keep_dir.mkdir()
+        (adb_dir / "adb.exe").write_bytes(b"MZ")
+
+        base_env = {
+            "PATH": f"{adb_dir};{keep_dir};{r'C:\Windows\System32'}",
+        }
+        scrubbed = aot_gate.strip_adb_env(base_env, pathsep=";")
+        entries = scrubbed["PATH"].split(";")
+        assert str(adb_dir) not in entries
+        assert str(keep_dir) in entries
+        assert r"C:\Windows\System32" in entries
+
+
+def test_run_command_with_rss_windows_uses_temp_files_and_bounded_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class FakePopenOk:
+        def __init__(self, args, stdout=None, stderr=None, env=None):
+            assert stdout is not subprocess.PIPE
+            assert stderr is not subprocess.PIPE
+            self._stdout = stdout
+            self._stderr = stderr
+            self._handle = 12345
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append("exit_popen")
+
+        def wait(self, timeout=None):
+            events.append(f"wait:{timeout}")
+            self._stdout.write(b"ok-stdout\n")
+            self._stderr.write(b"ok-stderr\n")
+            return 0
+
+        def communicate(self, *args, **kwargs):
+            raise AssertionError("communicate() must not be called on Windows")
+
+    monkeypatch.setattr(aot_gate.sys, "platform", "win32")
+    monkeypatch.setattr(aot_gate.subprocess, "Popen", FakePopenOk)
+    monkeypatch.setattr(
+        aot_gate,
+        "_get_windows_peak_rss_bytes",
+        lambda handle: (events.append(f"rss:{handle}") or 16 * 1024 * 1024),
+    )
+
+    rc, stdout, stderr, peak_rss = aot_gate._run_command_with_rss(["haa.exe", "doctor"], timeout=15.0)
+    assert rc == 0
+    assert stdout == "ok-stdout\n"
+    assert stderr == "ok-stderr\n"
+    assert peak_rss == 16 * 1024 * 1024
+    assert events == ["wait:15.0", "rss:12345", "exit_popen"]
+
+    # Timeout path must kill() and wait(timeout=5), never calling communicate()
+    timeout_events: list[str] = []
+
+    class FakePopenTimeout:
+        def __init__(self, args, stdout=None, stderr=None, env=None):
+            self._args = args
+            self._handle = 99999
+            self.returncode = None
+            self._killed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            timeout_events.append("exit_popen")
+
+        def wait(self, timeout=None):
+            timeout_events.append(f"wait:{timeout}")
+            if not self._killed:
+                raise subprocess.TimeoutExpired(self._args, timeout)
+            return -9
+
+        def kill(self):
+            timeout_events.append("kill")
+            self._killed = True
+
+        def communicate(self, *args, **kwargs):
+            raise AssertionError("communicate() must not be called on Windows timeout")
+
+    monkeypatch.setattr(aot_gate.subprocess, "Popen", FakePopenTimeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        aot_gate._run_command_with_rss(["haa.exe", "doctor"], timeout=15.0)
+    assert timeout_events == ["wait:15.0", "kill", "wait:5", "exit_popen"]
+

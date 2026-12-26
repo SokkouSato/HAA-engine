@@ -225,6 +225,7 @@ async def run_e2e(
     haa_bin: Path | None = None,
     agent_mode: str | None = None,
     child_env: dict[str, str] | None = None,
+    standalone_backend: str | None = None,
 ) -> dict:
     _bootstrap_sdk()
     from mcp import ClientSession, StdioServerParameters
@@ -232,6 +233,7 @@ async def run_e2e(
 
     cmd_exe, cmd_prefix, launch_mode = resolve_cli_invocation(repo_root, dotnet_exe, haa_bin)
     agent_mode_args = ["--agent-mode", agent_mode] if agent_mode else []
+    standalone_backend_args = ["--backend", standalone_backend] if standalone_backend else []
 
     with tempfile.TemporaryDirectory(prefix="haa_engine_e2e_") as tmp:
         tmp_path = Path(tmp)
@@ -528,6 +530,7 @@ async def run_e2e(
                     "--allow-config-write",
                     "--allow-screen",
                     "--read-only",
+                    *standalone_backend_args,
                     *agent_mode_args,
                 ],
                 env=child_env,
@@ -568,7 +571,28 @@ async def run_e2e(
 
                     ro_diag = await ro_session.call_tool("haa_diagnose_inspect", arguments={})
                     assert not _is_error(ro_diag)
-                    assert _structured(ro_diag)["ok"] is True
+                    ro_diag_data = _structured(ro_diag)
+                    assert ro_diag_data["ok"] is True
+                    standalone_maa_verified = False
+                    if standalone_backend == "maa":
+                        ro_checks = ro_diag_data.get("checks")
+                        assert isinstance(ro_checks, list), f"Expected checks list in standalone maa diagnose: {ro_diag_data}"
+                        ro_check_map = {
+                            str(c.get("id", "")).strip(): str(c.get("status", "")).strip().lower()
+                            for c in ro_checks
+                            if isinstance(c, dict) and c.get("id")
+                        }
+                        assert "maa.runtime" in ro_check_map, f"Missing maa.runtime check: {ro_check_map}"
+                        assert "native_agent.handlers" in ro_check_map, (
+                            f"Missing native_agent.handlers check: {ro_check_map}"
+                        )
+                        assert all(st != "error" for st in ro_check_map.values()), (
+                            f"Unexpected error check in standalone maa diagnose: {ro_check_map}"
+                        )
+                        assert ro_check_map["native_agent.handlers"] in {"ok", "warn"}, (
+                            f"Unexpected native_agent.handlers status: {ro_check_map['native_agent.handlers']!r}"
+                        )
+                        standalone_maa_verified = True
 
                     ro_plan = await ro_session.call_tool(
                         "haa_plan_ap",
@@ -596,6 +620,8 @@ async def run_e2e(
             return {
                 "launchMode": launch_mode,
                 "agentMode": agent_mode or "auto",
+                "standaloneBackend": standalone_backend or "dry-run",
+                "standaloneMaaChecksVerified": standalone_maa_verified,
                 "assetsSource": assets_source,
                 "mcpSdkVersion": version("mcp"),
                 "negotiatedProtocol": _protocol_version(init_res),
@@ -637,6 +663,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional --agent-mode value passed to haa serve and haa mcp (e.g. disabled).",
     )
+    parser.add_argument(
+        "--standalone-backend",
+        choices=["dry-run", "maa"],
+        default=None,
+        help="Optional --backend value passed to standalone read-only haa mcp in Session 2 (e.g. maa).",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -652,6 +684,7 @@ def main(argv: list[str] | None = None) -> int:
                 assets_dir,
                 haa_bin=haa_bin,
                 agent_mode=args.agent_mode,
+                standalone_backend=args.standalone_backend,
             ),
             timeout=60,
         )

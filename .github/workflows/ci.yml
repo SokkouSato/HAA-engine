@@ -53,6 +53,7 @@ jobs:
 
   native-aot-win-x64:
     runs-on: windows-latest
+    timeout-minutes: 15
     needs: build-and-test
     steps:
       - name: Checkout repository
@@ -75,16 +76,18 @@ jobs:
         run: |
           dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -warnaserror -o dist/win-x64
 
-      - name: Verify NativeAOT binary size, cold-start latency, zero-Python mode, and live MCP E2E smoke
+      - name: Verify NativeAOT binary size, cold-start latency, peak RSS, bloat, zero-Python MAA mode, and live MCP E2E smoke
         shell: pwsh
         run: |
-          $json = python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-size-mb 8.0
+          $json = python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-size-mb 8.0 --max-cold-start-ms 1500.0 --max-rss-mb 46.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $json
           $metrics = $json | ConvertFrom-Json
           "### NativeAOT win-x64 Verification" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- haa.exe size: $($metrics.haaExeMb) MB ($($metrics.haaExeBytes) bytes, ideal < 5 MB: $($metrics.meetsIdealUnder5Mb))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Zero-Python verified (--agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Peak RSS: $($metrics.peakRssMb) MiB (limit <= $($metrics.maxRssMb) MiB, within budget: $($metrics.rssWithinBudget))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Zero Python/OpenBLAS bloat check: $($metrics.bloatCheckPassed)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Zero-Python verified (--backend maa --agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified) (maaBackendVerified=$($metrics.maaBackendVerified))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol), standaloneMaa=$($metrics.mcpStandaloneMaaVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

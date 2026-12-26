@@ -140,6 +140,8 @@ def test_real_repo_collectors_produce_clean_schema_valid_payloads() -> None:
     assert qual.data_source == "haa-engine-ci-and-aot-metrics"
     assert qual.data["nativeAot"]["budgetMb"] == 8.0
     assert qual.data["tests"]["goldenFixtures"]["waveFixtureCount"] >= 11
+    assert qual.data["tests"]["goldenFixtures"]["supportRulesGoldenCases"] == 40
+    assert qual.data["tests"]["goldenFixtures"]["supportReplayCases"] == 9
     stitch_ctx.assert_payload_clean(qual.to_stitch_body())
 
 
@@ -186,6 +188,8 @@ def test_push_telemetry_upsert_persists_ids_and_updates_on_second_run() -> None:
 
     def fake_run_stitch_json(stitch_cmd: list[str], args: list[str], cwd: Path, timeout_s: int = 60) -> dict:
         calls.append(list(args))
+        if args[:2] == ["find", "contexts"]:
+            return {"success": True, "data": {"items": []}}
         if args[:2] == ["create", "context"] and "--schema" in args:
             return {"title": "create context payload schema", "properties": {"body": {"required": ["data", "description"]}}}
         if args[:2] == ["edit", "context"] and "--schema" in args:
@@ -265,3 +269,192 @@ def test_resolve_stitch_command_prefers_node_for_windows_cmd_shim() -> None:
 
         resolved = stitch_ctx.resolve_stitch_command(str(shim))
         assert resolved == [str(node), str(js)]
+
+
+def test_push_telemetry_upsert_resolves_remote_contexts_and_picks_newest_duplicate() -> None:
+    calls: list[list[str]] = []
+
+    remote_contexts = [
+        # Unrelated repo should be ignored even with matching stream name
+        {
+            "id": "ctx-other-repo",
+            "dataSource": "haa-engine-migration-audit",
+            "annotations": {"repo": "OtherOrg/OtherRepo", "stream": "haa_engine_migration_coverage"},
+            "updatedAt": "2026-12-30T00:00:00Z",
+        },
+        # Older duplicate for migration stream
+        {
+            "id": "ctx-mig-old",
+            "dataSource": "haa-engine-migration-audit",
+            "annotations": {"repo": stitch_ctx.DEFAULT_REPO_SLUG, "stream": "haa_engine_migration_coverage"},
+            "updatedAt": "2026-12-20T00:00:00Z",
+        },
+        # Newer duplicate for migration stream (must win deterministically)
+        {
+            "id": "ctx-mig-new",
+            "dataSource": "haa-engine-migration-audit",
+            "annotations": {"repo": stitch_ctx.DEFAULT_REPO_SLUG, "stream": "haa_engine_migration_coverage"},
+            "updatedAt": "2026-12-25T12:00:00Z",
+        },
+        # Existing context for health stream
+        {
+            "id": "ctx-health-1",
+            "dataSource": "haa-engine-doctor-and-ledger",
+            "annotations": {"repo": stitch_ctx.DEFAULT_REPO_SLUG, "stream": "haa_engine_runtime_health"},
+            "createdAt": "2026-12-24T00:00:00Z",
+        },
+    ]
+
+    def fake_run_stitch_json(stitch_cmd: list[str], args: list[str], cwd: Path, timeout_s: int = 60) -> dict:
+        calls.append(list(args))
+        if args[:2] == ["find", "contexts"]:
+            return {"success": True, "data": {"items": remote_contexts}}
+        if args[:2] == ["create", "context"] and "--schema" in args:
+            return {"title": "create schema", "properties": {"body": {"required": ["data", "description"]}}}
+        if args[:2] == ["edit", "context"] and "--schema" in args:
+            return {"title": "edit schema", "properties": {"body": {"required": []}}}
+        if args[:2] == ["edit", "context"]:
+            return {"success": True, "data": {"id": args[2]}}
+        raise AssertionError(f"Unexpected stitch call: {args}")
+
+    with tempfile.TemporaryDirectory(prefix="haa_stitch_remote_") as tmp:
+        # Missing state file (simulates ephemeral CI runner)
+        state_file = Path(tmp) / ".stitch-context-ids.json"
+        doctor_file = Path(tmp) / "doctor.json"
+        doctor_file.write_text(
+            json.dumps({"ok": True, "overallStatus": "healthy", "catalogLoaded": True, "checks": []}),
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(stitch_ctx, "resolve_stitch_command", return_value=["stitch"]), mock.patch.object(
+            stitch_ctx, "run_stitch_json", side_effect=fake_run_stitch_json
+        ):
+            dry_res = stitch_ctx.push_telemetry(
+                repo_root=REPO_ROOT,
+                workspace="ws-ci",
+                mode="upsert",
+                dry_run=True,
+                streams=("migration", "health"),
+                state_file=state_file,
+                doctor_json=doctor_file,
+                skip_gh=True,
+                skip_replay_gate=True,
+            )
+            assert dry_res["ok"] is True
+            assert dry_res["schemaCheck"]["editSchemaTitle"] == "edit schema"
+            assert [(c["stream"], c["action"], c["contextId"]) for c in dry_res["contexts"]] == [
+                ("haa_engine_migration_coverage", "edit", "ctx-mig-new"),
+                ("haa_engine_runtime_health", "edit", "ctx-health-1"),
+            ]
+            assert any(c[:2] == ["find", "contexts"] for c in calls)
+
+            live_res = stitch_ctx.push_telemetry(
+                repo_root=REPO_ROOT,
+                workspace="ws-ci",
+                mode="upsert",
+                dry_run=False,
+                streams=("migration", "health"),
+                state_file=state_file,
+                doctor_json=doctor_file,
+                skip_gh=True,
+                skip_replay_gate=True,
+            )
+            assert [(c["stream"], c["action"], c["contextId"]) for c in live_res["contexts"]] == [
+                ("haa_engine_migration_coverage", "edit", "ctx-mig-new"),
+                ("haa_engine_runtime_health", "edit", "ctx-health-1"),
+            ]
+            saved = stitch_ctx.load_context_state(state_file)
+            assert saved["contexts"] == {
+                "haa_engine_migration_coverage": "ctx-mig-new",
+                "haa_engine_runtime_health": "ctx-health-1",
+            }
+
+
+def test_push_telemetry_upsert_fails_closed_when_find_contexts_errors() -> None:
+    def failing_run_stitch_json(stitch_cmd: list[str], args: list[str], cwd: Path, timeout_s: int = 60) -> dict:
+        if args[:2] == ["find", "contexts"]:
+            raise RuntimeError("Stitch CLI failed (exit=1): find contexts")
+        raise AssertionError(f"Should not proceed after find contexts error: {args}")
+
+    with tempfile.TemporaryDirectory(prefix="haa_stitch_fail_") as tmp:
+        state_file = Path(tmp) / ".stitch-context-ids.json"
+        with mock.patch.object(stitch_ctx, "resolve_stitch_command", return_value=["stitch"]), mock.patch.object(
+            stitch_ctx, "run_stitch_json", side_effect=failing_run_stitch_json
+        ):
+            with pytest.raises(RuntimeError, match="find contexts"):
+                stitch_ctx.push_telemetry(
+                    repo_root=REPO_ROOT,
+                    workspace="ws-ci",
+                    mode="upsert",
+                    dry_run=False,
+                    streams=("migration",),
+                    state_file=state_file,
+                    skip_gh=True,
+                    skip_replay_gate=True,
+                )
+
+
+def test_collect_aot_metrics_propagates_rss_bloat_and_maa_fields() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_stitch_aot_") as tmp:
+        metrics_path = Path(tmp) / "aot-metrics.json"
+        metrics_path.write_text(
+            json.dumps(
+                {
+                    "ok": True,
+                    "haaExeBytes": 4 * 1024 * 1024,
+                    "haaExeMb": 4.0,
+                    "maxSizeMb": 8.0,
+                    "meetsIdealUnder5Mb": True,
+                    "maxColdStartMs": 1500.0,
+                    "coldStartHelpFirstMs": 45.0,
+                    "coldStartHelpMedianMs": 32.0,
+                    "coldStartDoctorFirstMs": 110.0,
+                    "coldStartDoctorMedianMs": 95.0,
+                    "maxRssMb": 46.0,
+                    "peakRssMb": 18.5,
+                    "rssWithinBudget": True,
+                    "bloatCheckPassed": True,
+                    "doctorBackend": "maa",
+                    "maaBackendVerified": True,
+                    "zeroPythonVerified": True,
+                    "mcpSmokeOk": True,
+                    "mcpToolCount": 12,
+                }
+            ),
+            encoding="utf-8",
+        )
+        metrics = stitch_ctx._collect_aot_metrics(haa_exe=None, aot_metrics_json=metrics_path)
+        stitch_ctx.assert_payload_clean(metrics)
+        assert metrics["measured"] is True
+        assert metrics["maxColdStartMs"] == 1500.0
+        assert metrics["maxRssMb"] == 46.0
+        assert metrics["peakRssMb"] == 18.5
+        assert metrics["rssWithinBudget"] is True
+        assert metrics["bloatCheckPassed"] is True
+        assert metrics["doctorBackend"] == "maa"
+        assert metrics["maaBackendVerified"] is True
+        assert metrics["zeroPythonVerified"] is True
+
+
+def test_main_wires_run_dotnet_tests_flag() -> None:
+    captured: dict = {}
+
+    def fake_push_telemetry(**kwargs):
+        captured.update(kwargs)
+        return {"ok": True}
+
+    with mock.patch.object(stitch_ctx, "push_telemetry", side_effect=fake_push_telemetry):
+        rc = stitch_ctx.main(
+            [
+                "--workspace",
+                "ws-1",
+                "--dry-run",
+                "--run-dotnet-tests",
+                "--streams",
+                "quality",
+            ]
+        )
+    assert rc == 0
+    assert captured["run_dotnet_tests"] is True
+    assert captured["dry_run"] is True
+    assert captured["streams"] == ("quality",)
