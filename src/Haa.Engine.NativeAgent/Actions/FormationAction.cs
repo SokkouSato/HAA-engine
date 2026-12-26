@@ -573,7 +573,9 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
 
         var supportTargetPos = GetSupportTargetPos(teamData);
         var targetRoleMap = BuildTargetRoleMap(teamData, supportTargetPos);
-        var maxRequiredSlot = targetRoleMap.Keys.Count > 0 ? targetRoleMap.Keys.Max() : 1;
+        var maxRequiredSlot = 1;
+        foreach (var slotKey in targetRoleMap.Keys)
+            if (slotKey > maxRequiredSlot) maxRequiredSlot = slotKey;
 
         var rawTitleItems = rawTitle.FilteredResults.Count > 0 ? rawTitle.FilteredResults : rawTitle.AllResults;
         var titleResults = NormalizeTitleBoxes(rawTitleItems, minSlots: maxRequiredSlot);
@@ -594,7 +596,9 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         }
 
         var combatRolePlan = BuildCombatRolePlan(targetRoleMap, supportSourcePos, supportTargetPos, titleResults.Count);
-        var expectedCombatRoles = targetRoleMap.Values.Count(v => !string.Equals(v, "SUPPORT", StringComparison.OrdinalIgnoreCase));
+        var expectedCombatRoles = 0;
+        foreach (var v in targetRoleMap.Values)
+            if (!string.Equals(v, "SUPPORT", StringComparison.OrdinalIgnoreCase)) expectedCombatRoles++;
         if (combatRolePlan.Count != expectedCombatRoles)
         {
             _log?.Invoke($"[Formation] incomplete slot recognition ({titleResults.Count} titles, planned {combatRolePlan.Count}/{expectedCombatRoles}).");
@@ -764,10 +768,13 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
 
         var supportTargetPos = GetSupportTargetPos(teamData);
         var targetRoleMap = BuildTargetRoleMap(teamData, supportTargetPos);
-        var ownSlots = targetRoleMap
-            .Where(kv => !string.Equals(kv.Value, "SUPPORT", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(kv => kv.Key)
-            .ToList();
+        var ownSlots = new List<(int Pos, string RoleKey)>();
+        foreach (var (k, v) in targetRoleMap)
+        {
+            if (!string.Equals(v, "SUPPORT", StringComparison.OrdinalIgnoreCase))
+                ownSlots.Add((k, v));
+        }
+        ownSlots.Sort((a, b) => a.Pos.CompareTo(b.Pos));
 
         if (ownSlots.Count == 0 || ownSlots.Count > TeamModalSlotX.Length)
             return false;
@@ -850,10 +857,13 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
             return false;
 
         var teamCommunity = ReadString(teamData["community"]);
-        var arSlots = expectedChars
-            .Select(e => (e.Pos, Ar: ReadString(e.CharObj["AR"])))
-            .Where(x => !string.IsNullOrEmpty(x.Ar))
-            .ToList();
+        var arSlots = new List<(int Pos, string Ar)>();
+        foreach (var (pos, charObj) in expectedChars)
+        {
+            var arName = ReadString(charObj["AR"]);
+            if (!string.IsNullOrEmpty(arName))
+                arSlots.Add((pos, arName));
+        }
 
         if (string.IsNullOrEmpty(teamCommunity) && arSlots.Count == 0)
             return true;

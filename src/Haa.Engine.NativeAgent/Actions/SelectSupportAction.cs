@@ -1050,8 +1050,16 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                     var targets = new List<SupportTargetCharacter> { new(charName, charId, []) };
                     var ars = string.IsNullOrEmpty(arName) ? new HashSet<string>() : new HashSet<string> { arName };
                     EnrichCardsWithCharacterAndAr(context, frame, cards, targets, ars, "AND", metadata, false);
-                    cards = cards.Where(c => string.Equals(c.CharacterName, charName, StringComparison.OrdinalIgnoreCase) &&
-                        (charId == 0 || c.CharacterId == 0 || c.CharacterId == charId)).ToList();
+                    var filtered = new List<SupportCandidateCard>(cards.Count);
+                    foreach (var card in cards)
+                    {
+                        if (string.Equals(card.CharacterName, charName, StringComparison.OrdinalIgnoreCase) &&
+                            (charId == 0 || card.CharacterId == 0 || card.CharacterId == charId))
+                        {
+                            filtered.Add(card);
+                        }
+                    }
+                    cards = filtered;
                 }
 
                 tabCandidates.AddRange(cards);
@@ -2047,7 +2055,9 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 }
                 else if (metadata.CharacterEntries.TryGetValue(tchar.Name, out var cmap))
                 {
-                    foreach (var k in cmap.Keys.OrderBy(x => x, StringComparer.Ordinal))
+                    var keys = new List<string>(cmap.Keys);
+                    keys.Sort(StringComparer.Ordinal);
+                    foreach (var k in keys)
                         if (int.TryParse(k, NumberStyles.Integer, CultureInfo.InvariantCulture, out var iv))
                             variantIds.Add(iv);
                 }
@@ -2087,7 +2097,10 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
         if (targetArNames.Count > 0 && arFallback.Count > 0)
         {
-            var targetCharNames = new HashSet<string>(targetChars.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            var targetCharNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in targetChars) targetCharNames.Add(t.Name);
+            var sortedArNames = new List<string>(targetArNames);
+            sortedArNames.Sort(StringComparer.Ordinal);
             foreach (var card in arFallback)
             {
                 if (matchLogic == "AND" && targetCharNames.Count > 0 &&
@@ -2100,7 +2113,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
                 var arRoi = new MaaRect(595, card.BandY0, 145, Math.Max(40, card.BandY1 - card.BandY0));
                 var matchedAr = "";
-                foreach (var arName in targetArNames.OrderBy(x => x, StringComparer.Ordinal))
+                foreach (var arName in sortedArNames)
                 {
                     var arRes = context.RunRecognition("TraverseMatch", frame, BuildTraverseArOverride(arName, arRoi));
                     if (Wave2ActionHelpers.IsRecognitionHit(arRes))
