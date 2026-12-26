@@ -62,10 +62,24 @@ jobs:
       - name: Install Python test & MCP SDK dependencies
         run: python -m pip install --upgrade pytest mcp
 
-      - name: Verify FR-DP strict lower-triangular matrix and zero external NuGet packages
+      - name: Verify FR-DP strict lower-triangular matrix, replay parity gate, csproj references, core decoupling, and zero external NuGet packages
+        shell: pwsh
         run: |
+          if (-not $env:HAA_LEGACY_REPO_DIR -and -not [string]::IsNullOrWhiteSpace("${{ vars.HAA_LEGACY_REPO_DIR }}")) {
+            $env:HAA_LEGACY_REPO_DIR = "${{ vars.HAA_LEGACY_REPO_DIR }}"
+          }
+          if (-not $env:HAA_STRICT_LEGACY -and -not [string]::IsNullOrWhiteSpace("${{ vars.HAA_STRICT_LEGACY }}")) {
+            $env:HAA_STRICT_LEGACY = "${{ vars.HAA_STRICT_LEGACY }}"
+          }
           python tools/check_fr_dp_matrix.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/verify_replay_gate.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pytest tests/tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Haa.Engine core builds standalone with zero reference to Planner, Maa, or NativeAgent
+        run: dotnet build src/Haa.Engine/Haa.Engine.csproj -c Release -warnaserror
 
       - name: Build and run full C# test suite (warnings as errors)
         run: |
@@ -105,7 +119,7 @@ jobs:
 
           Get-Content (Join-Path $outDir "SHA256SUMS.txt")
 
-      - name: Verify NativeAOT release gates (size <= 8 MB, SHA256, cold-start ms, live MCP E2E)
+      - name: Verify NativeAOT release gates (size <= 8 MB, SHA256, cold-start ms, zero-Python mode, live MCP E2E)
         shell: pwsh
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
@@ -115,6 +129,7 @@ jobs:
             --zip $zipPath `
             --sha256sums release/out/SHA256SUMS.txt `
             --max-size-mb 8.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $json
           $metrics = $json | ConvertFrom-Json
           "### Release ${{ steps.ver.outputs.tag }} (win-x64 NativeAOT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
@@ -122,6 +137,7 @@ jobs:
           "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- SHA256 verified: $($metrics.sha256Verified), Zip verified: $($metrics.zipVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Zero-Python verified (--agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload release artifacts
