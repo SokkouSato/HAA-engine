@@ -15,8 +15,7 @@ public sealed class GoBackAction : IMaaCustomAction, IMaaCustomHandlerDependency
     public string Name => HandlerName;
 
     public static readonly MaaHandlerDependencyMetadata HandlerDependencies = new(
-        RunTaskTargets: ["Global.GetRidOfNetworkError"],
-        RunRecognitionTargets:
+        OptionalRunTargets:
         [
             "Global.LoginReward.Ok",
             "Global.LoginReward",
@@ -25,20 +24,6 @@ public sealed class GoBackAction : IMaaCustomAction, IMaaCustomHandlerDependency
             "Global.AnnouncementWebClose",
             "Global.AnnouncementListCollapse",
             "Global.NetworkError",
-            "Global.GetRidOfNetworkError",
-            "Global.GoHomePage",
-            "Global.AutoCombat.FirstClearBonus",
-            "Global.AutoCombat.FirstClearExit",
-            "Global.AutoCombat.BackSupport"
-        ],
-        RunActionTargets:
-        [
-            "Global.LoginReward.Ok",
-            "Global.LoginReward",
-            "Global.LoginReward.Header",
-            "Global.AnnouncementShutdown",
-            "Global.AnnouncementWebClose",
-            "Global.AnnouncementListCollapse",
             "Global.GetRidOfNetworkError",
             "Global.GoHomePage",
             "Global.AutoCombat.FirstClearBonus",

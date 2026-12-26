@@ -355,6 +355,7 @@ public static class MaaPipelineHandlerAnalyzer
         EnqueueDynamicTargets(deps.EffectiveRunTaskTargets, visited, queue);
         EnqueueDynamicTargets(deps.EffectiveRunRecognitionTargets, visited, queue);
         EnqueueDynamicTargets(deps.EffectiveRunActionTargets, visited, queue);
+        EnqueueOptionalTargets(deps.EffectiveOptionalRunTargets, taskNodes, visited, queue);
 
         foreach (var rawAct in deps.EffectiveDirectActionHandlers)
         {
@@ -394,6 +395,20 @@ public static class MaaPipelineHandlerAnalyzer
         {
             var target = (raw ?? "").Trim();
             if (!string.IsNullOrEmpty(target) && visited.Add(target))
+                queue.Enqueue(target);
+        }
+    }
+
+    private static void EnqueueOptionalTargets(
+        IReadOnlyList<string> targets,
+        Dictionary<string, PipelineNodeInfo> taskNodes,
+        HashSet<string> visited,
+        Queue<string> queue)
+    {
+        foreach (var raw in targets)
+        {
+            var target = (raw ?? "").Trim();
+            if (!string.IsNullOrEmpty(target) && taskNodes.ContainsKey(target) && visited.Add(target))
                 queue.Enqueue(target);
         }
     }

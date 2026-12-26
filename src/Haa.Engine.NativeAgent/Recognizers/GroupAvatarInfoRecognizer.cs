@@ -11,10 +11,15 @@ namespace Haa.Engine.NativeAgent.Recognizers;
 /// fast path with TraverseMatch template fallback, extracts Template A/B OCR stats and AR match status,
 /// and outputs the exact nested detail JSON expected by pipelines.
 /// </summary>
-public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer
+public sealed class GroupAvatarInfoRecognizer : IMaaCustomRecognizer, IMaaCustomHandlerDependencyProvider
 {
     public const string HandlerName = "GroupAvatarInfo";
     public string Name => HandlerName;
+
+    public static readonly MaaHandlerDependencyMetadata HandlerDependencies = new(
+        DirectRecognitionHandlers: [TraverseMatchRecognizer.HandlerName]);
+
+    public MaaHandlerDependencyMetadata Dependencies => HandlerDependencies;
 
     public static readonly MaaRect CardRoiOffset = new(456, 21, 965, 155);
 

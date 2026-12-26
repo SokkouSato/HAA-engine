@@ -618,6 +618,7 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
         var nodeName = "";
         var actionName = "";
         string? sessionKey = null;
+        IMaaActionContext? context = null;
 
         try
         {
@@ -639,14 +640,17 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
                     actionName = marshaledActionName;
             }
             var actionParam = customActionParamUtf8 != nint.Zero ? Marshal.PtrToStringUTF8(customActionParamUtf8) ?? "" : "";
-            var context = slot.ContextFactory is not null
+            context = slot.ContextFactory is not null
                 ? slot.ContextFactory(contextHandle, slot.SessionKey)
                 : new NativeMaaActionContext(contextHandle, slot.SessionKey);
             sessionKey = context.SessionKey;
             var box = boxRectHandle != nint.Zero ? MaaNativeInterop.ReadRect(boxRectHandle) : default;
-            var recoDetail = recoId != 0 ? context.GetRecognitionDetail(recoId) : null;
+            var capturedContext = context;
+            Func<MaaRecognitionDetail?>? recoDetailResolver = recoId != 0
+                ? () => capturedContext.GetRecognitionDetail(recoId)
+                : null;
 
-            var param = new MaaActionParam(taskId, nodeName, actionName, actionParam, recoId, box, recoDetail);
+            var param = MaaActionParam.CreateLazy(taskId, nodeName, actionName, actionParam, recoId, box, recoDetailResolver);
             using var _ = MaaActionContext.PushSessionScope(context.SessionKey);
             return slot.Action.Run(context, param) ? (byte)1 : (byte)0;
         }
@@ -665,6 +669,13 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
                     Exception: ex));
             // Never let managed exceptions cross unmanaged C-ABI boundary.
             return 0;
+        }
+        finally
+        {
+            if (context is IDisposable disposableContext)
+            {
+                try { disposableContext.Dispose(); } catch { }
+            }
         }
     }
 
@@ -686,6 +697,7 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
         var recoName = "";
         string? sessionKey = null;
         PooledBufferLease frameLease = default;
+        IMaaActionContext? context = null;
 
         try
         {
@@ -720,7 +732,7 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
             if (frame is null)
                 return 0;
 
-            var context = slot.ContextFactory is not null
+            context = slot.ContextFactory is not null
                 ? slot.ContextFactory(contextHandle, slot.SessionKey)
                 : new NativeMaaActionContext(contextHandle, slot.SessionKey);
             sessionKey = context.SessionKey;
@@ -760,7 +772,11 @@ public sealed class MaaCustomHandlerRegistry : IDisposable
         }
         finally
         {
-            frameLease.Dispose();
+            if (context is IDisposable disposableContext)
+            {
+                try { disposableContext.Dispose(); } catch { }
+            }
+            try { frameLease.Dispose(); } catch { }
         }
     }
 }
