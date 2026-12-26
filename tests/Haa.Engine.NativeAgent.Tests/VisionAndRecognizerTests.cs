@@ -61,6 +61,150 @@ internal static class VisionAndRecognizerTests
         Assert.Equal("fire", loaded.GetCharElement(0));
         Assert.Equal("ar_test", loaded.ArKeys[0]);
 
+        // 7. Malformed NPZ cross-array / bounds invariants must throw InvalidDataException and fail closed in TryLoad
+        void AssertMalformedNpz(string caseName, Action<Dictionary<string, (string Descr, int[] Shape, byte[] Payload)>> mutate)
+        {
+            var badPath = Path.Combine(tmp.Root, $"bad_{caseName}.npz");
+            WriteSyntheticNpz(badPath, mutate);
+            var threwInvalidData = false;
+            try { _ = AvatarIndexV2.Load(badPath); }
+            catch (InvalidDataException) { threwInvalidData = true; }
+            Assert.True(threwInvalidData, $"Expected InvalidDataException from AvatarIndexV2.Load for malformed case '{caseName}'.");
+            var tryRes = AvatarIndexV2.TryLoad(badPath, out var tryErr);
+            Assert.True(tryRes is null, $"Expected TryLoad null for malformed case '{caseName}'.");
+            Assert.NotNull(tryErr);
+        }
+
+        // 7a. Out-of-range bank_yx coordinate (y >= 16)
+        AssertMalformedNpz("bank_y_oob", arrs =>
+        {
+            arrs["bank_group_ids"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_yx"] = ("|u1", [1, 2, 2], [16, 4, 5, 5]);
+            arrs["bank_n_pts"] = ("|u1", [1], [2]);
+            arrs["bank_member_offsets"] = ("<i4", [2], Int32Bytes(0, 2));
+            arrs["bank_member_char_idx"] = ("<i4", [2], Int32Bytes(0, 1));
+            arrs["bank_member_protos"] = ("|i1", [2, 2, 2], new byte[2 * 2 * 2]);
+        });
+
+        // 7b. Out-of-range bank_yx coordinate (x >= 16)
+        AssertMalformedNpz("bank_x_oob", arrs =>
+        {
+            arrs["bank_group_ids"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_yx"] = ("|u1", [1, 2, 2], [4, 16, 5, 5]);
+            arrs["bank_n_pts"] = ("|u1", [1], [2]);
+            arrs["bank_member_offsets"] = ("<i4", [2], Int32Bytes(0, 2));
+            arrs["bank_member_char_idx"] = ("<i4", [2], Int32Bytes(0, 1));
+            arrs["bank_member_protos"] = ("|i1", [2, 2, 2], new byte[2 * 2 * 2]);
+        });
+
+        // 7c. nPts > maxPts
+        AssertMalformedNpz("npts_gt_maxpts", arrs =>
+        {
+            arrs["bank_group_ids"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_yx"] = ("|u1", [1, 2, 2], [1, 2, 3, 4]);
+            arrs["bank_n_pts"] = ("|u1", [1], [3]);
+            arrs["bank_member_offsets"] = ("<i4", [2], Int32Bytes(0, 2));
+            arrs["bank_member_char_idx"] = ("<i4", [2], Int32Bytes(0, 1));
+            arrs["bank_member_protos"] = ("|i1", [2, 4, 2], new byte[2 * 4 * 2]);
+        });
+
+        // 7d. nPts > protoMaxPts
+        AssertMalformedNpz("npts_gt_protomaxpts", arrs =>
+        {
+            arrs["bank_group_ids"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_yx"] = ("|u1", [1, 4, 2], [1, 2, 3, 4, 5, 6, 7, 8]);
+            arrs["bank_n_pts"] = ("|u1", [1], [3]);
+            arrs["bank_member_offsets"] = ("<i4", [2], Int32Bytes(0, 2));
+            arrs["bank_member_char_idx"] = ("<i4", [2], Int32Bytes(0, 1));
+            arrs["bank_member_protos"] = ("|i1", [2, 2, 2], new byte[2 * 2 * 2]);
+        });
+
+        // 7e. nPts > 256
+        AssertMalformedNpz("npts_gt_256", arrs =>
+        {
+            arrs["bank_group_ids"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_yx"] = ("|u1", [1, 260, 2], new byte[260 * 2]);
+            arrs["bank_n_pts"] = ("<i4", [1], Int32Bytes(257));
+            arrs["bank_member_offsets"] = ("<i4", [2], Int32Bytes(0, 2));
+            arrs["bank_member_char_idx"] = ("<i4", [2], Int32Bytes(0, 1));
+            arrs["bank_member_protos"] = ("|i1", [2, 260, 2], new byte[2 * 260 * 2]);
+        });
+
+        // 7f. Truncated bank_member_offsets
+        AssertMalformedNpz("bank_offsets_trunc", arrs =>
+        {
+            arrs["bank_group_ids"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_yx"] = ("|u1", [1, 2, 2], [1, 2, 3, 4]);
+            arrs["bank_n_pts"] = ("|u1", [1], [2]);
+            arrs["bank_member_offsets"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_member_char_idx"] = ("<i4", [2], Int32Bytes(0, 1));
+            arrs["bank_member_protos"] = ("|i1", [2, 2, 2], new byte[2 * 2 * 2]);
+        });
+
+        // 7g. Out-of-range vocab indices (char_name_idx, char_elem_idx, char_skin_idx)
+        AssertMalformedNpz("name_idx_oob", arrs => arrs["char_name_idx"] = ("<u2", [2], UInt16Bytes(0, 99)));
+        AssertMalformedNpz("elem_idx_oob", arrs => arrs["char_elem_idx"] = ("|u1", [2], [0, 5]));
+        AssertMalformedNpz("skin_idx_oob", arrs => arrs["char_skin_idx"] = ("|u1", [2], [0, 2]));
+
+        // 7h. Out-of-range member indices (group_member_indices, bank_member_char_idx, colorcheck_char_idx)
+        AssertMalformedNpz("group_member_oob", arrs => arrs["group_member_indices"] = ("<i4", [2], Int32Bytes(0, 9)));
+        AssertMalformedNpz("bank_member_char_oob", arrs =>
+        {
+            arrs["bank_group_ids"] = ("<i4", [1], Int32Bytes(0));
+            arrs["bank_yx"] = ("|u1", [1, 2, 2], [1, 2, 3, 4]);
+            arrs["bank_n_pts"] = ("|u1", [1], [2]);
+            arrs["bank_member_offsets"] = ("<i4", [2], Int32Bytes(0, 2));
+            arrs["bank_member_char_idx"] = ("<i4", [2], Int32Bytes(0, 7));
+            arrs["bank_member_protos"] = ("|i1", [2, 2, 2], new byte[2 * 2 * 2]);
+        });
+        AssertMalformedNpz("colorcheck_char_oob", arrs =>
+        {
+            arrs["colorcheck_char_idx"] = ("<i4", [1], Int32Bytes(5));
+            arrs["colorcheck_mask_bits"] = ("|u1", [1, 32], new byte[32]);
+            arrs["colorcheck_ref_energy"] = ("<f4", [1], Float32Bytes(10.0f));
+        });
+
+        // 8. Extended NumPy integer dtypes (<i8, >i8, <u4, <u2, |u1) load identically to <i4
+        var widePath = Path.Combine(tmp.Root, "wide_dtypes.npz");
+        WriteSyntheticNpz(widePath, arrs =>
+        {
+            arrs["format_version"] = ("<u4", [1], UInt32Bytes(2));
+            arrs["char_name_idx"] = ("<i8", [2], Int64Bytes(0, 1));
+            arrs["char_ids"] = (">i8", [2], Int64BigEndianBytes(2, 1));
+            arrs["char_group_ids"] = ("<u2", [2], UInt16Bytes(0, 1));
+            arrs["char_family_ids"] = ("|u1", [2], [0, 1]);
+            arrs["char_identity_ids"] = ("<u4", [2], UInt32Bytes(0, 1));
+            arrs["group_member_offsets"] = ("<i8", [3], Int64Bytes(0, 1, 2));
+            arrs["group_member_indices"] = (">i8", [2], Int64BigEndianBytes(0, 1));
+            arrs["bank_member_offsets"] = ("|u1", [1], [0]);
+            arrs["bank_group_ids"] = ("<u4", [0], []);
+            arrs["bank_member_char_idx"] = ("<u2", [0], []);
+        });
+        var wideLoaded = AvatarIndexV2.Load(widePath);
+        Assert.Equal((short)2, wideLoaded.FormatVersion);
+        Assert.Equal("kyouma", wideLoaded.GetCharName(0));
+        Assert.Equal("shiva", wideLoaded.GetCharName(1));
+        Assert.Equal((short)2, wideLoaded.CharIds[0]);
+        Assert.Equal((short)1, wideLoaded.CharIds[1]);
+        Assert.Equal(2, wideLoaded.GroupMemberOffsets[2]);
+        Assert.Equal(1, wideLoaded.GroupMemberIndices[1]);
+
+        // 8b. Narrowing overflow throws InvalidDataException
+        AssertMalformedNpz("i8_to_i32_overflow", arrs =>
+            arrs["group_member_offsets"] = ("<i8", [3], Int64Bytes(0, 1, (long)int.MaxValue + 10L)));
+        AssertMalformedNpz("u4_to_i32_overflow", arrs =>
+            arrs["group_member_indices"] = ("<u4", [2], UInt32Bytes(0, uint.MaxValue)));
+        AssertMalformedNpz("i4_neg_to_u16_overflow", arrs =>
+            arrs["char_name_idx"] = ("<i4", [2], Int32Bytes(0, -1)));
+        AssertMalformedNpz("u2_to_i16_overflow", arrs =>
+            arrs["char_ids"] = ("<u2", [2], UInt16Bytes(2, 40000)));
+
+        // 8c. AvatarChromaBank constructor rejects out-of-range coordinates directly
+        var threwBankCoord = false;
+        try { _ = new AvatarChromaBank([16], [0], [0], new sbyte[2]); }
+        catch (ArgumentOutOfRangeException) { threwBankCoord = true; }
+        Assert.True(threwBankCoord, "AvatarChromaBank must reject coordinates >= 16.");
+
         return Task.CompletedTask;
     }
 
@@ -160,15 +304,176 @@ internal static class VisionAndRecognizerTests
         Assert.True(AvatarIdentifierV2.VerifyCharacterPortrait(new MaaBgrFrame(new byte[96 * 96 * 3], 96, 96, 3), new MaaRect(0, 0, 96, 96), "kyouma", 2, "fire", index));
         Assert.True(AvatarIdentifierV2.VerifyCharacterPortrait(shivaFrame, new MaaRect(0, 0, 96, 96), "kyouma", 2, "fire", index: null));
 
+        // 10. Stage 3 chroma disambiguation with > 256 points (in-memory bank) uses ArrayPool fallback safely
+        const int largePts = 300;
+        var largeYs = new byte[largePts];
+        var largeXs = new byte[largePts];
+        var fireC16 = ComputeChroma16(mobFireFrame);
+        var waterC16 = ComputeChroma16(mobWaterFrame);
+        var largeProtos = new sbyte[2 * largePts * 2];
+        for (var p = 0; p < largePts; p++)
+        {
+            var y = (byte)(6 + (p % 2));
+            var x = (byte)(9 + ((p / 2) % 2));
+            largeYs[p] = y;
+            largeXs[p] = x;
+            var idx16 = (y * 16 + x) * 2;
+            largeProtos[p * 2] = (sbyte)Math.Clamp((int)Math.Round(fireC16[idx16]), -127, 127);
+            largeProtos[p * 2 + 1] = (sbyte)Math.Clamp((int)Math.Round(fireC16[idx16 + 1]), -127, 127);
+            largeProtos[largePts * 2 + p * 2] = (sbyte)Math.Clamp((int)Math.Round(waterC16[idx16]), -127, 127);
+            largeProtos[largePts * 2 + p * 2 + 1] = (sbyte)Math.Clamp((int)Math.Round(waterC16[idx16 + 1]), -127, 127);
+        }
+        var largeBankIdx = new AvatarIndexV2(
+            sourcePath: "<large-bank>",
+            formatVersion: 2,
+            charY24: index.CharY24,
+            charC8: index.CharC8,
+            svdBasisRowMajor: TransposeBack(index.SvdBasisT, AvatarIndexV2.FeatureDim, index.CharSvdDim),
+            charSvdDim: index.CharSvdDim,
+            arSvdBasisRowMajor: TransposeBack(index.ArSvdBasisT, AvatarIndexV2.FeatureDim, index.ArSvdDim),
+            arSvdDim: index.ArSvdDim,
+            charProj: index.CharProj,
+            charProjScale: index.CharProjScale,
+            arProj: index.ArProj,
+            arProjScale: index.ArProjScale,
+            charNameVocab: index.CharNameVocab,
+            charNameIdx: index.CharNameIdx,
+            charIds: index.CharIds,
+            charElemVocab: index.CharElemVocab,
+            charElemIdx: index.CharElemIdx,
+            charSkinVocab: index.CharSkinVocab,
+            charSkinIdx: index.CharSkinIdx,
+            charIsLowstar: index.CharIsLowstar,
+            charTemplates: index.CharTemplates,
+            charGroupIds: index.CharGroupIds,
+            charFamilyIds: index.CharFamilyIds,
+            charIdentityIds: index.CharIdentityIds,
+            groupMemberOffsets: index.GroupMemberOffsets,
+            groupMemberIndices: index.GroupMemberIndices,
+            groupKeys: index.GroupKeys,
+            familyKeys: index.FamilyKeys,
+            bankByGroup: new Dictionary<int, AvatarChromaBank>
+            {
+                [2] = new AvatarChromaBank(largeYs, largeXs, [2, 3], largeProtos)
+            },
+            colorcheckCharToPos: index.ColorcheckCharToPos,
+            colorcheckMaskBits: index.ColorcheckMaskBits,
+            colorcheckRefEnergy: index.ColorcheckRefEnergy,
+            arY24: index.ArY24,
+            arC8: index.ArC8,
+            arKeys: index.ArKeys,
+            arTemplates: index.ArTemplates);
+
+        var resLargeBank = AvatarIdentifierV2.IdentifyAvatar(mobFireFrame, largeBankIdx);
+        Assert.True(resLargeBank.Matched);
+        Assert.Equal("fire", resLargeBank.Element);
+        Assert.Equal("chroma_patch", resLargeBank.MatchMode);
+
+        // 11. Bounded BilinearKernelCache enforces cap <= 256 and preserves exact outputs across eviction
+        var baselineW = AvatarIdentifierV2.GetBilinearWeights(96, 24);
+        var baselineFeat = AvatarIdentifierV2.ExtractY24C8(kyoumaFrame, bgrOrder: true, masked: true);
+        for (var s = 40; s < 40 + AvatarIdentifierV2.BilinearKernelCacheCapacity + 64; s++)
+        {
+            _ = AvatarIdentifierV2.GetBilinearWeights(s, 24);
+            Assert.True(
+                AvatarIdentifierV2.BilinearKernelCacheCount <= AvatarIdentifierV2.BilinearKernelCacheCapacity,
+                $"BilinearKernelCacheCount {AvatarIdentifierV2.BilinearKernelCacheCount} exceeded cap {AvatarIdentifierV2.BilinearKernelCacheCapacity}.");
+        }
+        var afterEvictW = AvatarIdentifierV2.GetBilinearWeights(96, 24);
+        Assert.Equal(baselineW.Length, afterEvictW.Length);
+        for (var i = 0; i < baselineW.Length; i++)
+            Assert.Close(baselineW[i], afterEvictW[i], 1e-7);
+        var afterEvictFeat = AvatarIdentifierV2.ExtractY24C8(kyoumaFrame, bgrOrder: true, masked: true);
+        for (var i = 0; i < baselineFeat.Length; i++)
+            Assert.Close(baselineFeat[i], afterEvictFeat[i], 1e-7);
+
         return Task.CompletedTask;
     }
 
     public static Task TestAvatarIdentifierV2RealIndexAndBenchmarkAsync()
     {
+        // Unconditional CI parity against committed compact mini-NPZ fixture (< 200 KiB)
+        var miniNpzPath = ResolveMiniFixturePath();
+        Assert.True(File.Exists(miniNpzPath), $"Committed mini-NPZ fixture not found at '{miniNpzPath}'.");
+        var miniSize = new FileInfo(miniNpzPath).Length;
+        Assert.True(miniSize > 0 && miniSize < 200 * 1024, $"Mini-NPZ fixture must be < 200 KiB, got {miniSize} bytes.");
+
+        var miniIdx = AvatarIndexV2.Load(miniNpzPath);
+        Assert.Equal(2, miniIdx.FormatVersion);
+        Assert.Equal(4, miniIdx.CharCount);
+        Assert.Equal(2, miniIdx.ArCount);
+        Assert.Equal(1, miniIdx.BankByGroup.Count);
+
+        var kyoumaFrame = CreatePatternFrame(96, 96, mode: 0);
+        var shivaFrame = CreatePatternFrame(96, 96, mode: 1);
+        var mobFireFrame = CreateLowstarMobFrame(96, 96, isFire: true);
+        var mobWaterFrame = CreateLowstarMobFrame(96, 96, isFire: false);
+        var arAlphaFrame = CreatePatternFrame(96, 96, mode: 2);
+        var arBetaFrame = CreatePatternFrame(96, 96, mode: 3);
+
+        // Mini-NPZ: High-star direct match
+        var miniKyouma = AvatarIdentifierV2.IdentifyAvatar(kyoumaFrame, miniIdx);
+        Assert.True(miniKyouma.Matched, $"Mini-NPZ kyouma failed: {miniKyouma.Reason}");
+        Assert.Equal("kyouma", miniKyouma.CharacterName);
+        Assert.Equal(2, miniKyouma.CharacterId);
+        Assert.Equal("direct", miniKyouma.MatchMode);
+        Assert.True(miniKyouma.Score >= 0.99f);
+
+        var miniShiva = AvatarIdentifierV2.IdentifyAvatar(shivaFrame, miniIdx);
+        Assert.True(miniShiva.Matched, $"Mini-NPZ shiva failed: {miniShiva.Reason}");
+        Assert.Equal("shiva", miniShiva.CharacterName);
+        Assert.Equal("water", miniShiva.Element);
+
+        // Mini-NPZ: Shifted alignment
+        var miniShifted = AvatarIdentifierV2.IdentifyAvatar(ShiftFrame(kyoumaFrame, dx: 2, dy: -2), miniIdx);
+        Assert.True(miniShifted.Matched, $"Mini-NPZ shifted kyouma failed: {miniShifted.Reason}");
+        Assert.Equal("kyouma", miniShifted.CharacterName);
+        Assert.True(miniShifted.Score >= 0.95f);
+
+        // Mini-NPZ: Low-star Stage 3 chroma disambiguation
+        var miniMobFire = AvatarIdentifierV2.IdentifyAvatar(mobFireFrame, miniIdx);
+        Assert.True(miniMobFire.Matched && !miniMobFire.ElementUnknown);
+        Assert.Equal("agent", miniMobFire.CharacterName);
+        Assert.Equal("fire", miniMobFire.Element);
+        Assert.Equal("chroma_patch", miniMobFire.MatchMode);
+
+        var miniMobWater = AvatarIdentifierV2.IdentifyAvatar(mobWaterFrame, miniIdx);
+        Assert.True(miniMobWater.Matched && !miniMobWater.ElementUnknown);
+        Assert.Equal("agent", miniMobWater.CharacterName);
+        Assert.Equal("water", miniMobWater.Element);
+        Assert.Equal("chroma_patch", miniMobWater.MatchMode);
+
+        // Mini-NPZ: Colorcheck trust degradation (low_chroma, color_gain, chroma_weak)
+        var miniGray = AvatarIdentifierV2.IdentifyAvatar(DesaturateFrame(mobFireFrame), miniIdx);
+        Assert.True(miniGray.Matched && miniGray.ElementUnknown);
+        Assert.Equal("family_only", miniGray.MatchMode);
+        Assert.Equal("low_chroma", miniGray.Reason);
+
+        var miniOverSat = AvatarIdentifierV2.IdentifyAvatar(ScaleChromaFrame(mobFireFrame, 2.5f), miniIdx);
+        Assert.True(miniOverSat.Matched && miniOverSat.ElementUnknown);
+        Assert.Equal("family_only", miniOverSat.MatchMode);
+        Assert.Equal("color_gain", miniOverSat.Reason);
+
+        var miniMid = AvatarIdentifierV2.IdentifyAvatar(BlendFrames(mobFireFrame, mobWaterFrame, 0.5f), miniIdx);
+        Assert.True(miniMid.Matched && miniMid.ElementUnknown);
+        Assert.Equal("family_only", miniMid.MatchMode);
+        Assert.Equal("chroma_weak", miniMid.Reason);
+
+        // Mini-NPZ: AR card parity
+        var miniArAlpha = AvatarIdentifierV2.IdentifyAr(arAlphaFrame, miniIdx);
+        Assert.True(miniArAlpha.Matched);
+        Assert.Equal("ar_alpha", miniArAlpha.ArKey);
+        Assert.True(miniArAlpha.Score >= 0.99f);
+
+        var miniArBeta = AvatarIdentifierV2.IdentifyAr(arBetaFrame, miniIdx);
+        Assert.True(miniArBeta.Matched);
+        Assert.Equal("ar_beta", miniArBeta.ArKey);
+
+        // Optional local 4,091-entry full-index benchmark
         var npzPath = ResolveLocalRealIndexPath();
         if (npzPath is null)
         {
-            Console.WriteLine("  [SKIP] Real avatar_descriptors_v2.npz not found (sibling repo absent on CI); skipping real-index parity benchmark.");
+            Console.WriteLine("  [SKIP] Real avatar_descriptors_v2.npz not found (sibling repo absent on CI); mini-NPZ parity passed.");
             return Task.CompletedTask;
         }
 
@@ -426,6 +731,124 @@ internal static class VisionAndRecognizerTests
         Assert.Equal(12, entryB["SLevel"]!.GetValue<int>());
         Assert.Equal(0, entryB["SSkill"]!.GetValue<int>());
 
+        // 4. Low-star element query on AvatarIdentifierV2 fast path (omitted id reaches element matching)
+        var (_, _, _, mobFireFrame, mobWaterFrame, _) = BuildSyntheticIndexAndFrames();
+        var mobScreen = BlitIntoFrame(1280, 720, mobFireFrame, 490, 120);
+        BlitInPlace(mobScreen, mobWaterFrame, 490, 320);
+
+        var lowstarFastTraverseCalls = 0;
+        var ctxLowFast = new ScriptedWave2ActionContext
+        {
+            OnRunRecognition = (entryName, _, _) =>
+            {
+                if (entryName == "TraverseMatch")
+                {
+                    lowstarFastTraverseCalls++;
+                    return new MaaRecognitionDetail(1, entryName, "Custom", false, null, "{}", [], []);
+                }
+                return null;
+            }
+        };
+        var resLowFast = reco.Analyze(ctxLowFast, new MaaRecognitionParam(3, "GroupAvatarInfo", "GroupAvatarInfo",
+            """{"name":"agent","element":"fire","slot_boxes":[[490,120,96,96],[490,320,96,96]]}""",
+            mobScreen, default));
+        Assert.True(resLowFast.Matched, "Low-star fast-path query with omitted id must match by element.");
+        Assert.Equal(0, lowstarFastTraverseCalls, "Low-star fast-path query should not fall back to TraverseMatch.");
+        var lowFastDetail = JsonNode.Parse(resLowFast.DetailJson)!.AsObject();
+        var lowFastEntry = lowFastDetail["agent"]!["fire"]!["res_0"]!.AsObject();
+        Assert.Equal(120, lowFastEntry["box"]!.AsArray()[1]!.GetValue<int>());
+
+        // 5. Low-star + custom ROI fallback forwards name, element, roi without injecting default id: 2
+        JsonObject? capturedLowParam = null;
+        var ctxLowFallback = new ScriptedWave2ActionContext
+        {
+            OnRunRecognition = (entryName, _, overrideJson) =>
+            {
+                if (entryName == "TraverseMatch")
+                {
+                    var ov = JsonNode.Parse(overrideJson)!.AsObject();
+                    capturedLowParam = ov["TraverseMatch"]!["recognition"]!["param"]!["custom_recognition_param"]!.AsObject();
+                    return new MaaRecognitionDetail(1, entryName, "Custom", true, new MaaRect(490, 120, 96, 96),
+                        """{"best":{"box":[490,120,96,96],"detail":{"path":"character/agent/fire/default/icon.png","name":"agent"}}}""", [], []);
+                }
+                return null;
+            }
+        };
+        var resLowFallback = recoFallback.Analyze(ctxLowFallback, new MaaRecognitionParam(4, "GroupAvatarInfo", "GroupAvatarInfo",
+            """{"name":"agent","element":"fire","roi":[100,120,400,300]}""",
+            ScriptedWave2ActionContext.CreateFrame("blank_720p"), default));
+        Assert.True(resLowFallback.Matched);
+        Assert.NotNull(capturedLowParam);
+        Assert.Equal("agent", capturedLowParam!["name"]!.GetValue<string>());
+        Assert.Equal("fire", capturedLowParam["element"]!.GetValue<string>());
+        Assert.False(capturedLowParam.ContainsKey("id"), "Low-star fallback must NOT inject default id: 2.");
+        Assert.Equal(4, capturedLowParam["roi"]!.AsArray().Count);
+        Assert.Equal(100, capturedLowParam["roi"]!.AsArray()[0]!.GetValue<int>());
+
+        // 6. AR-only query skips AvatarIdentifierV2 character loop and forwards AR + roi without name/id
+        JsonObject? capturedArParam = null;
+        var ctxArOnly = new ScriptedWave2ActionContext
+        {
+            OnRunRecognition = (entryName, _, overrideJson) =>
+            {
+                if (entryName == "TraverseMatch")
+                {
+                    var ov = JsonNode.Parse(overrideJson)!.AsObject();
+                    var p = ov["TraverseMatch"]!["recognition"]!["param"]!["custom_recognition_param"]!.AsObject();
+                    if (capturedArParam is null)
+                    {
+                        capturedArParam = p;
+                        return new MaaRecognitionDetail(1, entryName, "Custom", true, new MaaRect(490, 120, 96, 96),
+                            """{"best":{"box":[490,120,96,96],"detail":{"path":"ar/ar_alpha.png","name":"ar_alpha"}}}""", [], []);
+                    }
+                    return new MaaRecognitionDetail(2, entryName, "Custom", true, new MaaRect(606, 114, 128, 124), "{}", [], []);
+                }
+                return null;
+            }
+        };
+        var resArOnly = reco.Analyze(ctxArOnly, new MaaRecognitionParam(5, "GroupAvatarInfo", "GroupAvatarInfo",
+            """{"AR":{"name":"ar_alpha"},"roi":[50,60,300,200],"slot_boxes":[[490,120,96,96]]}""",
+            screen, default));
+        Assert.True(resArOnly.Matched, "AR-only query must succeed via TraverseMatch without defaulting to kyouma/2.");
+        Assert.NotNull(capturedArParam);
+        Assert.False(capturedArParam!.ContainsKey("name"), "AR-only fallback must NOT inject default name.");
+        Assert.False(capturedArParam.ContainsKey("id"), "AR-only fallback must NOT inject default id.");
+        Assert.Equal("ar_alpha", capturedArParam["AR"]!["name"]!.GetValue<string>());
+        Assert.Equal(50, capturedArParam["roi"]!.AsArray()[0]!.GetValue<int>());
+        var arOnlyDetail = JsonNode.Parse(resArOnly.DetailJson)!.AsObject();
+        Assert.True(arOnlyDetail.ContainsKey("ar_alpha"));
+
+        // 7. String id "02" parses to 2 on fast path while preserving "02" key in output
+        var resStrId = reco.Analyze(ctx, new MaaRecognitionParam(6, "GroupAvatarInfo", "GroupAvatarInfo",
+            """{"name":"kyouma","id":"02","Level":70,"slot_boxes":[[490,120,96,96]]}""",
+            screen, default));
+        Assert.True(resStrId.Matched);
+        var strIdDetail = JsonNode.Parse(resStrId.DetailJson)!.AsObject();
+        Assert.True(strIdDetail["kyouma"]!.AsObject().ContainsKey("02"), "String id key '02' must be preserved in output.");
+
+        // 8. Malformed JSON still falls back to BuildDefaultParamA (kyouma / 2)
+        JsonObject? capturedMalformedParam = null;
+        var ctxMalformed = new ScriptedWave2ActionContext
+        {
+            OnRunRecognition = (entryName, _, overrideJson) =>
+            {
+                if (entryName == "TraverseMatch")
+                {
+                    var ov = JsonNode.Parse(overrideJson)!.AsObject();
+                    capturedMalformedParam = ov["TraverseMatch"]!["recognition"]!["param"]!["custom_recognition_param"]!.AsObject();
+                    return new MaaRecognitionDetail(1, entryName, "Custom", true, new MaaRect(490, 120, 96, 96),
+                        """{"best":{"box":[490,120,96,96],"detail":{"path":"character/kyouma/02/default/a.png"}}}""", [], []);
+                }
+                return null;
+            }
+        };
+        var resMalformed = recoFallback.Analyze(ctxMalformed, new MaaRecognitionParam(7, "GroupAvatarInfo", "GroupAvatarInfo",
+            "{bad json", ScriptedWave2ActionContext.CreateFrame("blank_720p"), default));
+        Assert.True(resMalformed.Matched);
+        Assert.NotNull(capturedMalformedParam);
+        Assert.Equal("kyouma", capturedMalformedParam!["name"]!.GetValue<string>());
+        Assert.Equal(2, capturedMalformedParam["id"]!.GetValue<int>());
+
         return Task.CompletedTask;
     }
 
@@ -486,6 +909,33 @@ internal static class VisionAndRecognizerTests
     // -----------------------------------------------------------------------
     // Synthetic test builders & helpers
     // -----------------------------------------------------------------------
+
+    private static string ResolveMiniFixturePath()
+    {
+        var roots = new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() };
+        foreach (var start in roots)
+        {
+            var dir = new DirectoryInfo(start);
+            while (dir is not null)
+            {
+                var candidate = Path.Combine(
+                    dir.FullName, "tests", "Haa.Engine.NativeAgent.Tests", "Fixtures", "mini_avatar_descriptors_v2.npz");
+                if (File.Exists(candidate))
+                    return candidate;
+                dir = dir.Parent;
+            }
+        }
+        return Path.Combine("tests", "Haa.Engine.NativeAgent.Tests", "Fixtures", "mini_avatar_descriptors_v2.npz");
+    }
+
+    private static float[] TransposeBack(float[] transposed, int rows, int cols)
+    {
+        var dst = new float[rows * cols];
+        for (var r = 0; r < rows; r++)
+            for (var c = 0; c < cols; c++)
+                dst[r * cols + c] = transposed[c * rows + r];
+        return dst;
+    }
 
     private static string? ResolveLocalRealIndexPath()
     {
@@ -972,91 +1422,122 @@ internal static class VisionAndRecognizerTests
         return buf;
     }
 
-    private static void WriteSyntheticNpz(string path)
+    private static byte[] Int16Bytes(params short[] vals)
     {
+        var b = new byte[vals.Length * 2];
+        for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteInt16LittleEndian(b.AsSpan(i * 2, 2), vals[i]);
+        return b;
+    }
+
+    private static byte[] UInt16Bytes(params ushort[] vals)
+    {
+        var b = new byte[vals.Length * 2];
+        for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(i * 2, 2), vals[i]);
+        return b;
+    }
+
+    private static byte[] Int32Bytes(params int[] vals)
+    {
+        var b = new byte[vals.Length * 4];
+        for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(i * 4, 4), vals[i]);
+        return b;
+    }
+
+    private static byte[] UInt32Bytes(params uint[] vals)
+    {
+        var b = new byte[vals.Length * 4];
+        for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(i * 4, 4), vals[i]);
+        return b;
+    }
+
+    private static byte[] Int64Bytes(params long[] vals)
+    {
+        var b = new byte[vals.Length * 8];
+        for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteInt64LittleEndian(b.AsSpan(i * 8, 8), vals[i]);
+        return b;
+    }
+
+    private static byte[] Int64BigEndianBytes(params long[] vals)
+    {
+        var b = new byte[vals.Length * 8];
+        for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteInt64BigEndian(b.AsSpan(i * 8, 8), vals[i]);
+        return b;
+    }
+
+    private static byte[] Float32Bytes(params float[] vals)
+    {
+        var b = new byte[vals.Length * 4];
+        for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(i * 4, 4), vals[i]);
+        return b;
+    }
+
+    private static byte[] FixedStrBytes(int width, params string[] vals)
+    {
+        var b = new byte[vals.Length * width];
+        for (var i = 0; i < vals.Length; i++)
+        {
+            var utf8 = Encoding.UTF8.GetBytes(vals[i]);
+            Buffer.BlockCopy(utf8, 0, b, i * width, Math.Min(width, utf8.Length));
+        }
+        return b;
+    }
+
+    private static void WriteSyntheticNpz(
+        string path,
+        Action<Dictionary<string, (string Descr, int[] Shape, byte[] Payload)>>? mutate = null)
+    {
+        var arrs = new Dictionary<string, (string Descr, int[] Shape, byte[] Payload)>(StringComparer.Ordinal)
+        {
+            ["format_version"] = ("<i2", [1], Int16Bytes(2)),
+            ["char_y24"] = ("|u1", [2, 576], new byte[2 * 576]),
+            ["char_c8"] = ("|i1", [2, 128], new byte[2 * 128]),
+            ["svd_basis"] = ("<f2", [704, 4], new byte[704 * 4 * 2]),
+            ["ar_svd_basis"] = ("<f2", [704, 4], new byte[704 * 4 * 2]),
+            ["char_proj"] = ("|i1", [2, 4], new byte[2 * 4]),
+            ["char_proj_scale"] = ("<f4", [2], Float32Bytes(1.0f, 1.0f)),
+            ["ar_proj"] = ("|i1", [1, 4], new byte[4]),
+            ["ar_proj_scale"] = ("<f4", [1], Float32Bytes(1.0f)),
+            ["char_name_vocab"] = ("|S8", [2], FixedStrBytes(8, "kyouma", "shiva")),
+            ["char_name_idx"] = ("<u2", [2], UInt16Bytes(0, 1)),
+            ["char_ids"] = ("<i2", [2], Int16Bytes(2, 1)),
+            ["char_elem_vocab"] = ("|S6", [2], FixedStrBytes(6, "fire", "water")),
+            ["char_elem_idx"] = ("|u1", [2], [0, 1]),
+            ["char_skin_vocab"] = ("|S8", [1], FixedStrBytes(8, "default")),
+            ["char_skin_idx"] = ("|u1", [2], [0, 0]),
+            ["char_is_lowstar"] = ("|b1", [2], [0, 0]),
+            ["char_templates"] = ("|S16", [2], FixedStrBytes(16, "a.png", "b.png")),
+            ["char_group_ids"] = ("<i2", [2], Int16Bytes(0, 1)),
+            ["char_family_ids"] = ("<i2", [2], Int16Bytes(0, 1)),
+            ["char_identity_ids"] = ("<i2", [2], Int16Bytes(0, 1)),
+            ["group_member_offsets"] = ("<i4", [3], Int32Bytes(0, 1, 2)),
+            ["group_member_indices"] = ("<i4", [2], Int32Bytes(0, 1)),
+            ["group_keys"] = ("|S8", [2], FixedStrBytes(8, "k:2", "s:1")),
+            ["family_keys"] = ("|S8", [2], FixedStrBytes(8, "k:2", "s:1")),
+            ["bank_group_ids"] = ("<i4", [0], []),
+            ["bank_yx"] = ("|u1", [0, 8, 2], []),
+            ["bank_n_pts"] = ("|u1", [0], []),
+            ["bank_member_offsets"] = ("<i4", [1], Int32Bytes(0)),
+            ["bank_member_char_idx"] = ("<i4", [0], []),
+            ["bank_member_protos"] = ("|i1", [0, 8, 2], []),
+            ["colorcheck_char_idx"] = ("<i4", [0], []),
+            ["colorcheck_mask_bits"] = ("|u1", [0, 32], []),
+            ["colorcheck_ref_energy"] = ("<f4", [0], []),
+            ["ar_y24"] = ("|u1", [1, 576], new byte[576]),
+            ["ar_c8"] = ("|i1", [1, 128], new byte[128]),
+            ["ar_keys"] = ("|S8", [1], FixedStrBytes(8, "ar_test")),
+            ["ar_templates"] = ("|S12", [1], FixedStrBytes(12, "ar/test.png"))
+        };
+
+        mutate?.Invoke(arrs);
+
         using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
         using var zip = new ZipArchive(fs, ZipArchiveMode.Create);
-
-        void Add(string name, string descr, int[] shape, byte[] payload)
+        foreach (var (name, (descr, shape, payload)) in arrs)
         {
             var entry = zip.CreateEntry(name + ".npy", CompressionLevel.NoCompression);
             using var s = entry.Open();
             var bytes = BuildNpyBytes(descr, shape, payload);
             s.Write(bytes, 0, bytes.Length);
         }
-
-        byte[] Int16Bytes(params short[] vals)
-        {
-            var b = new byte[vals.Length * 2];
-            for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteInt16LittleEndian(b.AsSpan(i * 2, 2), vals[i]);
-            return b;
-        }
-        byte[] UInt16Bytes(params ushort[] vals)
-        {
-            var b = new byte[vals.Length * 2];
-            for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(i * 2, 2), vals[i]);
-            return b;
-        }
-        byte[] Int32Bytes(params int[] vals)
-        {
-            var b = new byte[vals.Length * 4];
-            for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteInt32LittleEndian(b.AsSpan(i * 4, 4), vals[i]);
-            return b;
-        }
-        byte[] Float32Bytes(params float[] vals)
-        {
-            var b = new byte[vals.Length * 4];
-            for (var i = 0; i < vals.Length; i++) BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(i * 4, 4), vals[i]);
-            return b;
-        }
-        byte[] FixedStrBytes(int width, params string[] vals)
-        {
-            var b = new byte[vals.Length * width];
-            for (var i = 0; i < vals.Length; i++)
-            {
-                var utf8 = Encoding.UTF8.GetBytes(vals[i]);
-                Buffer.BlockCopy(utf8, 0, b, i * width, Math.Min(width, utf8.Length));
-            }
-            return b;
-        }
-
-        Add("format_version", "<i2", [1], Int16Bytes(2));
-        Add("char_y24", "|u1", [2, 576], new byte[2 * 576]);
-        Add("char_c8", "|i1", [2, 128], new byte[2 * 128]);
-        Add("svd_basis", "<f2", [704, 4], new byte[704 * 4 * 2]);
-        Add("ar_svd_basis", "<f2", [704, 4], new byte[704 * 4 * 2]);
-        Add("char_proj", "|i1", [2, 4], new byte[2 * 4]);
-        Add("char_proj_scale", "<f4", [2], Float32Bytes(1.0f, 1.0f));
-        Add("ar_proj", "|i1", [1, 4], new byte[4]);
-        Add("ar_proj_scale", "<f4", [1], Float32Bytes(1.0f));
-        Add("char_name_vocab", "|S8", [2], FixedStrBytes(8, "kyouma", "shiva"));
-        Add("char_name_idx", "<u2", [2], UInt16Bytes(0, 1));
-        Add("char_ids", "<i2", [2], Int16Bytes(2, 1));
-        Add("char_elem_vocab", "|S6", [2], FixedStrBytes(6, "fire", "water"));
-        Add("char_elem_idx", "|u1", [2], [0, 1]);
-        Add("char_skin_vocab", "|S8", [1], FixedStrBytes(8, "default"));
-        Add("char_skin_idx", "|u1", [2], [0, 0]);
-        Add("char_is_lowstar", "|b1", [2], [0, 0]);
-        Add("char_templates", "|S16", [2], FixedStrBytes(16, "a.png", "b.png"));
-        Add("char_group_ids", "<i2", [2], Int16Bytes(0, 1));
-        Add("char_family_ids", "<i2", [2], Int16Bytes(0, 1));
-        Add("char_identity_ids", "<i2", [2], Int16Bytes(0, 1));
-        Add("group_member_offsets", "<i4", [3], Int32Bytes(0, 1, 2));
-        Add("group_member_indices", "<i4", [2], Int32Bytes(0, 1));
-        Add("group_keys", "|S8", [2], FixedStrBytes(8, "k:2", "s:1"));
-        Add("family_keys", "|S8", [2], FixedStrBytes(8, "k:2", "s:1"));
-        Add("bank_group_ids", "<i4", [0], []);
-        Add("bank_yx", "|u1", [0, 8, 2], []);
-        Add("bank_n_pts", "|u1", [0], []);
-        Add("bank_member_offsets", "<i4", [1], Int32Bytes(0));
-        Add("bank_member_char_idx", "<i4", [0], []);
-        Add("bank_member_protos", "|i1", [0, 8, 2], []);
-        Add("colorcheck_char_idx", "<i4", [0], []);
-        Add("colorcheck_mask_bits", "|u1", [0, 32], []);
-        Add("colorcheck_ref_energy", "<f4", [0], []);
-        Add("ar_y24", "|u1", [1, 576], new byte[576]);
-        Add("ar_c8", "|i1", [1, 128], new byte[128]);
-        Add("ar_keys", "|S8", [1], FixedStrBytes(8, "ar_test"));
-        Add("ar_templates", "|S12", [1], FixedStrBytes(12, "ar/test.png"));
     }
 }
