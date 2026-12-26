@@ -1313,13 +1313,16 @@ os.replace(tmp, p)
             var budget1 = new BudgetV1Document("budget.v1", "budget-run-1", "digest-1", false, 60, 2, 1, 0, 0, true, false, DateTimeOffset.UtcNow);
             var budget2 = new BudgetV1Document("budget.v1", "budget-run-2", "digest-2", false, 120, 4, 2, 1, 0, true, false, DateTimeOffset.UtcNow);
 
-            sessionStore.BeginRun("budget-run-1", run1Path, budget1, "/tmp/b1.json");
-            sessionStore.BeginRun("budget-run-2", run2Path, budget2, "/tmp/b2.json");
+            var budget1Path = Path.Combine(ws.Root, "b1.json");
+            var budget2Path = Path.Combine(ws.Root, "b2.json");
+
+            sessionStore.BeginRun("budget-run-1", run1Path, budget1, budget1Path);
+            sessionStore.BeginRun("budget-run-2", run2Path, budget2, budget2Path);
 
             Assert.Equal(60, sessionStore.GetBudget("budget-run-1")!.MaxSpentAp);
-            Assert.Equal("/tmp/b1.json", sessionStore.GetBudgetFilePath("budget-run-1"));
+            Assert.Equal(Path.GetFullPath(budget1Path), sessionStore.GetBudgetFilePath("budget-run-1"));
             Assert.Equal(120, sessionStore.GetBudget("budget-run-2")!.MaxSpentAp);
-            Assert.Equal("/tmp/b2.json", sessionStore.GetBudgetFilePath("budget-run-2"));
+            Assert.Equal(Path.GetFullPath(budget2Path), sessionStore.GetBudgetFilePath("budget-run-2"));
 
             // Reject allow_premium=true
             var premiumBudget = budget1 with { AllowPremium = true };
