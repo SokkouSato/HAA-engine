@@ -151,7 +151,7 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
     private static partial Regex RemainingParenRegex();
 
     private readonly NativeSessionStore _sessions;
-    private readonly ITinyOcrEngine? _tinyOcr;
+    private readonly Func<ITinyOcrEngine?>? _tinyOcrProvider;
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Action<string>? _log;
 
@@ -160,10 +160,11 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         ITinyOcrEngine? tinyOcr = null,
         NativeTimeoutGuard? timeoutGuard = null,
         Func<DateTimeOffset>? clock = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<ITinyOcrEngine?>? tinyOcrProvider = null)
     {
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
-        _tinyOcr = tinyOcr;
+        _tinyOcrProvider = tinyOcrProvider ?? (tinyOcr is not null ? () => tinyOcr : null);
         _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard(clock);
         _log = log;
     }
@@ -1029,9 +1030,12 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         if (image is null)
             return ParseStaminaDialog([], knownMaxAp);
 
-        var tiny = TryScanStaminaDialogTiny(image, lang, _tinyOcr, knownMaxAp);
-        if (tiny is not null)
-            return tiny;
+        if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) && image.IsStandard720pBgr)
+        {
+            var tiny = TryScanStaminaDialogTiny(image, lang, _tinyOcrProvider?.Invoke(), knownMaxAp);
+            if (tiny is not null)
+                return tiny;
+        }
 
         var ocrRes = RunOcr(context, image, DialogOcrRoi, [""]);
         var results = ocrRes is null
@@ -1057,11 +1061,14 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         if (frame is null)
             return 0;
 
-        var tinyCost = TryDetectStageApCostTiny(frame, lang, _tinyOcr);
-        if (tinyCost.HasValue)
+        if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) && frame.IsStandard720pBgr)
         {
-            _sessions.Update(context.SessionKey, s => s.StageApCost = tinyCost.Value);
-            return tinyCost.Value;
+            var tinyCost = TryDetectStageApCostTiny(frame, lang, _tinyOcrProvider?.Invoke());
+            if (tinyCost.HasValue)
+            {
+                _sessions.Update(context.SessionKey, s => s.StageApCost = tinyCost.Value);
+                return tinyCost.Value;
+            }
         }
 
         if (!context.IsStopping && ReadBool(paramObj["probe_stage_ap_ocr"], defaultValue: false))

@@ -44,7 +44,8 @@ public sealed class Wave2BRecognizerModule : INativeHandlerModule
                     new TraverseMatchRecognizer(
                         context.WorkspaceRoot,
                         avatarIndexProvider: indexProvider,
-                        metadataProvider: context.GetTraverseMetadata));
+                        metadataProvider: context.GetTraverseMetadata,
+                        assetsDirectory: context.AssetsDirectory));
                 return true;
             default:
                 return false;

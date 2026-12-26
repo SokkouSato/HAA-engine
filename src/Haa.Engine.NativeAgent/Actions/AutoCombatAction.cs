@@ -159,9 +159,10 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
     }
 
     private readonly string _workspaceRoot;
+    private readonly string? _assetsDirectory;
     private readonly NativeSessionStore _sessions;
     private readonly AtomicStateStore _stateStore;
-    private readonly ITinyOcrEngine? _tinyOcr;
+    private readonly Func<ITinyOcrEngine?>? _tinyOcrProvider;
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Func<DateTimeOffset> _clock;
     private readonly Action<string>? _log;
@@ -185,12 +186,15 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
         double autoModeMaxWaitSec = 180.0,
         double scriptWaitMaxSec = 300.0,
         double optionsDeadlineSec = 45.0,
-        int leaderFreezeTimeoutMs = 15000)
+        int leaderFreezeTimeoutMs = 15000,
+        string? assetsDirectory = null,
+        Func<ITinyOcrEngine?>? tinyOcrProvider = null)
     {
         _workspaceRoot = workspaceRoot ?? "";
+        _assetsDirectory = assetsDirectory;
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
         _stateStore = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
-        _tinyOcr = tinyOcr;
+        _tinyOcrProvider = tinyOcrProvider ?? (tinyOcr is not null ? () => tinyOcr : null);
         _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard(clock);
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _log = log;
@@ -433,7 +437,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
         return (baseSteps, loopSteps);
     }
 
-    public static JsonObject? FindCombatConfig(string workspaceRoot, string? targetFile)
+    public static JsonObject? FindCombatConfig(string workspaceRoot, string? targetFile, string? assetsDirectory = null)
     {
         var targetClean = (targetFile ?? "").Trim().Trim('"').Trim().Replace('\\', '/');
         if (string.IsNullOrEmpty(targetClean))
@@ -448,14 +452,13 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
         }
 
         var fileName = Path.GetFileName(targetClean);
-        if (string.IsNullOrEmpty(fileName) || string.IsNullOrWhiteSpace(workspaceRoot))
-            return null;
-
-        var roots = new[]
+        if (string.IsNullOrEmpty(fileName) ||
+            (string.IsNullOrWhiteSpace(workspaceRoot) && string.IsNullOrWhiteSpace(assetsDirectory)))
         {
-            Path.Combine(workspaceRoot, "data", "auto_combat"),
-            Path.Combine(workspaceRoot, "assets", "data", "auto_combat")
-        };
+            return null;
+        }
+
+        var roots = new NativeAssetLocator(workspaceRoot, assetsDirectory).GetCombatConfigRoots();
 
         string? matchedPath = null;
         foreach (var root in roots)
@@ -807,7 +810,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
         timedOut = false;
 
         var rawParam = (param.CustomActionParam ?? "").Trim().Trim('"').Trim();
-        var rawData = !string.IsNullOrEmpty(rawParam) ? FindCombatConfig(_workspaceRoot, rawParam) : null;
+        var rawData = !string.IsNullOrEmpty(rawParam) ? FindCombatConfig(_workspaceRoot, rawParam, _assetsDirectory) : null;
         var fightData = rawData?["fight"] as JsonObject;
         var posObj = fightData?["pos"] as JsonObject;
         var actionObj = fightData?["action"] as JsonObject;
@@ -1359,7 +1362,8 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
             var bestBack = Wave2ActionHelpers.GetBestResult(backRes);
             if (bestBack is not null)
             {
-                runState.CapturedLoot = ExtractSettlementLoot(context, image, _tinyOcr, allowOcrFallback: true);
+                var tinyOcr = IsValidSettlementBgr(image) ? _tinyOcrProvider?.Invoke() : null;
+                runState.CapturedLoot = ExtractSettlementLoot(context, image, tinyOcr, allowOcrFallback: true);
                 runState.IsComplete = true;
                 return true;
             }

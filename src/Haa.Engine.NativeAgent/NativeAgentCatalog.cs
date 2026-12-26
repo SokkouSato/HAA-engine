@@ -34,7 +34,8 @@ public sealed class NativeHandlerRegistrationContext
         Action<string>? log = null,
         AvatarIndexV2? avatarIndex = null,
         string? avatarIndexPath = null,
-        TraverseMetadataCatalog? traverseMetadata = null)
+        TraverseMetadataCatalog? traverseMetadata = null,
+        string? assetsDirectory = null)
         : this(
             workspaceRoot,
             sessionStore,
@@ -47,7 +48,8 @@ public sealed class NativeHandlerRegistrationContext
             log,
             avatarIndex,
             avatarIndexPath,
-            traverseMetadata)
+            traverseMetadata,
+            assetsDirectory)
     {
     }
 
@@ -61,10 +63,12 @@ public sealed class NativeHandlerRegistrationContext
         Action<string>? log = null,
         AvatarIndexV2? avatarIndex = null,
         string? avatarIndexPath = null,
-        TraverseMetadataCatalog? traverseMetadata = null)
+        TraverseMetadataCatalog? traverseMetadata = null,
+        string? assetsDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(tinyOcrFactory);
         WorkspaceRoot = workspaceRoot;
+        AssetLocator = new NativeAssetLocator(workspaceRoot, assetsDirectory);
         SessionStore = sessionStore ?? throw new ArgumentNullException(nameof(sessionStore));
         StateStore = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
         TimeoutGuard = timeoutGuard ?? throw new ArgumentNullException(nameof(timeoutGuard));
@@ -78,19 +82,22 @@ public sealed class NativeHandlerRegistrationContext
             ? new Lazy<AvatarIndexV2?>(avatarIndex)
             : new Lazy<AvatarIndexV2?>(() =>
             {
-                var resolved = AvatarIndexV2.ResolveIndexPath(workspaceRoot, avatarIndexPath);
+                var resolved = AssetLocator.ResolveAvatarIndexPath(avatarIndexPath);
                 return resolved is not null ? AvatarIndexV2.TryLoad(resolved, out _) : null;
             });
 
         _lazyTraverseMetadata = traverseMetadata is not null
             ? new Lazy<TraverseMetadataCatalog>(traverseMetadata)
-            : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(workspaceRoot));
+            : new Lazy<TraverseMetadataCatalog>(() => TraverseMetadataCatalog.LoadFromWorkspace(workspaceRoot, AssetLocator.AssetsDirectory));
     }
 
     public string WorkspaceRoot { get; }
+    public NativeAssetLocator AssetLocator { get; }
+    public string? AssetsDirectory => AssetLocator.AssetsDirectory;
     public NativeSessionStore SessionStore { get; }
     public AtomicStateStore StateStore { get; }
     public ITinyOcrEngine TinyOcrEngine => _lazyTinyOcr.Value;
+    public ITinyOcrEngine GetTinyOcrEngine() => _lazyTinyOcr.Value;
     public bool IsTinyOcrCreated => _lazyTinyOcr.IsValueCreated;
     public NativeTimeoutGuard TimeoutGuard { get; }
     public Func<DateTimeOffset>? Clock { get; }
@@ -149,7 +156,12 @@ public sealed class Wave1NativeHandlerModule : INativeHandlerModule
             DungeonFailAction.HandlerName => new DungeonFailAction(),
             InfoShareAction.HandlerName => new InfoShareAction(context.SessionStore),
             MissionLogicAction.HandlerName => new MissionLogicAction(context.SessionStore, context.TimeoutGuard),
-            ResourceRecordAction.HandlerName => new ResourceRecordAction(context.StateStore, context.TinyOcrEngine, context.TimeoutGuard, context.Clock, context.SessionStore),
+            ResourceRecordAction.HandlerName => new ResourceRecordAction(
+                context.StateStore,
+                timeoutGuard: context.TimeoutGuard,
+                clock: context.Clock,
+                sessions: context.SessionStore,
+                tinyOcrProvider: context.GetTinyOcrEngine),
             _ => null
         };
 
@@ -283,7 +295,7 @@ public sealed class NativeAgentCatalog
             {
                 var created = tinyOcrFactory is not null
                     ? tinyOcrFactory()
-                    : new TinyOcrBridge(workspaceRoot, opts.TinyOcrDirectory);
+                    : new TinyOcrBridge(workspaceRoot, opts.TinyOcrDirectory, assetsDirectory: opts.AssetsDirectory);
                 try
                 {
                     registry.RegisterOwnedResource(created);
@@ -305,7 +317,8 @@ public sealed class NativeAgentCatalog
             clock: opts.Clock,
             log: opts.Log,
             avatarIndex: opts.AvatarIndex,
-            avatarIndexPath: opts.AvatarIndexPath);
+            avatarIndexPath: opts.AvatarIndexPath,
+            assetsDirectory: opts.AssetsDirectory);
 
         var count = 0;
         foreach (var name in selected)
@@ -341,7 +354,8 @@ public sealed class NativeAgentCatalog
         MaaCustomHandlerRegistry registry,
         string requestedMode,
         string workspaceRoot,
-        string? tinyOcrDirectory = null)
+        string? tinyOcrDirectory = null,
+        string? assetsDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
         return BuildDiagnosticCheckCore(
@@ -351,7 +365,8 @@ public sealed class NativeAgentCatalog
             skipEnv: registry.BuildSkipHandlersEnvValue(),
             requestedMode: requestedMode,
             workspaceRoot: workspaceRoot,
-            tinyOcrDirectory: tinyOcrDirectory);
+            tinyOcrDirectory: tinyOcrDirectory,
+            assetsDirectory: assetsDirectory);
     }
 
     /// <summary>
@@ -361,7 +376,8 @@ public sealed class NativeAgentCatalog
     public DiagnosticCheck BuildDiagnosticCheck(
         string? requestedMode,
         string workspaceRoot,
-        string? tinyOcrDirectory = null)
+        string? tinyOcrDirectory = null,
+        string? assetsDirectory = null)
     {
         var (normalizedMode, selected) = ParseNativeHandlersMode(requestedMode);
         var selectedSet = new HashSet<string>(selected, StringComparer.Ordinal);
@@ -385,7 +401,8 @@ public sealed class NativeAgentCatalog
             skipEnv: skipEnv,
             requestedMode: normalizedMode,
             workspaceRoot: workspaceRoot,
-            tinyOcrDirectory: tinyOcrDirectory);
+            tinyOcrDirectory: tinyOcrDirectory,
+            assetsDirectory: assetsDirectory);
     }
 
     private DiagnosticCheck BuildDiagnosticCheckCore(
@@ -395,10 +412,20 @@ public sealed class NativeAgentCatalog
         string skipEnv,
         string requestedMode,
         string workspaceRoot,
-        string? tinyOcrDirectory)
+        string? tinyOcrDirectory,
+        string? assetsDirectory)
     {
-        var tinyPaths = TinyOcrBridge.ResolveAssetPaths(workspaceRoot, tinyOcrDirectory);
+        var locator = new NativeAssetLocator(workspaceRoot, assetsDirectory);
+        var tinyPaths = locator.ResolveTinyOcrAssets(tinyOcrDirectory);
         var tinyStatus = tinyPaths.Found ? $"available ({tinyPaths.DllPath})" : "fallback (haa_ocr_tiny.dll not found)";
+
+        var avatarIndexPath = locator.ResolveAvatarIndexPath();
+        var traverseIndexDir = locator.ResolveTraverseIndexDirectory();
+        var traverseImageDir = locator.ResolveTraverseImageDirectory();
+
+        var avatarStatus = avatarIndexPath is not null ? $"available ({avatarIndexPath})" : "missing (avatar_descriptors_v2.npz not found)";
+        var traverseMetaStatus = traverseIndexDir is not null ? $"available ({traverseIndexDir})" : "missing (index JSONs not found)";
+        var traverseImagesStatus = traverseImageDir is not null ? $"available ({traverseImageDir})" : "missing (image templates dir not found)";
 
         var activeModules = new SortedSet<string>(StringComparer.Ordinal);
         var nameSet = new HashSet<string>(names, StringComparer.Ordinal);
@@ -410,6 +437,8 @@ public sealed class NativeAgentCatalog
         var modulesCsv = activeModules.Count > 0 ? string.Join(",", activeModules) : "none";
         var actionsCsv = actions.Count > 0 ? string.Join(",", actions) : "none";
         var recognizersCsv = recognizers.Count > 0 ? string.Join(",", recognizers) : "none";
+        var assetsPart = locator.AssetsDirectory is not null ? $"; assets_dir={locator.AssetsDirectory}" : "";
+        var assetDetail = $"tiny_ocr={tinyStatus}; avatar_index={avatarStatus}; traverse_metadata={traverseMetaStatus}; traverse_images={traverseImagesStatus}{assetsPart}";
 
         if (names.Count == 0)
         {
@@ -418,14 +447,39 @@ public sealed class NativeAgentCatalog
                 Category: "native_agent",
                 Status: "info",
                 Message: $"Native in-process handlers disabled (mode={requestedMode}); Python fallback handles all custom handlers.",
-                Detail: $"mode={requestedMode}; count=0; actions=none; recognizers=none; modules=none; tiny_ocr={tinyStatus}");
+                Detail: $"mode={requestedMode}; count=0; actions=none; recognizers=none; modules=none; {assetDetail}");
         }
+
+        var missingAssets = new List<string>();
+        var needsAvatarIndex =
+            nameSet.Contains(GroupAvatarInfoRecognizer.HandlerName) ||
+            nameSet.Contains(TraverseMatchRecognizer.HandlerName) ||
+            nameSet.Contains(FormationAction.HandlerName) ||
+            nameSet.Contains(SelectSupportAction.HandlerName);
+        var needsTraverseMeta =
+            nameSet.Contains(TraverseMatchRecognizer.HandlerName) ||
+            nameSet.Contains(FormationAction.HandlerName) ||
+            nameSet.Contains(SelectSupportAction.HandlerName);
+        var needsTraverseImages = nameSet.Contains(TraverseMatchRecognizer.HandlerName);
+
+        if (needsAvatarIndex && avatarIndexPath is null)
+            missingAssets.Add("avatar_index");
+        if (needsTraverseMeta && traverseIndexDir is null)
+            missingAssets.Add("traverse_metadata");
+        if (needsTraverseImages && traverseImageDir is null)
+            missingAssets.Add("traverse_images");
+
+        var hasMissingRequired = !string.IsNullOrWhiteSpace(assetsDirectory) && missingAssets.Count > 0;
+        var missingCsv = missingAssets.Count > 0 ? string.Join(",", missingAssets) : "none";
+        var message = hasMissingRequired
+            ? $"Registered {names.Count} native handler(s) (mode={requestedMode}; actions={actions.Count}, recognizers={recognizers.Count}, modules={modulesCsv}) with missing required native assets ({missingCsv}): {string.Join(", ", names)}."
+            : $"Registered {names.Count} native handler(s) (mode={requestedMode}; actions={actions.Count}, recognizers={recognizers.Count}, modules={modulesCsv}): {string.Join(", ", names)}.";
 
         return new DiagnosticCheck(
             Id: "native_agent.handlers",
             Category: "native_agent",
-            Status: "ok",
-            Message: $"Registered {names.Count} native handler(s) (mode={requestedMode}; actions={actions.Count}, recognizers={recognizers.Count}, modules={modulesCsv}): {string.Join(", ", names)}.",
-            Detail: $"mode={requestedMode}; skip_env={skipEnv}; actions={actionsCsv}; recognizers={recognizersCsv}; modules={modulesCsv}; tiny_ocr={tinyStatus}");
+            Status: hasMissingRequired ? "warn" : "ok",
+            Message: message,
+            Detail: $"mode={requestedMode}; skip_env={skipEnv}; actions={actionsCsv}; recognizers={recognizersCsv}; modules={modulesCsv}; missing_assets={missingCsv}; {assetDetail}");
     }
 }

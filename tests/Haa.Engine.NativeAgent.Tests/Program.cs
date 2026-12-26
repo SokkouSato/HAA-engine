@@ -8,7 +8,9 @@ using Haa.Engine.Abstractions;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent;
 using Haa.Engine.NativeAgent.Actions;
+using Haa.Engine.NativeAgent.Recognizers;
 using Haa.Engine.NativeAgent.Rules;
+using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent.Tests;
 
@@ -247,7 +249,9 @@ public static class Program
             ("RuntimeHardening: NativeTimeoutGuard session isolation, MaaActionContext scope, and EndRun cleanup", TestTimeoutGuardSessionIsolationAndCleanupAsync),
             ("RuntimeHardening: NativeSessionStore in-memory BeginRun binds budget/state without disk I/O", TestInMemorySessionStoreLifecycleAsync),
             ("RuntimeHardening: TinyOcrBridge 64-bit crop bounds, InitializedMaxWidth, and SafeHandle disposal/finalization", TestTinyOcrBridgeSafetyAndSafeHandleAsync),
-            ("RuntimeHardening: NativeAgentCatalog lazy TinyOcrBridge disposal via EngineRuntime and dry-run zero-instantiation", TestLazyTinyOcrDisposalAndDryRunDiagnosticsAsync)
+            ("RuntimeHardening: NativeAgentCatalog lazy TinyOcrBridge disposal via EngineRuntime and dry-run zero-instantiation", TestLazyTinyOcrDisposalAndDryRunDiagnosticsAsync),
+            ("NativeAssetLocator: external --assets resolution across all 5 categories, local overrides, and haa doctor warn/ok diagnostics", TestNativeAssetLocatorAndExternalAssetsDoctorAsync),
+            ("Wave3B: negated structured & custom character filters in SupportRuleEngine and SelectSupportAction", Wave3ActionTests.TestNegatedCharacterFiltersEndToEndAsync)
         };
 
         var passed = 0;
@@ -826,8 +830,9 @@ public static class Program
         var resp = JsonNode.Parse(output.ToString().Trim())!.AsObject();
         var checks = resp["result"]!["structuredContent"]!["checks"]!.AsArray();
         var mcpNative = checks.OfType<JsonObject>().Single(c => c["id"]!.GetValue<string>() == "native_agent.handlers");
-        Assert.Equal("ok", mcpNative["status"]!.GetValue<string>());
+        Assert.Equal("warn", mcpNative["status"]!.GetValue<string>());
         Assert.Contains("ResourceRecord", mcpNative["message"]!.GetValue<string>());
+        Assert.Contains("missing_assets=avatar_index,traverse_metadata,traverse_images", mcpNative["detail"]!.GetValue<string>());
     }
 
     private static string FindGoldenPath()
@@ -1398,7 +1403,7 @@ public static class Program
             Assert.Equal(0, nonOcrRegistry.OwnedResourceCount);
         }
 
-        // 2. Selecting OCR handlers creates ONE shared instance and disposes it exactly once via EngineRuntime.DisposeAsync
+        // 2. Selecting OCR handlers creates ZERO instances during Register (truly lazy)
         CountingTinyOcrEngine? catalogCreated = null;
         var ocrRegistry = new MaaCustomHandlerRegistry();
         var ocrRegistered = NativeAgentCatalog.Default.Register(
@@ -1413,15 +1418,66 @@ public static class Program
                 return catalogCreated;
             });
         Assert.Equal(3, ocrRegistered);
+        Assert.Equal(0, createdCount);
+        Assert.Equal(0, ocrRegistry.OwnedResourceCount);
+
+        // Registering all 17 handlers in auto mode also creates ZERO instances
+        using (var autoRegistry = new MaaCustomHandlerRegistry())
+        {
+            var autoCreated = 0;
+            var autoRegCount = NativeAgentCatalog.Default.Register(
+                autoRegistry,
+                tmp.Root,
+                nativeHandlersMode: "auto",
+                options: null,
+                tinyOcrFactory: () =>
+                {
+                    autoCreated++;
+                    return new CountingTinyOcrEngine();
+                });
+            Assert.Equal(17, autoRegCount);
+            Assert.Equal(0, autoCreated);
+            Assert.Equal(0, autoRegistry.OwnedResourceCount);
+        }
+
+        // First OCR execution triggers factory ONCE and registers owned resource; second execution reuses it
+        Assert.True(ocrRegistry.TryGetAction(ResourceRecordAction.HandlerName, out var rrAction));
+        var ocrCtx = new FakeActionContext
+        {
+            CachedFrame = new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3)
+        };
+        rrAction!.Run(ocrCtx, new MaaActionParam(1, "ResourceRecord.Batch", ResourceRecordAction.HandlerName, "", 0, default));
         Assert.Equal(1, createdCount);
         Assert.NotNull(catalogCreated);
         Assert.Equal(1, ocrRegistry.OwnedResourceCount);
         Assert.Equal(0, catalogCreated!.DisposeCount);
 
+        rrAction.Run(ocrCtx, new MaaActionParam(2, "ResourceRecord.Batch", ResourceRecordAction.HandlerName, "", 0, default));
+        Assert.Equal(1, createdCount);
+        Assert.Equal(1, ocrRegistry.OwnedResourceCount);
+
         var backend = new MaaExecutionBackend(customHandlers: ocrRegistry);
         var runtime = new EngineRuntime(tmp.Root, backend: backend);
         await runtime.DisposeAsync();
         Assert.Equal(1, catalogCreated.DisposeCount);
+
+        // Disposing runtime before any OCR call keeps createdCount == 0
+        var unusedCreated = 0;
+        var unusedRegistry = new MaaCustomHandlerRegistry();
+        NativeAgentCatalog.Default.Register(
+            unusedRegistry,
+            tmp.Root,
+            nativeHandlersMode: "ResourceRecord",
+            options: null,
+            tinyOcrFactory: () =>
+            {
+                unusedCreated++;
+                return new CountingTinyOcrEngine();
+            });
+        await using (new EngineRuntime(tmp.Root, backend: new MaaExecutionBackend(customHandlers: unusedRegistry)))
+        {
+        }
+        Assert.Equal(0, unusedCreated);
 
         // 3. Caller-supplied TinyOcrEngine is NEVER disposed by MaaCustomHandlerRegistry
         var callerSupplied = new CountingTinyOcrEngine();
@@ -1430,40 +1486,45 @@ public static class Program
             nativeHandlersMode: "ResourceRecord",
             options: new NativeAgentOptions(TinyOcrEngine: callerSupplied)))
         {
+            Assert.True(callerRegistry.TryGetAction(ResourceRecordAction.HandlerName, out var callerAction));
+            callerAction!.Run(ocrCtx, new MaaActionParam(3, "ResourceRecord.Batch", ResourceRecordAction.HandlerName, "", 0, default));
             Assert.Equal(0, callerRegistry.OwnedResourceCount);
         }
         Assert.Equal(0, callerSupplied.DisposeCount);
 
-        // 3b. If RegisterOwnedResource throws (e.g. disposed registry), created TinyOcr engine is immediately disposed
+        // 3b. Triggering lazy TinyOCR after MaaCustomHandlerRegistry.Dispose throws ObjectDisposedException and immediately disposes engine
         var disposedRegistry = new MaaCustomHandlerRegistry();
-        disposedRegistry.Dispose();
         CountingTinyOcrEngine? leakedCandidate = null;
+        NativeAgentCatalog.Default.Register(
+            disposedRegistry,
+            tmp.Root,
+            nativeHandlersMode: "ResourceRecord",
+            options: null,
+            tinyOcrFactory: () =>
+            {
+                leakedCandidate = new CountingTinyOcrEngine();
+                return leakedCandidate;
+            });
+        Assert.True(disposedRegistry.TryGetAction(ResourceRecordAction.HandlerName, out var postDisposeAction));
+        disposedRegistry.Dispose();
         var threwOnDisposedReg = false;
         try
         {
-            NativeAgentCatalog.Default.Register(
-                disposedRegistry,
-                tmp.Root,
-                nativeHandlersMode: "ResourceRecord",
-                options: null,
-                tinyOcrFactory: () =>
-                {
-                    leakedCandidate = new CountingTinyOcrEngine();
-                    return leakedCandidate;
-                });
+            postDisposeAction!.Run(ocrCtx, new MaaActionParam(4, "ResourceRecord.Batch", ResourceRecordAction.HandlerName, "", 0, default));
         }
         catch (ObjectDisposedException)
         {
             threwOnDisposedReg = true;
         }
-        Assert.True(threwOnDisposedReg, "Registering owned TinyOCR onto a disposed registry must throw ObjectDisposedException.");
+        Assert.True(threwOnDisposedReg, "Resolving owned TinyOCR after registry disposal must throw ObjectDisposedException.");
         Assert.NotNull(leakedCandidate);
         Assert.Equal(1, leakedCandidate!.DisposeCount);
 
         // 4. Dry-run CliEngineClient.CreateRuntime produces identical native_agent.handlers diagnostics without instantiating handlers
-        using var fullRegistry = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto");
-        var expectedDiag = NativeAgentCatalog.Default.BuildDiagnosticCheck(fullRegistry, "auto", tmp.Root);
-        var metadataDiag = NativeAgentCatalog.Default.BuildDiagnosticCheck("auto", tmp.Root);
+        var defaultAssetsDir = Path.Combine(tmp.Root, "assets");
+        using var fullRegistry = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto", new NativeAgentOptions(AssetsDirectory: defaultAssetsDir));
+        var expectedDiag = NativeAgentCatalog.Default.BuildDiagnosticCheck(fullRegistry, "auto", tmp.Root, assetsDirectory: defaultAssetsDir);
+        var metadataDiag = NativeAgentCatalog.Default.BuildDiagnosticCheck("auto", tmp.Root, assetsDirectory: defaultAssetsDir);
         Assert.Equal(expectedDiag.Id, metadataDiag.Id);
         Assert.Equal(expectedDiag.Status, metadataDiag.Status);
         Assert.Equal(expectedDiag.Message, metadataDiag.Message);
@@ -1476,5 +1537,109 @@ public static class Program
         Assert.Equal(expectedDiag.Status, dryCheck!.Status);
         Assert.Equal(expectedDiag.Message, dryCheck.Message);
         Assert.Equal(expectedDiag.Detail, dryCheck.Detail);
+    }
+
+    private static async Task TestNativeAssetLocatorAndExternalAssetsDoctorAsync()
+    {
+        using var rootTmp = new TempDir();
+        using var extTmp = new TempDir();
+
+        var extAssets = Path.Combine(extTmp.Root, "shared_assets");
+        var ocrDir = Path.Combine(extAssets, "model", "ocr_tiny");
+        var indexDir = Path.Combine(extAssets, "index");
+        var imgDir = Path.Combine(extAssets, "resource", "base", "image");
+        var combatDir = Path.Combine(extAssets, "data", "auto_combat");
+        Directory.CreateDirectory(ocrDir);
+        Directory.CreateDirectory(indexDir);
+        Directory.CreateDirectory(imgDir);
+        Directory.CreateDirectory(combatDir);
+
+        File.WriteAllText(Path.Combine(ocrDir, TinyOcrBridge.DllFileName), "stub-dll");
+        File.WriteAllText(Path.Combine(ocrDir, TinyOcrBridge.WeightsFileName), "stub-weights");
+        File.WriteAllText(Path.Combine(ocrDir, TinyOcrBridge.KeysFileName), "a\nb\n");
+        File.WriteAllBytes(Path.Combine(indexDir, NativeAssetLocator.AvatarIndexFileName), [1, 2, 3, 4]);
+        File.WriteAllText(Path.Combine(indexDir, "characters.json"), """{"cthugha":{"01":{"element":"fire","path":"char/cthugha_01.png"}}}""");
+        File.WriteAllText(Path.Combine(combatDir, "quest.json"), """{"source":"external_assets","fight":{"pos":{}}}""");
+
+        // 1. All 5 native asset categories resolve from external --assets when --root is empty
+        var locator = new NativeAssetLocator(rootTmp.Root, extAssets);
+        var tinyPaths = locator.ResolveTinyOcrAssets();
+        Assert.True(tinyPaths.Found, "TinyOCR should resolve from <assets>/model/ocr_tiny.");
+        Assert.Equal(Path.GetFullPath(Path.Combine(ocrDir, TinyOcrBridge.DllFileName)), tinyPaths.DllPath);
+        Assert.Equal(Path.GetFullPath(Path.Combine(indexDir, NativeAssetLocator.AvatarIndexFileName)), locator.ResolveAvatarIndexPath());
+        Assert.Equal(Path.GetFullPath(indexDir), locator.ResolveTraverseIndexDirectory());
+        Assert.Equal(Path.GetFullPath(imgDir), locator.ResolveTraverseImageDirectory());
+
+        var extCfg = AutoCombatAction.FindCombatConfig(rootTmp.Root, "quest.json", extAssets);
+        Assert.NotNull(extCfg);
+        Assert.Equal("external_assets", extCfg!["source"]!.GetValue<string>());
+
+        // Backward-compatible static helpers forward external assetsDirectory properly
+        Assert.True(TinyOcrBridge.ResolveAssetPaths(rootTmp.Root, assetsDirectory: extAssets).Found);
+        Assert.Equal(Path.GetFullPath(Path.Combine(indexDir, NativeAssetLocator.AvatarIndexFileName)), AvatarIndexV2.ResolveIndexPath(rootTmp.Root, assetsDirectory: extAssets));
+        Assert.Equal(Path.GetFullPath(indexDir), TraverseMetadataCatalog.ResolveIndexDirectory(rootTmp.Root, extAssets));
+        var catalog = TraverseMetadataCatalog.LoadFromWorkspace(rootTmp.Root, extAssets);
+        Assert.True(catalog.CharacterEntries.ContainsKey("cthugha"));
+
+        // 2. Local <root>/data/auto_combat overrides <assets>/data/auto_combat, while path traversal stays blocked
+        var localCombatDir = Path.Combine(rootTmp.Root, "data", "auto_combat");
+        Directory.CreateDirectory(localCombatDir);
+        File.WriteAllText(Path.Combine(localCombatDir, "quest.json"), """{"source":"local_override","fight":{"pos":{}}}""");
+        var localCfg = AutoCombatAction.FindCombatConfig(rootTmp.Root, "quest.json", extAssets);
+        Assert.NotNull(localCfg);
+        Assert.Equal("local_override", localCfg!["source"]!.GetValue<string>());
+
+        Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(rootTmp.Root, "../escape.json", extAssets));
+        Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(rootTmp.Root, "/etc/passwd", extAssets));
+        Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(rootTmp.Root, @"C:\Windows\win.ini", extAssets));
+
+        // 3. haa doctor (both dry-run and maa modes) reports ok when all required native assets exist in external --assets
+        await using (var dryOkRuntime = CliEngineClient.CreateRuntime(rootTmp.Root, extAssets, backendMode: "dry-run"))
+        {
+            var report = await dryOkRuntime.InspectDiagnosticsAsync();
+            var chk = report.Checks.Single(c => c.Id == "native_agent.handlers");
+            Assert.Equal("ok", chk.Status);
+            Assert.Contains("missing_assets=none", chk.Detail ?? "");
+            Assert.Contains(Path.GetFullPath(extAssets), chk.Detail ?? "");
+        }
+
+        await using (var maaOkRuntime = CliEngineClient.CreateRuntime(rootTmp.Root, extAssets, backendMode: "maa"))
+        {
+            var report = await maaOkRuntime.InspectDiagnosticsAsync();
+            var chk = report.Checks.Single(c => c.Id == "native_agent.handlers");
+            Assert.Equal("ok", chk.Status);
+            Assert.Contains("missing_assets=none", chk.Detail ?? "");
+        }
+
+        // 4. Deleting avatar index causes haa doctor to report warn (not error) with clear missing-asset detail and exit 0
+        File.Delete(Path.Combine(indexDir, NativeAssetLocator.AvatarIndexFileName));
+        await using (var dryWarnRuntime = CliEngineClient.CreateRuntime(rootTmp.Root, extAssets, backendMode: "dry-run"))
+        {
+            var report = await dryWarnRuntime.InspectDiagnosticsAsync();
+            var chk = report.Checks.Single(c => c.Id == "native_agent.handlers");
+            Assert.Equal("warn", chk.Status);
+            Assert.Contains("avatar_index", chk.Message);
+            Assert.Contains("missing_assets=avatar_index", chk.Detail ?? "");
+        }
+
+        var prevOut = Console.Out;
+        try
+        {
+            using var sw = new StringWriter();
+            Console.SetOut(sw);
+            var exitCode = await Haa.Cli.Program.Main([
+                "doctor", "--root", rootTmp.Root, "--assets", extAssets, "--standalone"
+            ]);
+            Assert.Equal(0, exitCode);
+            var cliReport = JsonSerializer.Deserialize(sw.ToString(), EngineJsonContext.Default.DiagnosticReport);
+            Assert.NotNull(cliReport);
+            var cliChk = cliReport!.Checks.Single(c => c.Id == "native_agent.handlers");
+            Assert.Equal("warn", cliChk.Status);
+            Assert.Contains("missing_assets=avatar_index", cliChk.Detail ?? "");
+        }
+        finally
+        {
+            Console.SetOut(prevOut);
+        }
     }
 }

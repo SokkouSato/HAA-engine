@@ -14,7 +14,8 @@ public sealed record NativeAgentOptions(
     Func<DateTimeOffset>? Clock = null,
     Action<string>? Log = null,
     AvatarIndexV2? AvatarIndex = null,
-    string? AvatarIndexPath = null);
+    string? AvatarIndexPath = null,
+    string? AssetsDirectory = null);
 
 /// <summary>
 /// Central Wave 1 registration entry point wiring all 6 lightweight native handlers into
@@ -55,8 +56,9 @@ public static class Wave1NativeAgentRegistration
         MaaCustomHandlerRegistry registry,
         string requestedMode,
         string workspaceRoot,
-        string? tinyOcrDirectory = null)
-        => NativeAgentCatalog.Default.BuildDiagnosticCheck(registry, requestedMode, workspaceRoot, tinyOcrDirectory);
+        string? tinyOcrDirectory = null,
+        string? assetsDirectory = null)
+        => NativeAgentCatalog.Default.BuildDiagnosticCheck(registry, requestedMode, workspaceRoot, tinyOcrDirectory, assetsDirectory);
 
     public static bool IsKnownWave1Handler(string name) => KnownWave1Names.Contains(name);
 }

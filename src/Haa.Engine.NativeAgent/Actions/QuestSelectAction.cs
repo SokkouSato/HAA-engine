@@ -34,7 +34,7 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
 
     private readonly NativeSessionStore _sessions;
     private readonly AtomicStateStore _stateStore;
-    private readonly ITinyOcrEngine? _tinyOcr;
+    private readonly Func<ITinyOcrEngine?>? _tinyOcrProvider;
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Func<DateTimeOffset> _clock;
     private readonly Action<string>? _log;
@@ -45,11 +45,12 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         ITinyOcrEngine? tinyOcr = null,
         NativeTimeoutGuard? timeoutGuard = null,
         Func<DateTimeOffset>? clock = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<ITinyOcrEngine?>? tinyOcrProvider = null)
     {
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
         _stateStore = stateStore ?? throw new ArgumentNullException(nameof(stateStore));
-        _tinyOcr = tinyOcr;
+        _tinyOcrProvider = tinyOcrProvider ?? (tinyOcr is not null ? () => tinyOcr : null);
         _timeoutGuard = timeoutGuard ?? new NativeTimeoutGuard();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _log = log;
@@ -474,22 +475,26 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         var rowY = Math.Max(0, boxY.Value - 10);
         var rowH = Math.Min(720 - rowY, Math.Max(85, boxH + 65));
 
-        if (string.Equals(lang, "cn", StringComparison.Ordinal) && _tinyOcr is { IsAvailable: true })
+        if (string.Equals(lang, "cn", StringComparison.Ordinal))
         {
-            try
+            var tinyOcr = _tinyOcrProvider?.Invoke();
+            if (tinyOcr is { IsAvailable: true })
             {
-                var crop = TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(720, rowY, 340, rowH));
-                var batch = _tinyOcr.RecognizeBatchBgr([crop], targetWidth: 256, digitOnly: false);
-                if (batch.Count > 0 && batch[0].Confidence >= 0.70f)
+                try
                 {
-                    var tinyCost = Wave2ActionHelpers.ParseStageApCost(batch[0].Text);
-                    if (tinyCost.HasValue)
-                        return tinyCost.Value;
+                    var crop = TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(720, rowY, 340, rowH));
+                    var batch = tinyOcr.RecognizeBatchBgr([crop], targetWidth: 256, digitOnly: false);
+                    if (batch.Count > 0 && batch[0].Confidence >= 0.70f)
+                    {
+                        var tinyCost = Wave2ActionHelpers.ParseStageApCost(batch[0].Text);
+                        if (tinyCost.HasValue)
+                            return tinyCost.Value;
+                    }
                 }
-            }
-            catch
-            {
-                // Fallback to pipeline row OCR.
+                catch
+                {
+                    // Fallback to pipeline row OCR.
+                }
             }
         }
 

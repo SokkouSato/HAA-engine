@@ -67,6 +67,11 @@ public sealed class CliEngineClient : IAsyncDisposable
         var fullRoot = Path.GetFullPath(rootDirectory);
         var normalizedBackend = NormalizeBackendMode(backendMode);
         var (normalizedNativeMode, _) = NativeAgentCatalog.Default.ParseNativeHandlersMode(maaOptions?.NativeHandlersMode);
+        var effectiveAssets = !string.IsNullOrWhiteSpace(maaOptions?.AssetsDirectory)
+            ? Path.GetFullPath(maaOptions.AssetsDirectory)
+            : string.IsNullOrWhiteSpace(assetsDirectory)
+                ? Path.Combine(fullRoot, "assets")
+                : Path.GetFullPath(assetsDirectory);
 
         if (string.Equals(normalizedBackend, "maa", StringComparison.Ordinal))
         {
@@ -74,16 +79,16 @@ public sealed class CliEngineClient : IAsyncDisposable
             var nativeRegistry = NativeAgentCatalog.Default.CreateRegistry(
                 fullRoot,
                 normalizedNativeMode,
-                new NativeAgentOptions(SessionStore: sessionStore));
-            var nativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(nativeRegistry, normalizedNativeMode, fullRoot);
-
-            var effectiveAssets = string.IsNullOrWhiteSpace(assetsDirectory)
-                ? Path.Combine(fullRoot, "assets")
-                : Path.GetFullPath(assetsDirectory);
+                new NativeAgentOptions(SessionStore: sessionStore, AssetsDirectory: effectiveAssets));
+            var nativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(
+                nativeRegistry,
+                normalizedNativeMode,
+                fullRoot,
+                assetsDirectory: effectiveAssets);
 
             var resolvedMaaOptions = (maaOptions ?? new MaaBackendOptions()) with
             {
-                AssetsDirectory = maaOptions?.AssetsDirectory ?? effectiveAssets,
+                AssetsDirectory = effectiveAssets,
                 AgentMode = MaaBackendOptions.NormalizeAgentMode(maaOptions?.AgentMode),
                 NativeHandlersMode = normalizedNativeMode
             };
@@ -111,7 +116,10 @@ public sealed class CliEngineClient : IAsyncDisposable
                 });
         }
 
-        var dryRunNativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(normalizedNativeMode, fullRoot);
+        var dryRunNativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(
+            normalizedNativeMode,
+            fullRoot,
+            assetsDirectory: effectiveAssets);
 
         DeviceService? deviceService = null;
         if (includeDemoDevices)
