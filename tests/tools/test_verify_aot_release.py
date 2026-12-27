@@ -798,3 +798,192 @@ def test_verify_aot_release_fails_when_eager_doctor_missing_eager_load_detail(
             aot_gate.verify_aot_release(exe, skip_mcp=True)
 
 
+def _sample_maa_checks_with_tiny_ocr(
+    *,
+    native_status: str = "ok",
+    tiny_ocr_status: str = "ok",
+    tiny_ocr_loaded: bool = True,
+    eager_load: bool = True,
+) -> list[dict[str, str]]:
+    checks = _sample_maa_checks(native_status=native_status, eager_load=eager_load)
+    tiny_detail_token = "tiny_ocr=loaded (Loaded haa_ocr_tiny.dll)" if tiny_ocr_loaded else "tiny_ocr=fallback (haa_ocr_tiny.dll not found)"
+    checks[-1]["detail"] = f"{checks[-1]['detail']}; {tiny_detail_token}"
+    checks.append(
+        {
+            "id": "native_agent.tiny_ocr",
+            "category": "native_agent",
+            "status": tiny_ocr_status,
+            "message": "TinyOCR diagnostic check.",
+            "detail": f"{tiny_detail_token}; missing_files={'none' if tiny_ocr_loaded else 'haa_ocr_tiny.dll'}",
+        }
+    )
+    return checks
+
+
+def test_validate_maa_doctor_checks_tiny_ocr_default_and_strict_modes() -> None:
+    # Default non-strict CI mode accepts native_agent.tiny_ocr warn (Windows) and info (Linux)
+    win_warn = aot_gate.validate_maa_doctor_checks(
+        {
+            "checks": _sample_maa_checks_with_tiny_ocr(
+                tiny_ocr_status="warn",
+                tiny_ocr_loaded=False,
+                eager_load=True,
+            )
+        },
+        strict_native_assets=True,
+        require_eager_load_detail=True,
+        require_tiny_ocr=False,
+    )
+    assert win_warn["native_agent.tiny_ocr"] == "warn"
+
+    linux_info = aot_gate.validate_maa_doctor_checks(
+        {
+            "checks": _sample_maa_checks_with_tiny_ocr(
+                tiny_ocr_status="info",
+                tiny_ocr_loaded=False,
+                eager_load=True,
+            )
+        },
+        strict_native_assets=True,
+        require_eager_load_detail=True,
+        require_tiny_ocr=False,
+    )
+    assert linux_info["native_agent.tiny_ocr"] == "info"
+
+    # --require-tiny-ocr passes when tiny_ocr=loaded and native_agent.tiny_ocr is ok
+    strict_ok = aot_gate.validate_maa_doctor_checks(
+        {
+            "checks": _sample_maa_checks_with_tiny_ocr(
+                tiny_ocr_status="ok",
+                tiny_ocr_loaded=True,
+                eager_load=True,
+            )
+        },
+        strict_native_assets=True,
+        require_eager_load_detail=True,
+        require_tiny_ocr=True,
+    )
+    assert strict_ok["native_agent.tiny_ocr"] == "ok"
+
+    # --require-tiny-ocr rejects tiny_ocr=fallback in native_agent.handlers detail
+    with pytest.raises(RuntimeError, match="tiny_ocr=loaded"):
+        aot_gate.validate_maa_doctor_checks(
+            {
+                "checks": _sample_maa_checks_with_tiny_ocr(
+                    tiny_ocr_status="ok",
+                    tiny_ocr_loaded=False,
+                    eager_load=True,
+                )
+            },
+            require_tiny_ocr=True,
+        )
+
+    # --require-tiny-ocr rejects warn/info on native_agent.tiny_ocr even if handlers detail claims loaded
+    with pytest.raises(RuntimeError, match="expected 'native_agent.tiny_ocr' status 'ok'"):
+        aot_gate.validate_maa_doctor_checks(
+            {
+                "checks": _sample_maa_checks_with_tiny_ocr(
+                    tiny_ocr_status="warn",
+                    tiny_ocr_loaded=True,
+                    eager_load=True,
+                )
+            },
+            require_tiny_ocr=True,
+        )
+
+
+def test_verify_aot_release_require_tiny_ocr_zip_and_doctor_gates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def make_fake_runner(*, tiny_ocr_loaded: bool, tiny_ocr_status: str):
+        def fake_run(args, env=None, timeout=15.0):
+            if "--help" in args:
+                return 0, "haa - HAA-engine CLI\n", "", 10 * 1024 * 1024
+            if "version" in args:
+                return 0, "haa-engine 0.1.0\n", "", 10 * 1024 * 1024
+            is_eager = bool(env and env.get("HAA_DOCTOR_EAGER_LOAD_ASSETS") == "1")
+            checks = _sample_maa_checks_with_tiny_ocr(
+                tiny_ocr_status=tiny_ocr_status,
+                tiny_ocr_loaded=tiny_ocr_loaded if is_eager else False,
+                eager_load=is_eager,
+            )
+            return 0, json.dumps({"ok": True, "catalogLoaded": True, "checks": checks}), "", 15 * 1024 * 1024
+
+        return fake_run
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_tiny_ocr_") as tmp:
+        tmp_path = Path(tmp)
+        exe = tmp_path / "haa.exe"
+        exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 1024)
+
+        full_zip = tmp_path / "HAA-engine-v0.2.2-win-x64.zip"
+        with zipfile.ZipFile(full_zip, "w") as zf:
+            zf.write(exe, arcname="haa.exe")
+            zf.writestr("README.md", b"# HAA-engine\n")
+            zf.writestr("assets/model/ocr_tiny/haa_ocr_tiny.dll", b"MZ-stub")
+            zf.writestr("assets/model/ocr_tiny/rec_v6_tiny.f16.bin", b"weights")
+            zf.writestr("assets/model/ocr_tiny/keys_v6_tiny.txt", b"0\n1\n")
+
+        incomplete_zip = tmp_path / "HAA-engine-v0.2.2-incomplete.zip"
+        with zipfile.ZipFile(incomplete_zip, "w") as zf:
+            zf.write(exe, arcname="haa.exe")
+            zf.writestr("README.md", b"# HAA-engine\n")
+            zf.writestr("assets/model/ocr_tiny/haa_ocr_tiny.dll", b"MZ-stub")
+            zf.writestr("assets/model/ocr_tiny/rec_v6_tiny.f16.bin", b"weights")
+            # Missing keys_v6_tiny.txt
+
+        # Pass path: all 3 TinyOCR zip entries + tiny_ocr=loaded + native_agent.tiny_ocr=ok
+        monkeypatch.setattr(
+            aot_gate,
+            "_run_command_with_rss",
+            make_fake_runner(tiny_ocr_loaded=True, tiny_ocr_status="ok"),
+        )
+        ok = aot_gate.verify_aot_release(
+            exe,
+            zip_path=full_zip,
+            skip_mcp=True,
+            require_tiny_ocr=True,
+            required_zip_entries=["README.md"],
+        )
+        assert ok["ok"] is True
+        assert ok["tinyOcrRequired"] is True
+        assert ok["tinyOcrVerified"] is True
+        assert ok["eagerDoctorChecks"]["native_agent.tiny_ocr"] == "ok"
+
+        # Fail path 1: missing TinyOCR zip entry rejected under --require-tiny-ocr
+        with pytest.raises(RuntimeError, match="keys_v6_tiny.txt"):
+            aot_gate.verify_aot_release(
+                exe,
+                zip_path=incomplete_zip,
+                skip_mcp=True,
+                require_tiny_ocr=True,
+            )
+
+        # Fail path 2: tiny_ocr=fallback rejected under --require-tiny-ocr
+        monkeypatch.setattr(
+            aot_gate,
+            "_run_command_with_rss",
+            make_fake_runner(tiny_ocr_loaded=False, tiny_ocr_status="warn"),
+        )
+        with pytest.raises(RuntimeError, match="tiny_ocr=loaded"):
+            aot_gate.verify_aot_release(
+                exe,
+                zip_path=full_zip,
+                skip_mcp=True,
+                require_tiny_ocr=True,
+            )
+
+        # Default non-strict CI mode allows warn/info and missing TinyOCR zip entries
+        non_strict = aot_gate.verify_aot_release(
+            exe,
+            zip_path=incomplete_zip,
+            skip_mcp=True,
+            require_tiny_ocr=False,
+        )
+        assert non_strict["ok"] is True
+        assert non_strict["tinyOcrRequired"] is False
+        assert non_strict["tinyOcrVerified"] is False
+        assert non_strict["eagerDoctorChecks"]["native_agent.tiny_ocr"] == "warn"
+
+
+
