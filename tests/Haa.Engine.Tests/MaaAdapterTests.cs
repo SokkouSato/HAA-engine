@@ -65,6 +65,7 @@ public static class MaaAdapterTests
         public List<string> LifecycleTrace { get; } = [];
         public string? LastRegisteredSessionKey { get; private set; }
         public string? LastAgentBinaryPath { get; private set; }
+        public MaaConnectOptions? LastConnectOptions { get; private set; }
         public bool LastUseTcpAgent { get; private set; }
         public string? LastPreferredAgentId { get; private set; }
         public int PostStopCount;
@@ -106,8 +107,19 @@ public static class MaaAdapterTests
             TimeSpan timeout,
             CancellationToken ct,
             string? agentBinaryPath = null)
+            => ConnectControllerAsync(adbPath, deviceAddress, displayShortSide, timeout, ct, agentBinaryPath, connectOptions: null);
+
+        public Task<bool> ConnectControllerAsync(
+            string adbPath,
+            string deviceAddress,
+            int displayShortSide,
+            TimeSpan timeout,
+            CancellationToken ct,
+            string? agentBinaryPath,
+            MaaConnectOptions? connectOptions)
         {
             LastAgentBinaryPath = agentBinaryPath;
+            LastConnectOptions = connectOptions;
             if (FailControllerConnect)
                 return Task.FromResult(false);
             IsConnected = true;
@@ -2395,6 +2407,555 @@ os.replace(tmp, p)
             Assert.True(covPresentOk.IsComplete);
             Assert.False(covPresentOk.HasUncertainCoverage);
         });
+
+        runner.Add("Haa.Engine.Maa: MaaConnectOptionsBuilder MuMu12/LDPlayer auto-detection, bitmasks, raw JSON, and opt-out", () =>
+        {
+            using var ws = new TempWorkspace();
+
+            // 1. DefaultAdbEnvironment metadata inference for LDPlayer and MuMu 12 layouts
+            var ldRoot = Path.Combine(ws.Root, "LDPlayer9");
+            Directory.CreateDirectory(ldRoot);
+            var ldAdb = Path.Combine(ldRoot, "adb.exe");
+            var ldConsole = Path.Combine(ldRoot, "dnconsole.exe");
+            File.WriteAllText(ldAdb, "stub");
+            File.WriteAllText(ldConsole, "stub");
+
+            var inferredLd = DefaultAdbEnvironment.TryInferEmulatorFromAdbPath(ldAdb);
+            Assert.NotNull(inferredLd);
+            Assert.Equal(EmulatorKind.LDPlayer, inferredLd!.Kind);
+            Assert.Equal(Path.GetFullPath(ldRoot), inferredLd.RootDirectory);
+            Assert.Equal(Path.GetFullPath(ldConsole), inferredLd.LauncherPath);
+
+            var mumuRoot = Path.Combine(ws.Root, "MuMuPlayer-12.0");
+            var mumuShell = Path.Combine(mumuRoot, "shell");
+            Directory.CreateDirectory(mumuShell);
+            var mumuAdb = Path.Combine(mumuShell, "adb.exe");
+            var mumuMgr = Path.Combine(mumuShell, "MuMuManager.exe");
+            File.WriteAllText(mumuAdb, "stub");
+            File.WriteAllText(mumuMgr, "stub");
+
+            var inferredMuMu = DefaultAdbEnvironment.TryInferEmulatorFromAdbPath(mumuAdb);
+            Assert.NotNull(inferredMuMu);
+            Assert.Equal(EmulatorKind.MuMu12, inferredMuMu!.Kind);
+            Assert.Equal(Path.GetFullPath(mumuRoot), inferredMuMu.RootDirectory);
+            Assert.Equal(Path.GetFullPath(mumuMgr), inferredMuMu.LauncherPath);
+
+            // 2. MuMu 12 auto-detection from discovered metadata + port-to-index inference
+            var mumuOpts = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                DeviceAddress: "127.0.0.1:16416",
+                AdbPath: mumuAdb,
+                DiscoveredEmulators: [inferredMuMu]));
+            Assert.True(mumuOpts.EmulatorExtrasActive);
+            Assert.Equal(EmulatorKind.MuMu12, mumuOpts.EmulatorKind);
+            Assert.Equal(1, mumuOpts.EmulatorIndex);
+            Assert.Equal(MaaAdbScreencapMethods.Default, mumuOpts.ScreencapMethods);
+            Assert.Equal(MaaAdbInputMethods.Default, mumuOpts.InputMethods);
+            Assert.Equal(0UL, mumuOpts.InputMethods & MaaAdbInputMethods.EmulatorExtras);
+            using (var doc = JsonDocument.Parse(mumuOpts.ControllerConfigJson))
+            {
+                var mumuNode = doc.RootElement.GetProperty("extras").GetProperty("mumu");
+                Assert.True(mumuNode.GetProperty("enable").GetBoolean());
+                Assert.Equal(1, mumuNode.GetProperty("index").GetInt32());
+                Assert.Equal(Path.GetFullPath(mumuRoot), mumuNode.GetProperty("path").GetString());
+            }
+
+            // 3. LDPlayer auto-detection from discovered metadata + serial-to-index inference
+            var ldOpts = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                DeviceAddress: "emulator-5556",
+                AdbPath: ldAdb,
+                DiscoveredEmulators: [inferredLd]));
+            Assert.True(ldOpts.EmulatorExtrasActive);
+            Assert.Equal(EmulatorKind.LDPlayer, ldOpts.EmulatorKind);
+            Assert.Equal(1, ldOpts.EmulatorIndex);
+            using (var doc = JsonDocument.Parse(ldOpts.ControllerConfigJson))
+            {
+                var ldNode = doc.RootElement.GetProperty("extras").GetProperty("ld");
+                Assert.True(ldNode.GetProperty("enable").GetBoolean());
+                Assert.Equal(1, ldNode.GetProperty("index").GetInt32());
+                Assert.Equal(Path.GetFullPath(ldRoot), ldNode.GetProperty("path").GetString());
+            }
+
+            // 4. Explicit named and numeric bitmasks + EmulatorExtras input opt-in + unknown name fail-fast
+            var customMasks = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ScreencapMethods: "EmulatorExtras,Encode",
+                InputMethods: "Maatouch,EmulatorExtras",
+                EmulatorType: "mumu12",
+                EmulatorPath: mumuRoot,
+                EmulatorIndex: 2));
+            Assert.Equal(MaaAdbScreencapMethods.EmulatorExtras | MaaAdbScreencapMethods.Encode, customMasks.ScreencapMethods);
+            Assert.Equal(MaaAdbInputMethods.Maatouch | MaaAdbInputMethods.EmulatorExtras, customMasks.InputMethods);
+            Assert.Equal(2, customMasks.EmulatorIndex);
+
+            var numericMasks = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ScreencapMethods: "0x42",
+                InputMethods: "12"));
+            Assert.Equal(0x42UL, numericMasks.ScreencapMethods);
+            Assert.Equal(12UL, numericMasks.InputMethods);
+
+            AssertThrows<ArgumentException>(() => MaaConnectOptionsBuilder.ParseScreencapMethods("Encode,NoSuchMethod"));
+            AssertThrows<ArgumentException>(() => MaaConnectOptionsBuilder.ParseInputMethods("BadInputMethod"));
+            AssertThrows<ArgumentException>(() => MaaConnectOptionsBuilder.ParseEmulatorKind("bluestacks"));
+
+            // 5. --no-emulator-extras opt-out disables extras JSON and strips EmulatorExtras from default screencap
+            var optedOut = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                NoEmulatorExtras: true,
+                DeviceAddress: "127.0.0.1:16384",
+                AdbPath: mumuAdb,
+                DiscoveredEmulators: [inferredMuMu]));
+            Assert.False(optedOut.EmulatorExtrasActive);
+            Assert.Equal("{}", optedOut.ControllerConfigJson);
+            Assert.Equal(0UL, optedOut.ScreencapMethods & MaaAdbScreencapMethods.EmulatorExtras);
+
+            // 6. Explicit raw --controller-config (inline and @file) + invalid JSON rejection
+            var inlineOpts = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ControllerConfig: """{"extras":{"mumu":{"enable":true,"index":3,"path":"D:\\MuMu"}}}"""));
+            Assert.True(inlineOpts.EmulatorExtrasActive);
+            Assert.Contains("\"index\":3", inlineOpts.ControllerConfigJson);
+
+            var cfgFile = Path.Combine(ws.Root, "ctrl.json");
+            File.WriteAllText(cfgFile, """{"custom":"value"}""");
+            var fileOpts = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ControllerConfig: "@" + cfgFile));
+            Assert.False(fileOpts.EmulatorExtrasActive);
+            Assert.Contains("\"custom\":\"value\"", fileOpts.ControllerConfigJson);
+
+            AssertThrows<ArgumentException>(() => MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ControllerConfig: "{not-valid-json")));
+            AssertThrows<ArgumentException>(() => MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ControllerConfig: "[1, 2, 3]")));
+            AssertThrows<FileNotFoundException>(() => MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ControllerConfig: "@" + Path.Combine(ws.Root, "missing.json"))));
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: DefaultEmulatorLauncher enforces allowlisted binaries, fixed args, and UseShellExecute=false", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var ldRoot = Path.Combine(ws.Root, "LDPlayer9");
+            Directory.CreateDirectory(ldRoot);
+            var ldConsole = Path.Combine(ldRoot, "dnconsole.exe");
+            File.WriteAllText(ldConsole, "stub");
+
+            var mumuRoot = Path.Combine(ws.Root, "MuMuPlayer-12.0");
+            Directory.CreateDirectory(Path.Combine(mumuRoot, "shell"));
+            var mumuMgr = Path.Combine(mumuRoot, "shell", "MuMuManager.exe");
+            File.WriteAllText(mumuMgr, "stub");
+
+            ProcessStartInfo? capturedPsi = null;
+            var env = new FakeEmulatorAdbEnvironment(
+                [Path.Combine(ldRoot, "adb.exe"), Path.Combine(mumuRoot, "shell", "adb.exe")],
+                [
+                    new DiscoveredEmulatorInfo(EmulatorKind.LDPlayer, ldRoot, Path.Combine(ldRoot, "adb.exe"), ldConsole),
+                    new DiscoveredEmulatorInfo(EmulatorKind.MuMu12, mumuRoot, Path.Combine(mumuRoot, "shell", "adb.exe"), mumuMgr)
+                ],
+                File.Exists);
+
+            var launcher = new DefaultEmulatorLauncher(env, (psi, _, _) =>
+            {
+                capturedPsi = psi;
+                return Task.FromResult<(bool, int?, string)>((true, 0, ""));
+            });
+
+            // LDPlayer launch template
+            var ldRes = await launcher.LaunchAsync(EmulatorKind.LDPlayer, 2);
+            Assert.True(ldRes.Started, ldRes.Message);
+            Assert.NotNull(capturedPsi);
+            Assert.False(capturedPsi!.UseShellExecute);
+            Assert.Equal("dnconsole.exe", Path.GetFileName(capturedPsi.FileName));
+            Assert.Equal("launch --index 2", string.Join(" ", capturedPsi.ArgumentList));
+
+            // MuMu 12 launch template
+            var mumuRes = await launcher.LaunchAsync(EmulatorKind.MuMu12, 1);
+            Assert.True(mumuRes.Started, mumuRes.Message);
+            Assert.False(capturedPsi!.UseShellExecute);
+            Assert.Equal("MuMuManager.exe", Path.GetFileName(capturedPsi.FileName));
+            Assert.Equal("api -v 1 launch_player", string.Join(" ", capturedPsi.ArgumentList));
+
+            // Reject Unknown kind, negative index, and arbitrary non-allowlisted paths
+            var unknownRes = await launcher.LaunchAsync(EmulatorKind.Unknown, 0);
+            Assert.False(unknownRes.Started);
+
+            var negRes = await launcher.LaunchAsync(EmulatorKind.LDPlayer, -1);
+            Assert.False(negRes.Started);
+
+            var fakeShell = Path.Combine(ws.Root, "cmd.exe");
+            File.WriteAllText(fakeShell, "stub");
+            var arbitraryRes = await launcher.LaunchAsync(EmulatorKind.LDPlayer, 0, fakeShell);
+            Assert.False(arbitraryRes.Started);
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: AndroidBootReadinessProbe retries adb connect, polls partial boot states, handles timeout and cancellation", async () =>
+        {
+            // 1. Reconnect retry + partial boot transitions -> ready
+            var runnerMock = new FakeAdbCommandRunner();
+            var devicesCalls = 0;
+            var bootPropCalls = 0;
+            var animCalls = 0;
+            var pmCalls = 0;
+            var milestones = new List<string>();
+
+            runnerMock.OnText = (_, args) =>
+            {
+                var cmd = string.Join(" ", args);
+                if (cmd.StartsWith("connect ", StringComparison.Ordinal))
+                    return new AdbTextCommandResult(0, "connected to 127.0.0.1:16384", "", false);
+                if (cmd == "devices -l")
+                {
+                    devicesCalls++;
+                    return devicesCalls < 2
+                        ? new AdbTextCommandResult(0, "List of devices attached\n127.0.0.1:16384 offline\n", "", false)
+                        : new AdbTextCommandResult(0, "List of devices attached\n127.0.0.1:16384 device model:MuMu12\n", "", false);
+                }
+                if (cmd.Contains("getprop sys.boot_completed", StringComparison.Ordinal))
+                {
+                    bootPropCalls++;
+                    return new AdbTextCommandResult(0, bootPropCalls < 2 ? "\n" : "1\n", "", false);
+                }
+                if (cmd.Contains("getprop init.svc.bootanim", StringComparison.Ordinal))
+                {
+                    animCalls++;
+                    return new AdbTextCommandResult(0, animCalls < 2 ? "running\n" : "stopped\n", "", false);
+                }
+                if (cmd.Contains("pm path android", StringComparison.Ordinal))
+                {
+                    pmCalls++;
+                    return new AdbTextCommandResult(0, pmCalls < 2 ? "" : "package:/system/framework/framework-res.apk\n", "", false);
+                }
+                return new AdbTextCommandResult(0, "", "", false);
+            };
+
+            var probe = new AndroidBootReadinessProbe(runnerMock);
+            var readyRes = await probe.WaitUntilReadyAsync(new AndroidBootReadinessOptions(
+                AdbPath: "adb.exe",
+                EmulatorKind: EmulatorKind.MuMu12,
+                EmulatorIndex: 0,
+                Timeout: TimeSpan.FromSeconds(5),
+                PollInterval: TimeSpan.FromMilliseconds(5),
+                OnProgress: (_, reason, _) => milestones.Add(reason)));
+
+            Assert.True(readyRes.Ready, readyRes.Message);
+            Assert.Equal("127.0.0.1:16384", readyRes.DeviceId);
+            Assert.True(readyRes.ConnectAttempts >= 2);
+            Assert.True(readyRes.PollAttempts >= 4);
+            Assert.True(milestones.Contains("ADB_CONNECT_RETRY"));
+            Assert.True(milestones.Contains("ANDROID_BOOT_POLLING"));
+            Assert.True(milestones.Contains("ANDROID_BOOT_READY"));
+
+            // 2. Timeout path -> ANDROID_BOOT_TIMEOUT
+            var stuckRunner = new FakeAdbCommandRunner
+            {
+                OnText = (_, args) =>
+                {
+                    var cmd = string.Join(" ", args);
+                    if (cmd == "devices -l")
+                        return new AdbTextCommandResult(0, "List of devices attached\nemulator-5554 device\n", "", false);
+                    if (cmd.Contains("getprop sys.boot_completed", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "0\n", "", false);
+                    return new AdbTextCommandResult(0, "", "", false);
+                }
+            };
+            var timeoutRes = await new AndroidBootReadinessProbe(stuckRunner).WaitUntilReadyAsync(
+                new AndroidBootReadinessOptions(
+                    AdbPath: "adb.exe",
+                    RequestedDeviceId: "emulator-5554",
+                    Timeout: TimeSpan.FromMilliseconds(60),
+                    PollInterval: TimeSpan.FromMilliseconds(10)));
+            Assert.False(timeoutRes.Ready);
+            Assert.Equal("ANDROID_BOOT_TIMEOUT", timeoutRes.FailureReasonCode);
+
+            // 3. Cancellation path honors CancellationToken
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            var cancelled = false;
+            try
+            {
+                await new AndroidBootReadinessProbe(stuckRunner).WaitUntilReadyAsync(
+                    new AndroidBootReadinessOptions(
+                        AdbPath: "adb.exe",
+                        Timeout: TimeSpan.FromSeconds(5),
+                        PollInterval: TimeSpan.FromMilliseconds(10)),
+                    cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            Assert.True(cancelled, "AndroidBootReadinessProbe must honor CancellationToken.");
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: MaaExecutionBackend auto-launch + boot readiness preflight, failure codes, and connect options forwarding", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            WriteMinimalCombatPipeline(assets);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var commitment = previewSvc.Preview(CreateSampleDraft("")).Commitment!;
+
+            var mumuRoot = Path.Combine(ws.Root, "MuMuPlayer-12.0");
+            Directory.CreateDirectory(Path.Combine(mumuRoot, "shell"));
+            var mumuAdb = Path.Combine(mumuRoot, "shell", "adb.exe");
+            var mumuMgr = Path.Combine(mumuRoot, "shell", "MuMuManager.exe");
+            File.WriteAllText(mumuAdb, "stub");
+            File.WriteAllText(mumuMgr, "stub");
+
+            var mumuInfo = new DiscoveredEmulatorInfo(EmulatorKind.MuMu12, mumuRoot, mumuAdb, mumuMgr);
+            var env = new FakeEmulatorAdbEnvironment([mumuAdb], [mumuInfo], File.Exists);
+
+            var adbRunner = new FakeAdbCommandRunner
+            {
+                OnText = (_, args) =>
+                {
+                    var cmd = string.Join(" ", args);
+                    if (cmd.StartsWith("connect ", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "connected to 127.0.0.1:16384", "", false);
+                    if (cmd == "devices -l")
+                        return new AdbTextCommandResult(0, "List of devices attached\n127.0.0.1:16384 device model:MuMu12\n", "", false);
+                    if (cmd.Contains("getprop sys.boot_completed", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "1\n", "", false);
+                    if (cmd.Contains("getprop init.svc.bootanim", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "stopped\n", "", false);
+                    if (cmd.Contains("pm path android", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "package:/system/framework/framework-res.apk\n", "", false);
+                    return new AdbTextCommandResult(0, "", "", false);
+                }
+            };
+
+            var launcher = new FakeEmulatorLauncher();
+            var session = new FakeMaaSession();
+            session.TaskFinish.TrySetResult(new MaaNativeTaskResult(true, MaaStatus.Succeeded, "ok"));
+
+            var events = new List<EngineEvent>();
+            var backend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    MaaRuntimeDirectory: ws.Root,
+                    AssetsDirectory: assets,
+                    AdbPath: mumuAdb,
+                    AgentMode: "disabled",
+                    AutoLaunchEmulator: true,
+                    WaitForDevice: true,
+                    BootTimeout: TimeSpan.FromSeconds(5)),
+                deviceProvider: new StaticDeviceProvider([]),
+                sessionFactory: new FakeMaaSessionFactory(
+                    new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]),
+                    session),
+                adbPathResolver: () => mumuAdb,
+                adbCommandRunner: adbRunner,
+                adbEnvironment: env,
+                emulatorLauncher: launcher,
+                bootPollInterval: TimeSpan.FromMilliseconds(5));
+
+            var ctx = new ExecutionContextInfo(
+                "intent-autolaunch-1",
+                commitment,
+                ws.Root,
+                EmitEvent: e => events.Add(e));
+
+            var res = await backend.ExecuteAsync(ctx, CancellationToken.None);
+            Assert.True(res.Succeeded, res.Message);
+            Assert.Equal(1, launcher.Calls.Count);
+            Assert.Equal(EmulatorKind.MuMu12, launcher.Calls[0].Kind);
+            Assert.NotNull(session.LastConnectOptions);
+            Assert.True(session.LastConnectOptions!.EmulatorExtrasActive);
+            Assert.Equal(EmulatorKind.MuMu12, session.LastConnectOptions.EmulatorKind);
+            Assert.Contains("\"mumu\"", session.LastConnectOptions.ControllerConfigJson);
+            Assert.True(events.Any(e => e.ReasonCode == "EMULATOR_LAUNCH_START"));
+            Assert.True(events.Any(e => e.ReasonCode == "EMULATOR_LAUNCHED"));
+            Assert.True(events.Any(e => e.ReasonCode == "ANDROID_BOOT_READY"));
+            Assert.True(events.Any(e => e.ReasonCode == "CONTROLLER_CONNECTED"));
+
+            // Launch failure -> EMULATOR_LAUNCH_FAILED
+            var failingLauncher = new FakeEmulatorLauncher { Succeed = false };
+            var failLaunchBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    MaaRuntimeDirectory: ws.Root,
+                    AssetsDirectory: assets,
+                    AdbPath: mumuAdb,
+                    AgentMode: "disabled",
+                    AutoLaunchEmulator: true,
+                    BootTimeout: TimeSpan.FromSeconds(2)),
+                deviceProvider: new StaticDeviceProvider([]),
+                sessionFactory: new FakeMaaSessionFactory(
+                    new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]),
+                    new FakeMaaSession()),
+                adbPathResolver: () => mumuAdb,
+                adbCommandRunner: adbRunner,
+                adbEnvironment: env,
+                emulatorLauncher: failingLauncher,
+                bootPollInterval: TimeSpan.FromMilliseconds(5));
+
+            var launchFailRes = await failLaunchBackend.ExecuteAsync(ctx, CancellationToken.None);
+            Assert.False(launchFailRes.Succeeded);
+            Assert.Equal("EMULATOR_LAUNCH_FAILED", launchFailRes.ReasonCode);
+
+            // Boot timeout -> ANDROID_BOOT_TIMEOUT
+            var neverReadyRunner = new FakeAdbCommandRunner
+            {
+                OnText = (_, args) =>
+                {
+                    var cmd = string.Join(" ", args);
+                    if (cmd == "devices -l")
+                        return new AdbTextCommandResult(0, "List of devices attached\n127.0.0.1:16384 device\n", "", false);
+                    return new AdbTextCommandResult(0, "0\n", "", false);
+                }
+            };
+            var timeoutBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    MaaRuntimeDirectory: ws.Root,
+                    AssetsDirectory: assets,
+                    AdbPath: mumuAdb,
+                    AgentMode: "disabled",
+                    WaitForDevice: true,
+                    BootTimeout: TimeSpan.FromMilliseconds(50)),
+                deviceProvider: new StaticDeviceProvider([]),
+                sessionFactory: new FakeMaaSessionFactory(
+                    new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]),
+                    new FakeMaaSession()),
+                adbPathResolver: () => mumuAdb,
+                adbCommandRunner: neverReadyRunner,
+                adbEnvironment: env,
+                emulatorLauncher: launcher,
+                bootPollInterval: TimeSpan.FromMilliseconds(10));
+
+            var bootTimeoutRes = await timeoutBackend.ExecuteAsync(ctx, CancellationToken.None);
+            Assert.False(bootTimeoutRes.Succeeded);
+            Assert.Equal("ANDROID_BOOT_TIMEOUT", bootTimeoutRes.ReasonCode);
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: MaaLiveProbeService forwards MaaConnectOptions, supports boot wait, and preserves InputsSent == 0", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = Path.Combine(ws.Root, "assets");
+            Directory.CreateDirectory(Path.Combine(assets, "resource", "base"));
+            File.WriteAllText(Path.Combine(assets, "interface.json"), """
+            { "interface_version": 2, "resource": [ { "name": "Official_CN", "path": ["resource/base"] } ] }
+            """);
+
+            var ldRoot = Path.Combine(ws.Root, "LDPlayer9");
+            Directory.CreateDirectory(ldRoot);
+            var ldAdb = Path.Combine(ldRoot, "adb.exe");
+            var ldConsole = Path.Combine(ldRoot, "dnconsole.exe");
+            File.WriteAllText(ldAdb, "stub");
+            File.WriteAllText(ldConsole, "stub");
+            var ldInfo = new DiscoveredEmulatorInfo(EmulatorKind.LDPlayer, ldRoot, ldAdb, ldConsole);
+            var env = new FakeEmulatorAdbEnvironment([ldAdb], [ldInfo], File.Exists);
+
+            var devicesCalls = 0;
+            var runnerMock = new FakeAdbCommandRunner
+            {
+                OnText = (_, args) =>
+                {
+                    var cmd = string.Join(" ", args);
+                    if (cmd == "devices -l")
+                    {
+                        devicesCalls++;
+                        // First call (ProbeRuntimeAsync) sees no device; second call (boot probe) sees emulator-5554 online
+                        return devicesCalls == 1
+                            ? new AdbTextCommandResult(0, "List of devices attached\n", "", false)
+                            : new AdbTextCommandResult(0, "List of devices attached\nemulator-5554 device model:LDPlayer9\n", "", false);
+                    }
+                    if (cmd.Contains("getprop sys.boot_completed", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "1\n", "", false);
+                    if (cmd.Contains("getprop init.svc.bootanim", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "stopped\n", "", false);
+                    if (cmd.Contains("pm path android", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "package:/system/framework/framework-res.apk\n", "", false);
+                    if (cmd.Contains("dumpsys window displays", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "  mCurrentFocus=Window{111 u0 jp.co.lifewonders.housamo/com.unity3d.player.UnityPlayerActivity}", "", false);
+                    return new AdbTextCommandResult(0, "", "", false);
+                }
+            };
+
+            var session = new FakeMaaSession();
+            var probeSvc = new MaaLiveProbeService(
+                new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), session),
+                runnerMock,
+                env,
+                new FakeEmulatorLauncher(),
+                bootPollInterval: TimeSpan.FromMilliseconds(5));
+
+            var probeRes = await probeSvc.ProbeAsync(new MaaLiveProbeOptions(
+                WorkspaceRoot: ws.Root,
+                MaaRuntimeDirectory: ws.Root,
+                AssetsDirectory: assets,
+                AdbPath: ldAdb,
+                ScreencapMethods: "EmulatorExtras,Encode",
+                InputMethods: "Maatouch",
+                WaitForDevice: true,
+                BootTimeout: TimeSpan.FromSeconds(5)));
+
+            Assert.True(probeRes.Ok, probeRes.Message);
+            Assert.Equal(0, probeRes.InputsSent);
+            Assert.Equal(0, session.ExecutedTasks.Count);
+            Assert.True(probeRes.EmulatorExtrasActive);
+            Assert.Equal("LDPlayer", probeRes.EmulatorKind);
+            Assert.Equal(MaaAdbScreencapMethods.EmulatorExtras | MaaAdbScreencapMethods.Encode, probeRes.EffectiveScreencapMethods);
+            Assert.Equal(MaaAdbInputMethods.Maatouch, probeRes.EffectiveInputMethods);
+            Assert.NotNull(session.LastConnectOptions);
+            Assert.Contains("\"ld\"", session.LastConnectOptions!.ControllerConfigJson);
+
+            // Verify NativeAOT source-gen roundtrip retains new fields
+            var json = JsonSerializer.Serialize(probeRes, MaaProbeJsonContext.Default.MaaLiveProbeResult);
+            var roundtrip = JsonSerializer.Deserialize(json, MaaProbeJsonContext.Default.MaaLiveProbeResult);
+            Assert.NotNull(roundtrip);
+            Assert.Equal(0, roundtrip!.InputsSent);
+            Assert.True(roundtrip.EmulatorExtrasActive);
+            Assert.Equal("LDPlayer", roundtrip.EmulatorKind);
+            Assert.Equal(probeRes.EffectiveScreencapMethods, roundtrip.EffectiveScreencapMethods);
+            Assert.Equal(probeRes.EffectiveInputMethods, roundtrip.EffectiveInputMethods);
+        });
+    }
+
+    private static void AssertThrows<TException>(Action action) where TException : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+        throw new Exception($"Expected exception of type {typeof(TException).Name} was not thrown.");
+    }
+
+    private sealed class FakeEmulatorAdbEnvironment(
+        IReadOnlyList<string> adbPaths,
+        IReadOnlyList<DiscoveredEmulatorInfo> emulators,
+        Func<string, bool>? fileExists = null) : IAdbEnvironment
+    {
+        public bool FileExists(string path) => fileExists?.Invoke(path) ?? adbPaths.Contains(path, StringComparer.OrdinalIgnoreCase);
+        public IReadOnlyList<string> DiscoverCandidateAdbPaths(string? configuredAdbPath) => adbPaths;
+        public IReadOnlyList<DiscoveredEmulatorInfo> DiscoverEmulators(string? configuredAdbPath = null) => emulators;
+    }
+
+    private sealed class FakeEmulatorLauncher : IEmulatorLauncher
+    {
+        public bool Succeed { get; set; } = true;
+        public List<(EmulatorKind Kind, int Index, string? Path)> Calls { get; } = [];
+
+        public Task<EmulatorLaunchResult> LaunchAsync(
+            EmulatorKind kind,
+            int instanceIndex,
+            string? emulatorPath = null,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Calls.Add((kind, instanceIndex, emulatorPath));
+            return Task.FromResult(new EmulatorLaunchResult(
+                Started: Succeed,
+                Kind: kind,
+                InstanceIndex: instanceIndex,
+                LauncherPath: emulatorPath,
+                Message: Succeed ? $"Launched {kind} #{instanceIndex}." : $"Failed to launch {kind} #{instanceIndex}."));
+        }
+    }
+
+    private sealed class StaticDeviceProvider(IReadOnlyList<DeviceInfo> devices) : IDeviceProvider
+    {
+        public Task<DeviceDiscoverResult> DiscoverAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new DeviceDiscoverResult(devices, DateTimeOffset.UtcNow));
+
+        public Task<ScreenCaptureResult> CaptureScreenAsync(string deviceId, string? reason = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(new ScreenCaptureResult(false, "UNSUPPORTED", "Not used", deviceId, null, 0, 0, null, null, DateTimeOffset.UtcNow));
     }
 
     private static void WriteMinimalCombatPipeline(string assetsDir)

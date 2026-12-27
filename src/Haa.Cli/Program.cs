@@ -545,6 +545,8 @@ public static class Program
         var shortSide = TryGetIntOption(args, "--display-short-side", out var parsedShortSide)
             ? parsedShortSide
             : 720;
+        var emulatorIndex = ReadOptionalNonNegativeIntOption(args, "--emulator-index");
+        var bootTimeoutSeconds = ReadOptionalPositiveIntOption(args, "--boot-timeout-seconds");
 
         var probeService = new MaaLiveProbeService();
         var result = await probeService.ProbeAsync(new MaaLiveProbeOptions(
@@ -556,7 +558,18 @@ public static class Program
             LanguageCode: lang,
             ResourceName: resourceName,
             DisplayShortSide: shortSide,
-            ProbeAgentClient: probeAgent));
+            ProbeAgentClient: probeAgent,
+            ScreencapMethods: GetOption(args, "--screencap-methods"),
+            InputMethods: GetOption(args, "--input-methods"),
+            EmulatorType: GetOption(args, "--emulator-type"),
+            EmulatorPath: GetOption(args, "--emulator-path"),
+            EmulatorIndex: emulatorIndex,
+            ControllerConfig: GetOption(args, "--controller-config"),
+            NoEmulatorExtras: HasFlag(args, "--no-emulator-extras"),
+            AutoLaunchEmulator: HasFlag(args, "--auto-launch-emulator"),
+            WaitForDevice: HasFlag(args, "--wait-for-device"),
+            AdbConnectTarget: GetOption(args, "--adb-connect-target"),
+            BootTimeout: bootTimeoutSeconds is { } s ? TimeSpan.FromSeconds(s) : null));
 
         Console.WriteLine(JsonSerializer.Serialize(result, MaaProbeJsonContext.Default.MaaLiveProbeResult));
         return result.Ok ? 0 : 2;
@@ -713,6 +726,8 @@ public static class Program
         var agentMode = HasFlag(args, "--no-agent")
             ? "disabled"
             : MaaBackendOptions.NormalizeAgentMode(GetOption(args, "--agent-mode"));
+        var emulatorIndex = ReadOptionalNonNegativeIntOption(args, "--emulator-index");
+        var bootTimeoutSeconds = ReadOptionalPositiveIntOption(args, "--boot-timeout-seconds");
         return new MaaBackendOptions(
             MaaRuntimeDirectory: GetOption(args, "--maa-dir") ?? GetOption(args, "--maa-root"),
             AssetsDirectory: resolvedAssets,
@@ -721,7 +736,38 @@ public static class Program
             AgentScriptPath: GetOption(args, "--agent-script"),
             ResourceName: GetOption(args, "--resource"),
             AgentMode: agentMode,
-            NativeHandlersMode: GetOption(args, "--native-handlers") ?? "auto");
+            NativeHandlersMode: GetOption(args, "--native-handlers") ?? "auto",
+            ScreencapMethods: GetOption(args, "--screencap-methods"),
+            InputMethods: GetOption(args, "--input-methods"),
+            EmulatorType: GetOption(args, "--emulator-type"),
+            EmulatorPath: GetOption(args, "--emulator-path"),
+            EmulatorIndex: emulatorIndex,
+            ControllerConfig: GetOption(args, "--controller-config"),
+            NoEmulatorExtras: HasFlag(args, "--no-emulator-extras"),
+            AutoLaunchEmulator: HasFlag(args, "--auto-launch-emulator"),
+            WaitForDevice: HasFlag(args, "--wait-for-device"),
+            AdbConnectTarget: GetOption(args, "--adb-connect-target"),
+            BootTimeout: bootTimeoutSeconds is { } s ? TimeSpan.FromSeconds(s) : null);
+    }
+
+    private static int? ReadOptionalNonNegativeIntOption(string[] args, string name)
+    {
+        var raw = GetOption(args, name);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (!int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) || parsed < 0)
+            throw new ArgumentException($"Invalid {name} '{raw}'. Expected a non-negative integer.");
+        return parsed;
+    }
+
+    private static int? ReadOptionalPositiveIntOption(string[] args, string name)
+    {
+        var raw = GetOption(args, name);
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (!int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) || parsed <= 0)
+            throw new ArgumentException($"Invalid {name} '{raw}'. Expected a positive integer.");
+        return parsed;
     }
 
     private static bool ResolveBoolOption(string[] args, string includeFlag, string noFlag, bool defaultValue)
@@ -764,12 +810,12 @@ public static class Program
               haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--python <path>] [--agent-script <path>] [--demo-devices]
               haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
               haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--standalone]
-              haa maa-probe [--root <dir>] [--assets <dir>] [--maa-dir <dir>] [--adb <path>] [--device <serial>] [--lang <lang>] [--resource <name>] [--probe-agent]
+              haa maa-probe [--root <dir>] [--assets <dir>] [--maa-dir <dir>] [--adb <path>] [--device <serial>] [--lang <lang>] [--resource <name>] [--probe-agent] [--screencap-methods <names|mask>] [--input-methods <names|mask>] [--emulator-type mumu12|ldplayer] [--emulator-path <dir>] [--emulator-index <n>] [--controller-config <json|@file>] [--no-emulator-extras] [--auto-launch-emulator] [--wait-for-device] [--adb-connect-target <host:port>] [--boot-timeout-seconds <n>]
               haa plan ap [--root <dir>] [--assets <dir>] [--request <plan.json>] [--current-ap <n>] [--max-ap <n>] [--stage <id:cost[:label[:entry]]>] [--allow-potions] [--mini-potions <n>] [--half-potions <n>] [--full-potions <n>] [--material-target <itemId:qty>]
               haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>]
               haa state [--root <dir>] [--assets <dir>]
               haa preview --root <dir> [--assets <dir>] --draft <file.json>
-              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--wait] [--timeout <seconds>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent]
+              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--wait] [--timeout <seconds>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--screencap-methods <names|mask>] [--input-methods <names|mask>] [--emulator-type mumu12|ldplayer] [--emulator-path <dir>] [--emulator-index <n>] [--controller-config <json|@file>] [--no-emulator-extras] [--auto-launch-emulator] [--wait-for-device] [--adb-connect-target <host:port>] [--boot-timeout-seconds <n>]
               haa cancel --root <dir> [--assets <dir>] --intent <intentId> [--force]
               haa events --root <dir> [--assets <dir>] [--after <seq>] [--limit <n>] [--intent <id>]
               haa inventory import --root <dir> --file <haa.inventory.v1.json>
