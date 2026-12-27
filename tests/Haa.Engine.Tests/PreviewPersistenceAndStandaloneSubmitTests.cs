@@ -514,5 +514,280 @@ public static class PreviewPersistenceAndStandaloneSubmitTests
             Assert.Equal(RunState.Pending, pipeOut.State);
             Assert.Equal(130, pipeExit);
         });
+
+        runner.Add("PathHashing: BuildScheduleTaskName returns HAA_Schedule_<hash> matching BuildEnginePipeName", () =>
+        {
+            using var wsA = new TempWorkspace("haa_sched_a");
+            using var wsB = new TempWorkspace("haa_sched_b");
+
+            var pipeName = PathHashing.BuildEnginePipeName(wsA.Root);
+            var scheduleName = PathHashing.BuildScheduleTaskName(wsA.Root);
+
+            Assert.True(pipeName.StartsWith("HAA_ENGINE_", StringComparison.Ordinal), $"Unexpected pipe name: {pipeName}");
+            Assert.True(scheduleName.StartsWith("HAA_Schedule_", StringComparison.Ordinal), $"Unexpected schedule name: {scheduleName}");
+
+            var pipeHash = pipeName["HAA_ENGINE_".Length..];
+            var scheduleHash = scheduleName["HAA_Schedule_".Length..];
+            Assert.Equal(16, scheduleHash.Length);
+            Assert.Equal(pipeHash, scheduleHash);
+            Assert.True(scheduleHash.All(c => (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')), $"Expected 16 uppercase hex chars, got '{scheduleHash}'.");
+
+            // Trailing directory separator must normalize to the exact same schedule task name.
+            var withTrailingSep = wsA.Root + Path.DirectorySeparatorChar;
+            Assert.Equal(scheduleName, PathHashing.BuildScheduleTaskName(withTrailingSep));
+
+            // Distinct workspace roots must produce distinct schedule task names.
+            var otherScheduleName = PathHashing.BuildScheduleTaskName(wsB.Root);
+            Assert.NotEqual(scheduleName, otherScheduleName);
+        });
+
+        runner.Add("HaaConfigStore: missing-file handling, atomic save/load round-trip, and invalid profile name rejection", () =>
+        {
+            using var ws = new TempWorkspace("haa_cfg_store");
+            var store = new HaaConfigStore(ws.Root);
+            var expectedPath = Path.Combine(Path.GetFullPath(ws.Root), "data", "config.json");
+            Assert.Equal(expectedPath, store.ConfigPath);
+
+            // Missing file returns empty v1 config without creating config.json on disk.
+            Assert.False(store.Exists);
+            var empty = store.Load();
+            Assert.Equal(HaaConfigStore.SupportedSchemaVersion, empty.SchemaVersion);
+            Assert.Null(empty.DefaultProfile);
+            Assert.NotNull(empty.Profiles);
+            Assert.Equal(0, empty.Profiles!.Count);
+            Assert.False(File.Exists(store.ConfigPath));
+
+            // Save and reload full config via fresh store instance.
+            var draft = ValidDraft(4);
+            var daily = new HaaProfile(
+                Name: "daily-farm",
+                Description: "Daily coin farming routine",
+                Tasks: draft.Tasks,
+                Budget: draft.Budget,
+                Policy: new RequestedExecutionPolicy(CloseController: true, StrictMode: true),
+                DeviceId: "adb-127.0.0.1:5555",
+                PlayerSpaceId: "main-space",
+                LanguageCode: "zh_cn");
+
+            var configToSave = new HaaConfig(
+                SchemaVersion: 1,
+                DefaultProfile: "daily-farm",
+                Profiles: new Dictionary<string, HaaProfile>(StringComparer.Ordinal)
+                {
+                    ["daily-farm"] = daily
+                });
+
+            store.Save(configToSave);
+            Assert.True(store.Exists);
+            Assert.True(File.Exists(store.ConfigPath));
+
+            var reloadedStore = new HaaConfigStore(ws.Root);
+            var loaded = reloadedStore.Load();
+            Assert.Equal(1, loaded.SchemaVersion);
+            Assert.Equal("daily-farm", loaded.DefaultProfile);
+            Assert.NotNull(loaded.Profiles);
+            Assert.Equal(1, loaded.Profiles!.Count);
+            Assert.True(loaded.Profiles.TryGetValue("daily-farm", out var loadedDaily));
+            Assert.Equal("daily-farm", loadedDaily!.Name);
+            Assert.Equal("Daily coin farming routine", loadedDaily.Description);
+            Assert.Equal(1, loadedDaily.Tasks!.Count);
+            Assert.Equal("Combat.Entry", loadedDaily.Tasks[0].TaskEntry);
+            Assert.Equal(75, loadedDaily.Budget!.MaxSpentAp);
+            Assert.Equal(4, loadedDaily.Budget.MaxRuns);
+            Assert.False(loadedDaily.Budget.AllowPremium);
+            Assert.True(loadedDaily.Policy!.CloseController);
+            Assert.Equal("adb-127.0.0.1:5555", loadedDaily.DeviceId);
+            Assert.Equal("main-space", loadedDaily.PlayerSpaceId);
+            Assert.Equal("zh_cn", loadedDaily.LanguageCode);
+
+            // Upsert a second profile and verify atomic update + removal.
+            var eventProfile = new HaaProfile(Name: "event_2026.v1", Tasks: draft.Tasks, Budget: draft.Budget);
+            reloadedStore.UpsertProfile(eventProfile, setAsDefault: true);
+            Assert.True(reloadedStore.TryGetProfile(null, out var defaultFound, out var resolvedDefaultName));
+            Assert.Equal("event_2026.v1", resolvedDefaultName);
+            Assert.Equal("event_2026.v1", defaultFound!.Name);
+            Assert.True(reloadedStore.RemoveProfile("event_2026.v1"));
+            Assert.Null(reloadedStore.Load().DefaultProfile);
+
+            // Reject invalid profile names (blank, whitespace, traversal, separators, control chars, shell chars).
+            string?[] invalidNames =
+            [
+                null,
+                "",
+                "   ",
+                " leading",
+                "trailing ",
+                "has space",
+                ".",
+                "..",
+                "../escape",
+                "a..b",
+                "dir/sub",
+                "dir\\sub",
+                "bad\nname",
+                "bad\rname",
+                "bad\0name",
+                "bad\tname",
+                "name;whoami",
+                "name&echo",
+                "-starts-with-dash",
+                new string('a', HaaConfigStore.MaxProfileNameLength + 1)
+            ];
+
+            foreach (var bad in invalidNames)
+            {
+                Assert.False(HaaConfigStore.IsValidProfileName(bad), $"Expected '{bad}' to be rejected as invalid profile name.");
+                var threw = false;
+                try
+                {
+                    reloadedStore.UpsertProfile(new HaaProfile(Name: bad ?? "", Tasks: draft.Tasks));
+                }
+                catch (ArgumentException)
+                {
+                    threw = true;
+                }
+                Assert.True(threw, $"Expected ArgumentException when saving invalid profile name '{bad}'.");
+            }
+
+            // Reject dangling defaultProfile that does not exist in Profiles.
+            var danglingThrew = false;
+            try
+            {
+                reloadedStore.Save(new HaaConfig(SchemaVersion: 1, DefaultProfile: "nonexistent", Profiles: new Dictionary<string, HaaProfile>()));
+            }
+            catch (ArgumentException)
+            {
+                danglingThrew = true;
+            }
+            Assert.True(danglingThrew, "Expected ArgumentException for dangling defaultProfile.");
+        });
+
+        runner.Add("ProfileDraftBridge: compiles saved profiles into RunDraft and preserves RunPreviewService safety guards", () =>
+        {
+            using var ws = new TempWorkspace("haa_profile_bridge");
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var store = new HaaConfigStore(ws.Root);
+            var previewService = new RunPreviewService(new CatalogLoader(), assets, rootDirectory: ws.Root);
+            var bridge = new ProfileDraftBridge(store, previewService);
+
+            // Empty store with no default profile throws InvalidOperationException.
+            var noDefaultThrew = false;
+            try
+            {
+                bridge.BuildDraft(null);
+            }
+            catch (InvalidOperationException)
+            {
+                noDefaultThrew = true;
+            }
+            Assert.True(noDefaultThrew, "Expected InvalidOperationException when no defaultProfile is configured.");
+
+            var baseDraft = ValidDraft(3);
+            store.UpsertProfile(new HaaProfile(
+                Name: "daily",
+                Description: "Safe daily profile",
+                Tasks: baseDraft.Tasks,
+                Budget: baseDraft.Budget,
+                LanguageCode: "zh_cn"), setAsDefault: true);
+
+            store.UpsertProfile(new HaaProfile(
+                Name: "premium-forbidden",
+                Tasks: baseDraft.Tasks,
+                Budget: new RunBudget(MaxSpentAp: 50, MaxRuns: 2, AllowPremium: true)));
+
+            store.UpsertProfile(new HaaProfile(
+                Name: "unsafe-policy",
+                Tasks: baseDraft.Tasks,
+                Budget: baseDraft.Budget,
+                Policy: new RequestedExecutionPolicy(
+                    PreRunScript: "cmd /c calc",
+                    PostRunScript: "powershell -c whoami",
+                    RunProgram: true,
+                    Shutdown: true,
+                    CloseController: true,
+                    StrictMode: true)));
+
+            // Default profile resolves and previews cleanly.
+            var defaultDraft = bridge.BuildDraft(null);
+            Assert.Equal(1, defaultDraft.Tasks.Count);
+            Assert.Contains("profile:daily", defaultDraft.Notes);
+            var defaultPreview = previewService.Preview(defaultDraft);
+            Assert.True(defaultPreview.Ok, "Default profile preview should succeed.");
+            Assert.NotNull(defaultPreview.Commitment);
+            Assert.False(defaultPreview.Commitment!.Budget.AllowPremium);
+
+            // allowPremium=true profile is rejected with PREMIUM_SPEND_FORBIDDEN.
+            var premiumPreview = bridge.PreviewProfile("premium-forbidden");
+            Assert.False(premiumPreview.Ok);
+            Assert.Null(premiumPreview.Commitment);
+            Assert.True(
+                premiumPreview.Errors.Any(e => e.Code == "PREMIUM_SPEND_FORBIDDEN"),
+                "Expected PREMIUM_SPEND_FORBIDDEN error for profile with allowPremium=true.");
+
+            // Unsafe policy fields are stripped and produce POLICY_FIELD_STRIPPED warnings.
+            var policyPreview = bridge.PreviewProfile("unsafe-policy");
+            Assert.True(policyPreview.Ok, "Profile with stripped policy fields should preview with warnings.");
+            Assert.NotNull(policyPreview.Commitment);
+            Assert.True(policyPreview.Commitment!.Policy.ScriptsStripped);
+            var stripped = policyPreview.Commitment.Policy.StrippedFields;
+            Assert.True(stripped.Contains("PreRunScript"), "PreRunScript must be stripped.");
+            Assert.True(stripped.Contains("PostRunScript"), "PostRunScript must be stripped.");
+            Assert.True(stripped.Contains("RunProgram"), "RunProgram must be stripped.");
+            Assert.True(stripped.Contains("Shutdown"), "Shutdown must be stripped.");
+            Assert.Equal(4, policyPreview.Warnings.Count(w => w.Code == "POLICY_FIELD_STRIPPED"));
+
+            // Unknown profile throws KeyNotFoundException; invalid profile name throws ArgumentException.
+            var missingThrew = false;
+            try
+            {
+                bridge.BuildDraft("does-not-exist");
+            }
+            catch (KeyNotFoundException)
+            {
+                missingThrew = true;
+            }
+            Assert.True(missingThrew, "Expected KeyNotFoundException for unknown profile.");
+
+            var invalidThrew = false;
+            try
+            {
+                bridge.BuildDraft("../bad");
+            }
+            catch (ArgumentException)
+            {
+                invalidThrew = true;
+            }
+            Assert.True(invalidThrew, "Expected ArgumentException for invalid profile name.");
+        });
+
+        runner.AddAsync("EngineRuntime: wires ConfigStore and ProfileBridge for end-to-end profile preview and submit", async () =>
+        {
+            using var ws = new TempWorkspace("haa_rt_profile");
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+
+            await using var runtime = new EngineRuntime(ws.Root, assets);
+            Assert.NotNull(runtime.ConfigStore);
+            Assert.NotNull(runtime.ProfileBridge);
+            Assert.Equal(Path.Combine(Path.GetFullPath(ws.Root), "data", "config.json"), runtime.ConfigStore.ConfigPath);
+
+            var draft = ValidDraft(2);
+            runtime.ConfigStore.UpsertProfile(new HaaProfile(
+                Name: "daily",
+                Description: "Runtime wired profile",
+                Tasks: draft.Tasks,
+                Budget: draft.Budget), setAsDefault: true);
+
+            var preview = runtime.ProfileBridge.PreviewProfile("daily");
+            Assert.True(preview.Ok);
+            Assert.NotNull(preview.Commitment);
+
+            var submit = await runtime.Coordinator.SubmitAsync(
+                new RunSubmitRequest(preview.Commitment!.ContentDigest, "runtime-profile-key-1", "test"));
+            Assert.True(submit.Ok, $"Submit failed: {submit.ErrorCode} {submit.Message}");
+
+            var terminal = await runtime.Coordinator.WaitForTerminalAsync(submit.IntentId!, TimeSpan.FromSeconds(5));
+            Assert.NotNull(terminal);
+            Assert.Equal(RunState.Succeeded, terminal!.State);
+        });
     }
 }

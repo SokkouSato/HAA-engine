@@ -28,6 +28,9 @@ public static class PathHashing
 
     public static string BuildEnginePipeName(string? installDirectory)
         => $"HAA_ENGINE_{ComputeInstallPathHash(installDirectory)}";
+
+    public static string BuildScheduleTaskName(string? workspaceRoot)
+        => $"HAA_Schedule_{ComputeInstallPathHash(workspaceRoot)}";
 }
 
 public static class AtomicFileWriter
