@@ -22,7 +22,18 @@ public sealed record MaaBackendOptions(
     bool UseTcpAgent = true,
     string? PreferredAgentIdentifier = null,
     string AgentMode = "auto",
-    string NativeHandlersMode = "auto")
+    string NativeHandlersMode = "auto",
+    string? ScreencapMethods = null,
+    string? InputMethods = null,
+    string? EmulatorType = null,
+    string? EmulatorPath = null,
+    int? EmulatorIndex = null,
+    string? ControllerConfig = null,
+    bool NoEmulatorExtras = false,
+    bool AutoLaunchEmulator = false,
+    bool WaitForDevice = false,
+    string? AdbConnectTarget = null,
+    TimeSpan? BootTimeout = null)
 {
     public static string NormalizeAgentMode(string? raw)
     {
@@ -63,6 +74,15 @@ public interface IMaaNativeSession : IDisposable
         TimeSpan timeout,
         CancellationToken ct,
         string? agentBinaryPath = null);
+    Task<bool> ConnectControllerAsync(
+        string adbPath,
+        string deviceAddress,
+        int displayShortSide,
+        TimeSpan timeout,
+        CancellationToken ct,
+        string? agentBinaryPath,
+        MaaConnectOptions? connectOptions)
+        => ConnectControllerAsync(adbPath, deviceAddress, displayShortSide, timeout, ct, agentBinaryPath);
     Task<MaaCapturedFrameInfo?> CaptureScreenAsync(TimeSpan timeout, CancellationToken ct);
     (int Width, int Height)? GetResolution();
     string? GetDeviceUuid();
@@ -449,23 +469,39 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         return MaaNativeInterop.MaaResourceLoaded(_resource) != 0;
     }
 
-    public async Task<bool> ConnectControllerAsync(
+    public Task<bool> ConnectControllerAsync(
         string adbPath,
         string deviceAddress,
         int displayShortSide,
         TimeSpan timeout,
         CancellationToken ct,
         string? agentBinaryPath = null)
+        => ConnectControllerAsync(adbPath, deviceAddress, displayShortSide, timeout, ct, agentBinaryPath, connectOptions: null);
+
+    public async Task<bool> ConnectControllerAsync(
+        string adbPath,
+        string deviceAddress,
+        int displayShortSide,
+        TimeSpan timeout,
+        CancellationToken ct,
+        string? agentBinaryPath,
+        MaaConnectOptions? connectOptions)
     {
         ThrowIfDisposed();
         DestroyController();
 
+        var screencapMethods = connectOptions?.ScreencapMethods ?? MaaAdbScreencapMethods.Default;
+        var inputMethods = connectOptions?.InputMethods ?? MaaAdbInputMethods.Default;
+        var configJson = string.IsNullOrWhiteSpace(connectOptions?.ControllerConfigJson)
+            ? "{}"
+            : connectOptions.ControllerConfigJson;
+
         var ctrl = MaaNativeInterop.MaaAdbControllerCreate(
             adbPath,
             deviceAddress,
-            MaaAdbScreencapMethods.Default,
-            MaaAdbInputMethods.Default,
-            "{}",
+            screencapMethods,
+            inputMethods,
+            configJson,
             agentBinaryPath ?? "");
 
         if (ctrl == nint.Zero)
@@ -1092,6 +1128,10 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
     private readonly MaaCustomHandlerRegistry? _customHandlers;
     private readonly IMaaRunSessionLifecycle? _sessionLifecycle;
     private readonly TimeSpan _forceStopDrainTimeout;
+    private readonly IAdbCommandRunner _adbCommandRunner;
+    private readonly IAdbEnvironment _adbEnvironment;
+    private readonly IEmulatorLauncher _emulatorLauncher;
+    private readonly TimeSpan? _bootPollInterval;
     private readonly ConcurrentDictionary<string, ActiveRunHandle> _activeRuns = new(StringComparer.Ordinal);
     private int _disposed;
 
@@ -1105,11 +1145,20 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
         Func<string?>? adbPathResolver = null,
         MaaCustomHandlerRegistry? customHandlers = null,
         IMaaRunSessionLifecycle? sessionLifecycle = null,
-        TimeSpan? forceStopDrainTimeout = null)
+        TimeSpan? forceStopDrainTimeout = null,
+        IAdbCommandRunner? adbCommandRunner = null,
+        IAdbEnvironment? adbEnvironment = null,
+        IEmulatorLauncher? emulatorLauncher = null,
+        TimeSpan? bootPollInterval = null)
     {
         _options = options ?? new MaaBackendOptions();
+        _adbEnvironment = adbEnvironment ?? new DefaultAdbEnvironment();
+        _adbCommandRunner = adbCommandRunner ?? new DefaultAdbCommandRunner();
+        _emulatorLauncher = emulatorLauncher ?? new DefaultEmulatorLauncher(_adbEnvironment);
+        _bootPollInterval = bootPollInterval;
+
         var defaultAdbProvider = deviceProvider as AdbDeviceProvider
-            ?? (deviceProvider is null ? new AdbDeviceProvider(new AdbDeviceProviderOptions(ConfiguredAdbPath: _options.AdbPath)) : null);
+            ?? (deviceProvider is null ? new AdbDeviceProvider(new AdbDeviceProviderOptions(ConfiguredAdbPath: _options.AdbPath), _adbCommandRunner, _adbEnvironment) : null);
 
         _deviceProvider = deviceProvider ?? defaultAdbProvider!;
         _adbPathResolver = adbPathResolver
@@ -1171,35 +1220,136 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
             return new BackendExecutionResult(false, false, "ADB_NOT_FOUND", msg);
         }
 
-        // 4. Resolve target online device.
+        // 4. Resolve target online device (with optional allowlisted emulator auto-launch and boot readiness wait).
+        var discoveredEmulators = _adbEnvironment.DiscoverEmulators(_options.AdbPath ?? adbPath);
         var discovery = await _deviceProvider.DiscoverAsync(gracefulCancellationToken).ConfigureAwait(false);
         DeviceInfo? targetDevice;
-        if (!string.IsNullOrWhiteSpace(commitment.DeviceId))
+        var requestedDeviceId = string.IsNullOrWhiteSpace(commitment.DeviceId) ? null : commitment.DeviceId.Trim();
+
+        if (!string.IsNullOrWhiteSpace(requestedDeviceId))
         {
             targetDevice = discovery.Devices.FirstOrDefault(d =>
-                string.Equals(d.DeviceId, commitment.DeviceId.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (targetDevice is null)
-            {
-                var msg = $"Target device '{commitment.DeviceId}' was not found via ADB discovery.";
-                Emit("maa.preflight", "preflight", "DEVICE_NOT_FOUND", msg);
-                return new BackendExecutionResult(false, false, "DEVICE_NOT_FOUND", msg);
-            }
-            if (!targetDevice.Online)
-            {
-                var msg = $"Target device '{targetDevice.DeviceId}' is offline.";
-                Emit("maa.preflight", "preflight", "DEVICE_OFFLINE", msg);
-                return new BackendExecutionResult(false, false, "DEVICE_OFFLINE", msg);
-            }
+                string.Equals(d.DeviceId, requestedDeviceId, StringComparison.OrdinalIgnoreCase));
         }
         else
         {
             targetDevice = discovery.Devices.FirstOrDefault(d => d.Online);
-            if (targetDevice is null)
+        }
+
+        var deviceIsOnline = targetDevice is { Online: true };
+        if (!deviceIsOnline && !_options.AutoLaunchEmulator && !_options.WaitForDevice)
+        {
+            if (!string.IsNullOrWhiteSpace(requestedDeviceId))
             {
-                const string msg = "No online ADB device was found.";
-                Emit("maa.preflight", "preflight", "DEVICE_OFFLINE", msg);
-                return new BackendExecutionResult(false, false, "DEVICE_OFFLINE", msg);
+                if (targetDevice is null)
+                {
+                    var msg = $"Target device '{commitment.DeviceId}' was not found via ADB discovery.";
+                    Emit("maa.preflight", "preflight", "DEVICE_NOT_FOUND", msg);
+                    return new BackendExecutionResult(false, false, "DEVICE_NOT_FOUND", msg);
+                }
+                var offlineMsg = $"Target device '{targetDevice.DeviceId}' is offline.";
+                Emit("maa.preflight", "preflight", "DEVICE_OFFLINE", offlineMsg);
+                return new BackendExecutionResult(false, false, "DEVICE_OFFLINE", offlineMsg);
             }
+            const string noDeviceMsg = "No online ADB device was found.";
+            Emit("maa.preflight", "preflight", "DEVICE_OFFLINE", noDeviceMsg);
+            return new BackendExecutionResult(false, false, "DEVICE_OFFLINE", noDeviceMsg);
+        }
+
+        if (!deviceIsOnline || _options.WaitForDevice)
+        {
+            EmulatorKind resolvedKind;
+            try
+            {
+                resolvedKind = MaaConnectOptionsBuilder.ParseEmulatorKind(_options.EmulatorType);
+            }
+            catch (ArgumentException ex)
+            {
+                Emit("maa.preflight", "preflight", "INVALID_CONNECT_OPTIONS", ex.Message);
+                return new BackendExecutionResult(false, false, "INVALID_CONNECT_OPTIONS", ex.Message);
+            }
+
+            if (resolvedKind == EmulatorKind.Unknown)
+            {
+                resolvedKind = discoveredEmulators.FirstOrDefault(e => e.Kind != EmulatorKind.Unknown)?.Kind
+                    ?? MaaConnectOptionsBuilder.InferEmulatorKindFromSerial(requestedDeviceId ?? _options.AdbConnectTarget);
+            }
+
+            var emulatorIndex = _options.EmulatorIndex
+                ?? MaaConnectOptionsBuilder.InferEmulatorIndex(resolvedKind, requestedDeviceId ?? _options.AdbConnectTarget)
+                ?? 0;
+
+            if (!deviceIsOnline && _options.AutoLaunchEmulator)
+            {
+                Emit("maa.emulator_launch", "preflight", "EMULATOR_LAUNCH_START",
+                    $"Launching {resolvedKind} emulator instance {emulatorIndex}.");
+
+                var launchResult = await _emulatorLauncher.LaunchAsync(
+                    resolvedKind,
+                    emulatorIndex,
+                    _options.EmulatorPath,
+                    gracefulCancellationToken).ConfigureAwait(false);
+
+                if (!launchResult.Started)
+                {
+                    Emit("maa.emulator_launch", "preflight", "EMULATOR_LAUNCH_FAILED", launchResult.Message);
+                    return new BackendExecutionResult(false, false, "EMULATOR_LAUNCH_FAILED", launchResult.Message);
+                }
+
+                Emit("maa.emulator_launch", "preflight", "EMULATOR_LAUNCHED", launchResult.Message);
+            }
+
+            var bootProbe = new AndroidBootReadinessProbe(_adbCommandRunner);
+            var bootResult = await bootProbe.WaitUntilReadyAsync(
+                new AndroidBootReadinessOptions(
+                    AdbPath: adbPath,
+                    RequestedDeviceId: deviceIsOnline ? targetDevice!.DeviceId : requestedDeviceId,
+                    AdbConnectTarget: _options.AdbConnectTarget,
+                    EmulatorKind: resolvedKind,
+                    EmulatorIndex: emulatorIndex,
+                    Timeout: _options.BootTimeout,
+                    PollInterval: _bootPollInterval,
+                    OnProgress: (evtType, reason, msg) => Emit(evtType, "preflight", reason, msg)),
+                gracefulCancellationToken).ConfigureAwait(false);
+
+            if (!bootResult.Ready || string.IsNullOrWhiteSpace(bootResult.DeviceId))
+            {
+                var reasonCode = bootResult.FailureReasonCode ?? "ANDROID_BOOT_TIMEOUT";
+                return new BackendExecutionResult(false, false, reasonCode, bootResult.Message);
+            }
+
+            if (!deviceIsOnline)
+            {
+                targetDevice = new DeviceInfo(
+                    DeviceId: bootResult.DeviceId,
+                    Name: bootResult.DeviceId,
+                    Kind: "adb",
+                    Online: true,
+                    Resolution: "unknown",
+                    CurrentScreenTag: null);
+            }
+        }
+
+        // 4b. Build MaaAdbController connection options (bitmasks + MuMu/LDPlayer extras or raw JSON override).
+        MaaConnectOptions connectOptions;
+        try
+        {
+            connectOptions = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ScreencapMethods: _options.ScreencapMethods,
+                InputMethods: _options.InputMethods,
+                EmulatorType: _options.EmulatorType,
+                EmulatorPath: _options.EmulatorPath,
+                EmulatorIndex: _options.EmulatorIndex,
+                ControllerConfig: _options.ControllerConfig,
+                NoEmulatorExtras: _options.NoEmulatorExtras,
+                DeviceAddress: targetDevice!.DeviceId,
+                AdbPath: adbPath,
+                DiscoveredEmulators: discoveredEmulators));
+        }
+        catch (Exception ex) when (ex is ArgumentException or FileNotFoundException)
+        {
+            Emit("maa.preflight", "preflight", "INVALID_CONNECT_OPTIONS", ex.Message);
+            return new BackendExecutionResult(false, false, "INVALID_CONNECT_OPTIONS", ex.Message);
         }
 
         // 5. Resolve resource bundles & optional agent script before allocating native handles.
@@ -1448,7 +1598,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                 _options.DisplayShortSide,
                 connectTimeout,
                 gracefulCancellationToken,
-                agentBinaryDir).ConfigureAwait(false);
+                agentBinaryDir,
+                connectOptions).ConfigureAwait(false);
             if (!connected)
             {
                 var msg = $"Failed to connect MaaAdbController to device '{targetDevice.DeviceId}'.";

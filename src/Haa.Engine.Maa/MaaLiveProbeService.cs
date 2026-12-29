@@ -35,7 +35,11 @@ public sealed record MaaLiveProbeResult(
     bool AgentClientPrepared,
     string? AgentClientIdentifier,
     bool HandlesDestroyedCleanly,
-    MaaLiveProbeTimings TimingsMs);
+    MaaLiveProbeTimings TimingsMs,
+    ulong? EffectiveScreencapMethods = null,
+    ulong? EffectiveInputMethods = null,
+    bool EmulatorExtrasActive = false,
+    string? EmulatorKind = null);
 
 public sealed record MaaLiveProbeOptions(
     string WorkspaceRoot,
@@ -48,7 +52,18 @@ public sealed record MaaLiveProbeOptions(
     int DisplayShortSide = 720,
     bool ProbeAgentClient = false,
     TimeSpan? ConnectTimeout = null,
-    TimeSpan? ScreencapTimeout = null);
+    TimeSpan? ScreencapTimeout = null,
+    string? ScreencapMethods = null,
+    string? InputMethods = null,
+    string? EmulatorType = null,
+    string? EmulatorPath = null,
+    int? EmulatorIndex = null,
+    string? ControllerConfig = null,
+    bool NoEmulatorExtras = false,
+    bool AutoLaunchEmulator = false,
+    bool WaitForDevice = false,
+    string? AdbConnectTarget = null,
+    TimeSpan? BootTimeout = null);
 
 /// <summary>
 /// Strictly read-only live MaaFramework probe.
@@ -62,15 +77,21 @@ public sealed class MaaLiveProbeService
     private readonly IMaaNativeSessionFactory _sessionFactory;
     private readonly IAdbCommandRunner _adbRunner;
     private readonly IAdbEnvironment _adbEnv;
+    private readonly IEmulatorLauncher _emulatorLauncher;
+    private readonly TimeSpan? _bootPollInterval;
 
     public MaaLiveProbeService(
         IMaaNativeSessionFactory? sessionFactory = null,
         IAdbCommandRunner? adbRunner = null,
-        IAdbEnvironment? adbEnv = null)
+        IAdbEnvironment? adbEnv = null,
+        IEmulatorLauncher? emulatorLauncher = null,
+        TimeSpan? bootPollInterval = null)
     {
         _sessionFactory = sessionFactory ?? new NativeMaaSessionFactory();
         _adbRunner = adbRunner ?? new DefaultAdbCommandRunner();
         _adbEnv = adbEnv ?? new DefaultAdbEnvironment();
+        _emulatorLauncher = emulatorLauncher ?? new DefaultEmulatorLauncher(_adbEnv);
+        _bootPollInterval = bootPollInterval;
     }
 
     public async Task<MaaLiveProbeResult> ProbeAsync(
@@ -106,6 +127,10 @@ public sealed class MaaLiveProbeService
         bool agentClientPrepared = false;
         string? agentClientId = null;
         bool handlesDestroyed = false;
+        ulong? effectiveScreencapMethods = null;
+        ulong? effectiveInputMethods = null;
+        bool emulatorExtrasActive = false;
+        string? emulatorKindName = null;
 
         MaaLiveProbeResult BuildResult(bool ok, string? errorCode, string message)
         {
@@ -141,7 +166,11 @@ public sealed class MaaLiveProbeService
                     ControllerConnectMs: Math.Round(controllerConnectMs, 2),
                     ScreencapMs: Math.Round(screencapMs, 2),
                     TeardownMs: Math.Round(teardownMs, 2),
-                    TotalMs: Math.Round(totalSw.Elapsed.TotalMilliseconds, 2)));
+                    TotalMs: Math.Round(totalSw.Elapsed.TotalMilliseconds, 2)),
+                EffectiveScreencapMethods: effectiveScreencapMethods,
+                EffectiveInputMethods: effectiveInputMethods,
+                EmulatorExtrasActive: emulatorExtrasActive,
+                EmulatorKind: emulatorKindName);
         }
 
         // 1. Probe native MaaFramework runtime + ADB + online devices.
@@ -177,30 +206,117 @@ public sealed class MaaLiveProbeService
                 message: adbProbe.AdbError ?? "ADB executable not found.");
         }
 
+        var discoveredEmulators = _adbEnv.DiscoverEmulators(options.AdbPath ?? adbPath);
         var onlineDevices = adbProbe.OnlineDeviceIds ?? [];
-        if (!string.IsNullOrWhiteSpace(options.DeviceId))
+        var requestedDeviceId = string.IsNullOrWhiteSpace(options.DeviceId) ? null : options.DeviceId.Trim();
+        if (!string.IsNullOrWhiteSpace(requestedDeviceId))
         {
-            var requested = options.DeviceId.Trim();
-            deviceId = onlineDevices.FirstOrDefault(d => string.Equals(d, requested, StringComparison.OrdinalIgnoreCase));
-            if (string.IsNullOrWhiteSpace(deviceId))
-            {
-                return BuildResult(
-                    ok: false,
-                    errorCode: "DEVICE_OFFLINE",
-                    message: $"Requested device '{requested}' is not online via ADB.");
-            }
+            deviceId = onlineDevices.FirstOrDefault(d => string.Equals(d, requestedDeviceId, StringComparison.OrdinalIgnoreCase));
         }
         else
         {
             deviceId = onlineDevices.FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(deviceId))
+        }
+
+        if (string.IsNullOrWhiteSpace(deviceId) && !options.AutoLaunchEmulator && !options.WaitForDevice)
+        {
+            var offlineMsg = !string.IsNullOrWhiteSpace(requestedDeviceId)
+                ? $"Requested device '{requestedDeviceId}' is not online via ADB."
+                : "No online ADB device was detected.";
+            return BuildResult(
+                ok: false,
+                errorCode: "DEVICE_OFFLINE",
+                message: offlineMsg);
+        }
+
+        if (string.IsNullOrWhiteSpace(deviceId) || options.WaitForDevice)
+        {
+            EmulatorKind resolvedKind;
+            try
             {
-                return BuildResult(
-                    ok: false,
-                    errorCode: "DEVICE_OFFLINE",
-                    message: "No online ADB device was detected.");
+                resolvedKind = MaaConnectOptionsBuilder.ParseEmulatorKind(options.EmulatorType);
+            }
+            catch (ArgumentException ex)
+            {
+                return BuildResult(false, "INVALID_CONNECT_OPTIONS", ex.Message);
+            }
+
+            if (resolvedKind == EmulatorKind.Unknown)
+            {
+                resolvedKind = discoveredEmulators.FirstOrDefault(e => e.Kind != EmulatorKind.Unknown)?.Kind
+                    ?? MaaConnectOptionsBuilder.InferEmulatorKindFromSerial(requestedDeviceId ?? options.AdbConnectTarget);
+            }
+
+            var emulatorIndex = options.EmulatorIndex
+                ?? MaaConnectOptionsBuilder.InferEmulatorIndex(resolvedKind, requestedDeviceId ?? options.AdbConnectTarget)
+                ?? 0;
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(deviceId) && options.AutoLaunchEmulator)
+                {
+                    var launchResult = await _emulatorLauncher.LaunchAsync(
+                        resolvedKind,
+                        emulatorIndex,
+                        options.EmulatorPath,
+                        cancellationToken).ConfigureAwait(false);
+                    if (!launchResult.Started)
+                    {
+                        return BuildResult(false, "EMULATOR_LAUNCH_FAILED", launchResult.Message);
+                    }
+                }
+
+                var bootProbe = new AndroidBootReadinessProbe(_adbRunner);
+                var bootResult = await bootProbe.WaitUntilReadyAsync(
+                    new AndroidBootReadinessOptions(
+                        AdbPath: adbPath,
+                        RequestedDeviceId: !string.IsNullOrWhiteSpace(deviceId) ? deviceId : requestedDeviceId,
+                        AdbConnectTarget: options.AdbConnectTarget,
+                        EmulatorKind: resolvedKind,
+                        EmulatorIndex: emulatorIndex,
+                        Timeout: options.BootTimeout,
+                        PollInterval: _bootPollInterval),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!bootResult.Ready || string.IsNullOrWhiteSpace(bootResult.DeviceId))
+                {
+                    return BuildResult(false, bootResult.FailureReasonCode ?? "ANDROID_BOOT_TIMEOUT", bootResult.Message);
+                }
+
+                deviceId = bootResult.DeviceId;
+            }
+            catch (OperationCanceledException)
+            {
+                return BuildResult(false, "CANCELLED", "Live Maa probe was cancelled.");
             }
         }
+
+        MaaConnectOptions connectOptions;
+        try
+        {
+            connectOptions = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                ScreencapMethods: options.ScreencapMethods,
+                InputMethods: options.InputMethods,
+                EmulatorType: options.EmulatorType,
+                EmulatorPath: options.EmulatorPath,
+                EmulatorIndex: options.EmulatorIndex,
+                ControllerConfig: options.ControllerConfig,
+                NoEmulatorExtras: options.NoEmulatorExtras,
+                DeviceAddress: deviceId,
+                AdbPath: adbPath,
+                DiscoveredEmulators: discoveredEmulators));
+        }
+        catch (Exception ex) when (ex is ArgumentException or FileNotFoundException)
+        {
+            return BuildResult(false, "INVALID_CONNECT_OPTIONS", ex.Message);
+        }
+
+        effectiveScreencapMethods = connectOptions.ScreencapMethods;
+        effectiveInputMethods = connectOptions.InputMethods;
+        emulatorExtrasActive = connectOptions.EmulatorExtrasActive;
+        emulatorKindName = connectOptions.EmulatorKind == EmulatorKind.Unknown
+            ? null
+            : connectOptions.EmulatorKind.ToString();
 
         // 2. Inspect focused window/activity BEFORE touching MaaFramework screencap (AUTH_SCREEN_BLOCKED safety guard).
         focusedScreenTag = await InspectFocusedScreenTagAsync(adbPath, deviceId, cancellationToken).ConfigureAwait(false);
@@ -281,7 +397,8 @@ public sealed class MaaLiveProbeService
                     options.DisplayShortSide,
                     connectTimeout,
                     cancellationToken,
-                    agentBinaryDir).ConfigureAwait(false);
+                    agentBinaryDir,
+                    connectOptions).ConfigureAwait(false);
                 connSw.Stop();
                 controllerConnectMs = connSw.Elapsed.TotalMilliseconds;
 
