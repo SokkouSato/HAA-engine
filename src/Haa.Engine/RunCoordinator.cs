@@ -284,6 +284,9 @@ public sealed class RunCoordinator : IAsyncDisposable
     public EventsReadResult ReadEvents(EventsReadRequest request)
         => _ledger.ReadEvents(request.AfterSeq, request.Limit, request.IntentId);
 
+    public Task<EventsReadResult> ReadEventsAsync(EventsReadRequest request, CancellationToken cancellationToken = default)
+        => _ledger.ReadEventsAsync(request.AfterSeq, request.Limit, request.IntentId, request.WaitTimeoutMs, cancellationToken);
+
     public RunIntentRecord? GetIntent(string intentId) => _ledger.GetIntent(intentId);
 
     public Task<RunIntentRecord?> WaitForTerminalAsync(string intentId, TimeSpan timeout)

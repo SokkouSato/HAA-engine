@@ -1628,4 +1628,82 @@ internal static class VisionAndRecognizerTests
             s.Write(bytes, 0, bytes.Length);
         }
     }
+
+    public static Task TestAvatarIndexV2FlatBinaryMmapRoundTripAsync()
+    {
+        using var tmp = new TempDir();
+        var npzPath = ResolveLocalRealIndexPath() ?? ResolveMiniFixturePath();
+        using var original = AvatarIndexV2.Load(npzPath);
+        Assert.False(original.IsMemoryMapped);
+
+        var hbinDir = Path.Combine(tmp.Root, "assets", "index");
+        Directory.CreateDirectory(hbinDir);
+        var hbinPath = Path.Combine(hbinDir, NativeAssetLocator.AvatarIndexBinaryFileName);
+        var fallbackNpzPath = Path.Combine(hbinDir, NativeAssetLocator.AvatarIndexFileName);
+        File.Copy(npzPath, fallbackNpzPath);
+
+        original.SaveFlatBinary(hbinPath);
+
+        // Locator must prefer .hbin over .npz when both exist in the same directory.
+        var resolved = new NativeAssetLocator(tmp.Root).ResolveAvatarIndexPath();
+        Assert.Equal(Path.GetFullPath(hbinPath), resolved);
+
+        // Load flat binary via MemoryMappedFile and compare latency + parity.
+        var mmapLoadSw = Stopwatch.StartNew();
+        var mmapIndex = AvatarIndexV2.LoadFlatBinary(hbinPath);
+        mmapLoadSw.Stop();
+        Assert.True(mmapIndex.IsMemoryMapped, "Expected LoadFlatBinary to return a memory-mapped index.");
+        Assert.Equal(original.CharCount, mmapIndex.CharCount);
+        Assert.Equal(original.ArCount, mmapIndex.ArCount);
+        Assert.Equal(original.CharSvdDim, mmapIndex.CharSvdDim);
+        Assert.Equal(original.ArSvdDim, mmapIndex.ArSvdDim);
+        Assert.Equal(original.BankByGroup.Count, mmapIndex.BankByGroup.Count);
+
+        var highIdx = 0;
+        for (var i = 0; i < original.CharCount; i++)
+        {
+            if (!original.CharIsLowstar[i]) { highIdx = i; break; }
+        }
+        var crop = ReconstructBgrFromY24C8(
+            original.CharY24Span.Slice(highIdx * 576, 576),
+            original.CharC8Span.Slice(highIdx * 128, 128),
+            96, 96);
+
+        var hitOrig = AvatarIdentifierV2.IdentifyAvatar(crop, original);
+        var hitMmap = AvatarIdentifierV2.IdentifyAvatar(crop, mmapIndex);
+        Assert.Equal(hitOrig.Matched, hitMmap.Matched);
+        Assert.Equal(hitOrig.CharacterName, hitMmap.CharacterName);
+        Assert.Equal(hitOrig.CharacterId, hitMmap.CharacterId);
+        Assert.True(MathF.Abs(hitOrig.Score - hitMmap.Score) < 1e-6f, $"Score mismatch: orig={hitOrig.Score}, mmap={hitMmap.Score}");
+
+        if (original.ArCount > 0)
+        {
+            var arCrop = ReconstructBgrFromY24C8(
+                original.ArY24Span.Slice(0, 576),
+                original.ArC8Span.Slice(0, 128),
+                96, 96);
+            var arOrig = AvatarIdentifierV2.IdentifyAr(arCrop, original);
+            var arMmap = AvatarIdentifierV2.IdentifyAr(arCrop, mmapIndex);
+            Assert.Equal(arOrig.Matched, arMmap.Matched);
+            Assert.Equal(arOrig.ArKey, arMmap.ArKey);
+            Assert.True(MathF.Abs(arOrig.Score - arMmap.Score) < 1e-6f, $"AR score mismatch: orig={arOrig.Score}, mmap={arMmap.Score}");
+        }
+
+        Console.WriteLine($"  [MMAP] AvatarIndexV2 .hbin load ({mmapIndex.CharCount} chars, {mmapIndex.ArCount} ARs, size={new FileInfo(hbinPath).Length} B): {mmapLoadSw.Elapsed.TotalMilliseconds:F2} ms");
+
+        // Fail-closed on corrupt/truncated flat binary.
+        var badPath = Path.Combine(tmp.Root, "corrupt.hbin");
+        File.WriteAllBytes(badPath, [0x48, 0x41, 0x41, 0x56, 0x32, 0x42, 0x30, 0x31, 0x00, 0x00]);
+        var threw = false;
+        try { using var _ = AvatarIndexV2.Load(badPath); } catch (InvalidDataException) { threw = true; }
+        Assert.True(threw, "Expected InvalidDataException for truncated .hbin.");
+
+        // After Dispose(), mapped span access must fail closed with ObjectDisposedException.
+        mmapIndex.Dispose();
+        var disposedThrew = false;
+        try { _ = mmapIndex.CharY24Span; } catch (ObjectDisposedException) { disposedThrew = true; }
+        Assert.True(disposedThrew, "Expected ObjectDisposedException after Dispose().");
+
+        return Task.CompletedTask;
+    }
 }

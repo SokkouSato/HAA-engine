@@ -202,7 +202,7 @@ public sealed class CliEngineClient : IAsyncDisposable
     public Task<EventsReadResult> ReadEventsAsync(EventsReadRequest request, CancellationToken ct = default)
         => _pipeClient is not null
             ? _pipeClient.ReadEventsAsync(request, ct)
-            : Task.FromResult(_localRuntime!.Coordinator.ReadEvents(request));
+            : _localRuntime!.Coordinator.ReadEventsAsync(request, ct);
 
     public Task<InventoryImportResult> ImportInventoryAsync(InventorySnapshotV1 snapshot, CancellationToken ct = default)
         => _pipeClient is not null

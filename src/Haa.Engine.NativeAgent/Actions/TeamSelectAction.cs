@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.NativeAgent.Actions;
@@ -111,7 +110,7 @@ public sealed class CloseTeamSelectAction : IMaaCustomAction, IMaaCustomHandlerD
 /// Wave 2A native parity for Python TeamSelect (src/agent/custom/action/team_select.py).
 /// Opens the team modal, scrolls smartly to locate Team N (1..15), selects it, and closes the modal.
 /// </summary>
-public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandlerDependencyProvider
+public sealed class TeamSelectAction : IMaaCustomAction, IMaaCustomHandlerDependencyProvider
 {
     public const string HandlerName = "TeamSelect";
     public string Name => HandlerName;
@@ -141,8 +140,28 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
     private static readonly int[] OpenPollScheduleMs = [350, 350, 400];
     private static readonly int[] SwipeSettleScheduleMs = [350];
 
-    [GeneratedRegex(@"team\s*(\d+)", RegexOptions.IgnoreCase)]
-    private static partial Regex TeamNumberRegex();
+    private static bool TryParseTeamNumberLabel(ReadOnlySpan<char> text, out int num)
+    {
+        num = 0;
+        for (var i = 0; i <= text.Length - 4; i++)
+        {
+            if ((text[i] is 't' or 'T') &&
+                (text[i + 1] is 'e' or 'E') &&
+                (text[i + 2] is 'a' or 'A') &&
+                (text[i + 3] is 'm' or 'M'))
+            {
+                var j = i + 4;
+                while (j < text.Length && char.IsWhiteSpace(text[j])) j++;
+                if (j < text.Length && char.IsAsciiDigit(text[j]))
+                {
+                    var end = j;
+                    while (end < text.Length && char.IsAsciiDigit(text[end])) end++;
+                    return int.TryParse(text[j..end], out num);
+                }
+            }
+        }
+        return false;
+    }
 
     private readonly NativeTimeoutGuard _timeoutGuard;
     private readonly Action<string>? _log;
@@ -251,8 +270,7 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
 
             foreach (var row in teamList?.FilteredResults ?? [])
             {
-                var match = TeamNumberRegex().Match((row.Text ?? "").Trim());
-                if (!match.Success || !int.TryParse(match.Groups[1].Value, out var num))
+                if (!TryParseTeamNumberLabel((row.Text ?? "").Trim(), out var num))
                     continue;
 
                 visibleNums.Add(num);
@@ -347,7 +365,7 @@ public sealed partial class TeamSelectAction : IMaaCustomAction, IMaaCustomHandl
             {
                 foreach (var r in rowRes.FilteredResults)
                 {
-                    if (TeamNumberRegex().IsMatch(r.Text ?? ""))
+                    if (TryParseTeamNumberLabel(r.Text ?? "", out _))
                         return (true, imageLease);
                 }
             }

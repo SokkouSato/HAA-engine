@@ -7,6 +7,7 @@ namespace Haa.Engine.NativeAgent;
 public sealed class NativeAssetLocator
 {
     public const string AvatarIndexFileName = "avatar_descriptors_v2.npz";
+    public const string AvatarIndexBinaryFileName = "avatar_descriptors_v2.hbin";
 
     public string WorkspaceRoot { get; }
     public string? AssetsDirectory { get; }
@@ -92,28 +93,34 @@ public sealed class NativeAssetLocator
                 candidates.Add(full);
         }
 
+        void AddPair(string dir)
+        {
+            AddCandidate(Path.Combine(dir, AvatarIndexBinaryFileName));
+            AddCandidate(Path.Combine(dir, AvatarIndexFileName));
+        }
+
         if (!string.IsNullOrWhiteSpace(AssetsDirectory))
-            AddCandidate(Path.Combine(AssetsDirectory, "index", AvatarIndexFileName));
+            AddPair(Path.Combine(AssetsDirectory, "index"));
 
         if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
         {
-            AddCandidate(Path.Combine(WorkspaceRoot, "assets", "index", AvatarIndexFileName));
-            AddCandidate(Path.Combine(WorkspaceRoot, "resource", "index", AvatarIndexFileName));
-            AddCandidate(Path.Combine(WorkspaceRoot, "index", AvatarIndexFileName));
+            AddPair(Path.Combine(WorkspaceRoot, "assets", "index"));
+            AddPair(Path.Combine(WorkspaceRoot, "resource", "index"));
+            AddPair(Path.Combine(WorkspaceRoot, "index"));
         }
 
         var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
         if (baseDir is not null)
         {
-            AddCandidate(Path.Combine(baseDir, "assets", "index", AvatarIndexFileName));
-            AddCandidate(Path.Combine(baseDir, "resource", "index", AvatarIndexFileName));
-            AddCandidate(Path.Combine(baseDir, "index", AvatarIndexFileName));
-            AddCandidate(Path.Combine(baseDir, AvatarIndexFileName));
+            AddPair(Path.Combine(baseDir, "assets", "index"));
+            AddPair(Path.Combine(baseDir, "resource", "index"));
+            AddPair(Path.Combine(baseDir, "index"));
+            AddPair(baseDir);
         }
 
         var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
         if (!string.IsNullOrWhiteSpace(legacyRepo))
-            AddCandidate(Path.Combine(legacyRepo, "assets", "index", AvatarIndexFileName));
+            AddPair(Path.Combine(legacyRepo, "assets", "index"));
 
         foreach (var candidate in candidates)
         {

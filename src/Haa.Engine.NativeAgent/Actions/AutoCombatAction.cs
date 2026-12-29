@@ -1,7 +1,6 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.NativeAgent.Actions;
@@ -18,7 +17,7 @@ public sealed record AutoCombatOptions(bool AutoSkill, bool Speed4x, string Mode
 /// retreat (never spends Transient Stones), settlement loot &amp; AP consumption logging, and
 /// auto_combat script/config execution.
 /// </summary>
-public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDependencyProvider
+public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDependencyProvider
 {
     public const string HandlerName = "AutoCombat";
     public string Name => HandlerName;
@@ -140,11 +139,19 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
     private static readonly int[] RetreatClickScheduleMs = [800];
     private static readonly int[] RetreatRetryScheduleMs = [600, 800, 1000];
 
-    [GeneratedRegex(@"\+?\s*(\d[\d,]*)")]
-    private static partial Regex LootCoinRegex();
-
-    [GeneratedRegex(@"[xX\u00d7]?\s*(\d[\d,]*)")]
-    private static partial Regex LootItemCountRegex();
+    private static bool TryExtractFirstPositiveCommaInt(ReadOnlySpan<char> s, out int value)
+    {
+        value = 0;
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (!char.IsAsciiDigit(s[i])) continue;
+            var start = i;
+            while (i < s.Length && (char.IsAsciiDigit(s[i]) || s[i] == ',')) i++;
+            var raw = s[start..i].ToString().Replace(",", "", StringComparison.Ordinal);
+            return int.TryParse(raw, out value) && value > 0;
+        }
+        return false;
+    }
 
     private sealed class CombatRunState
     {
@@ -542,8 +549,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
                 if (coinRes.Count > 0 && coinRes[0].Confidence >= 0.70f)
                 {
                     var normCoin = (coinRes[0].Text ?? "").Normalize(NormalizationForm.FormKC);
-                    var mCoin = LootCoinRegex().Match(normCoin);
-                    if (mCoin.Success && int.TryParse(mCoin.Groups[1].Value.Replace(",", "", StringComparison.Ordinal), out var parsedCoin) && parsedCoin > 0)
+                    if (TryExtractFirstPositiveCommaInt(normCoin, out var parsedCoin))
                         coinVal = parsedCoin;
                 }
 
@@ -562,8 +568,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
                         if (item.Confidence < 0.65f)
                             continue;
                         var normTxt = (item.Text ?? "").Normalize(NormalizationForm.FormKC).Trim();
-                        var mItem = LootItemCountRegex().Match(normTxt);
-                        if (mItem.Success && int.TryParse(mItem.Groups[1].Value.Replace(",", "", StringComparison.Ordinal), out var val) && val > 0)
+                        if (TryExtractFirstPositiveCommaInt(normTxt, out var val))
                             itemCounts.Add($"x{val}");
                     }
                 }
@@ -585,8 +590,7 @@ public sealed partial class AutoCombatAction : IMaaCustomAction, IMaaCustomHandl
                 foreach (var item in items)
                 {
                     var normTxt = (item.Text ?? "").Normalize(NormalizationForm.FormKC);
-                    var mCoin = LootCoinRegex().Match(normTxt);
-                    if (mCoin.Success && int.TryParse(mCoin.Groups[1].Value.Replace(",", "", StringComparison.Ordinal), out var parsedCoin) && parsedCoin > 0)
+                    if (TryExtractFirstPositiveCommaInt(normTxt, out var parsedCoin))
                     {
                         coinVal = parsedCoin;
                         break;

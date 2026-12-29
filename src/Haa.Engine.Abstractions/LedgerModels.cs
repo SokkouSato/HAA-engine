@@ -66,7 +66,8 @@ public sealed class ExecutionLedgerDocument
 public sealed record EventsReadRequest(
     long AfterSeq = 0,
     int Limit = 100,
-    string? IntentId = null);
+    string? IntentId = null,
+    int WaitTimeoutMs = 0);
 
 public sealed record EventsReadResult(
     IReadOnlyList<RunEventRecord> Events,

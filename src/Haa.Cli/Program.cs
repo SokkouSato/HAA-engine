@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -33,6 +34,7 @@ public static class Program
                 "version" => RunVersion(),
                 "serve" => await RunServeAsync(rest),
                 "mcp" => await RunMcpAsync(rest),
+                "rpc-stdio" => await RunRpcStdioAsync(rest),
                 "catalog" => await RunCatalogAsync(rest),
                 "state" => await RunStateAsync(rest),
                 "preview" => await RunPreviewAsync(rest),
@@ -59,9 +61,90 @@ public static class Program
         return 0;
     }
 
+    public static string ResolveRootDirectory(string[] args, string? baseDirectoryOverride = null, string? currentDirectoryOverride = null)
+    {
+        var explicitRoot = GetOption(args, "--root");
+        if (!string.IsNullOrWhiteSpace(explicitRoot))
+            return Path.GetFullPath(explicitRoot);
+
+        var baseDir = string.IsNullOrWhiteSpace(baseDirectoryOverride)
+            ? AppContext.BaseDirectory
+            : baseDirectoryOverride;
+        if (!string.IsNullOrWhiteSpace(baseDir))
+        {
+            if (File.Exists(Path.Combine(baseDir, "assets", "interface.json")) ||
+                File.Exists(Path.Combine(baseDir, "data", "config.json")) ||
+                Directory.Exists(Path.Combine(baseDir, "data", "execution")))
+            {
+                return Path.GetFullPath(baseDir);
+            }
+        }
+
+        return Path.GetFullPath(string.IsNullOrWhiteSpace(currentDirectoryOverride)
+            ? Environment.CurrentDirectory
+            : currentDirectoryOverride);
+    }
+
+    private sealed class SignalCancellationScope : IDisposable
+    {
+        public CancellationTokenSource Cts { get; } = new();
+        private readonly ConsoleCancelEventHandler _cancelHandler;
+        private readonly PosixSignalRegistration? _sigTerm;
+        private readonly PosixSignalRegistration? _sigInt;
+
+        public SignalCancellationScope()
+        {
+            _cancelHandler = (_, e) =>
+            {
+                e.Cancel = true;
+                TryCancel();
+            };
+            Console.CancelKeyPress += _cancelHandler;
+
+            try
+            {
+                _sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+                {
+                    ctx.Cancel = true;
+                    TryCancel();
+                });
+            }
+            catch
+            {
+                // Unsupported on this platform/host.
+            }
+
+            try
+            {
+                _sigInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx =>
+                {
+                    ctx.Cancel = true;
+                    TryCancel();
+                });
+            }
+            catch
+            {
+                // Unsupported on this platform/host.
+            }
+        }
+
+        private void TryCancel()
+        {
+            try { Cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        public void Dispose()
+        {
+            Console.CancelKeyPress -= _cancelHandler;
+            try { _sigTerm?.Dispose(); } catch { }
+            try { _sigInt?.Dispose(); } catch { }
+            Cts.Dispose();
+        }
+    }
+
     private static async Task<int> RunServeAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipeName = GetOption(args, "--pipe");
         var demoDevices = HasFlag(args, "--demo-devices");
@@ -82,16 +165,11 @@ public static class Program
         Console.Error.WriteLine(
             $"[haa-serve] Listening on pipe '{server.PipeName}' (root='{runtime.RootDirectory}', backend='{backendMode}').");
 
-        using var stopCts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) =>
-        {
-            e.Cancel = true;
-            stopCts.Cancel();
-        };
+        using var signals = new SignalCancellationScope();
 
         try
         {
-            await Task.Delay(Timeout.InfiniteTimeSpan, stopCts.Token);
+            await Task.Delay(Timeout.InfiniteTimeSpan, signals.Cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -104,11 +182,12 @@ public static class Program
 
     private static async Task<int> RunMcpAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipeName = GetOption(args, "--pipe");
         var standaloneOnly = HasFlag(args, "--standalone");
         var demoDevices = HasFlag(args, "--demo-devices");
+        var compactSchemas = HasFlag(args, "--compact-schemas");
         var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
         var maaOptions = ReadMaaOptions(args, assets);
 
@@ -125,16 +204,46 @@ public static class Program
             maaOptions: maaOptions);
 
         Console.Error.WriteLine(
-            $"[haa-mcp] Ready (mode={client.TransportMode}, backend={backendMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
+            $"[haa-mcp] Ready (mode={client.TransportMode}, backend={backendMode}, compact={compactSchemas}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
 
-        var server = new McpServer(client, policy, Console.Error);
-        await server.RunAsync(Console.In, Console.Out);
+        using var signals = new SignalCancellationScope();
+        var server = new McpServer(client, policy, Console.Error, compactSchemas: compactSchemas);
+        await server.RunAsync(Console.In, Console.Out, signals.Cts.Token);
+        return 0;
+    }
+
+    private static async Task<int> RunRpcStdioAsync(string[] args)
+    {
+        var root = ResolveRootDirectory(args);
+        var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
+        var pipeName = GetOption(args, "--pipe");
+        var standaloneOnly = HasFlag(args, "--standalone");
+        var demoDevices = HasFlag(args, "--demo-devices");
+        var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var maaOptions = ReadMaaOptions(args, assets);
+        var policy = PermissionPolicy.FromCliArgs(args);
+
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(
+            rootDirectory: root,
+            assetsDirectory: assets,
+            pipeName: pipeName,
+            preferPipe: !standaloneOnly,
+            includeDemoDevices: demoDevices,
+            backendMode: backendMode,
+            maaOptions: maaOptions);
+
+        Console.Error.WriteLine(
+            $"[haa-rpc-stdio] Ready (mode={client.TransportMode}, backend={backendMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
+
+        using var signals = new SignalCancellationScope();
+        var server = new StdioRpcServer(client, policy, Console.Error);
+        await server.RunAsync(Console.In, Console.Out, signals.Cts.Token);
         return 0;
     }
 
     private static async Task<int> RunCatalogAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var lang = GetOption(args, "--lang") ?? "zh_cn";
@@ -147,7 +256,7 @@ public static class Program
 
     private static async Task<int> RunStateAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
 
@@ -159,7 +268,7 @@ public static class Program
 
     private static async Task<int> RunPreviewAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var draftFile = GetOption(args, "--draft");
@@ -193,7 +302,7 @@ public static class Program
             return 2;
         }
 
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var digest = GetOption(args, "--digest");
@@ -366,7 +475,7 @@ public static class Program
             return 2;
         }
 
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var intentId = GetOption(args, "--intent");
@@ -382,15 +491,16 @@ public static class Program
 
     private static async Task<int> RunEventsAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         long.TryParse(GetOption(args, "--after"), out var afterSeq);
         var limit = int.TryParse(GetOption(args, "--limit"), out var parsedLimit) ? parsedLimit : 100;
+        var waitMs = int.TryParse(GetOption(args, "--wait-ms"), out var parsedWaitMs) ? Math.Clamp(parsedWaitMs, 0, 30_000) : 0;
         var intentId = GetOption(args, "--intent");
 
         await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
-        var res = await client.ReadEventsAsync(new EventsReadRequest(afterSeq, limit, intentId));
+        var res = await client.ReadEventsAsync(new EventsReadRequest(afterSeq, limit, intentId, waitMs));
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.EventsReadResult));
         return 0;
     }
@@ -433,7 +543,7 @@ public static class Program
             return 2;
         }
 
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var file = GetOption(args, "--file");
@@ -452,7 +562,7 @@ public static class Program
 
     private static async Task<int> RunInventoryQueryAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
 
@@ -508,7 +618,7 @@ public static class Program
 
     private static async Task<int> RunDoctorAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var standaloneOnly = HasFlag(args, "--standalone");
@@ -534,7 +644,7 @@ public static class Program
 
     private static async Task<int> RunMaaProbeAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var maaDir = GetOption(args, "--maa-dir") ?? GetOption(args, "--maa-root");
         var adbPath = GetOption(args, "--adb-path") ?? GetOption(args, "--adb");
@@ -591,7 +701,7 @@ public static class Program
 
     private static async Task<int> RunPlanApAsync(string[] args)
     {
-        var root = GetOption(args, "--root") ?? Environment.CurrentDirectory;
+        var root = ResolveRootDirectory(args);
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var standaloneOnly = HasFlag(args, "--standalone");
@@ -808,7 +918,8 @@ public static class Program
 
             Commands:
               haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--python <path>] [--agent-script <path>] [--demo-devices]
-              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--compact-schemas] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa rpc-stdio [--root <dir>] [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
               haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--standalone]
               haa maa-probe [--root <dir>] [--assets <dir>] [--maa-dir <dir>] [--adb <path>] [--device <serial>] [--lang <lang>] [--resource <name>] [--probe-agent] [--screencap-methods <names|mask>] [--input-methods <names|mask>] [--emulator-type mumu12|ldplayer] [--emulator-path <dir>] [--emulator-index <n>] [--controller-config <json|@file>] [--no-emulator-extras] [--auto-launch-emulator] [--wait-for-device] [--adb-connect-target <host:port>] [--boot-timeout-seconds <n>]
               haa plan ap [--root <dir>] [--assets <dir>] [--request <plan.json>] [--current-ap <n>] [--max-ap <n>] [--stage <id:cost[:label[:entry]]>] [--allow-potions] [--mini-potions <n>] [--half-potions <n>] [--full-potions <n>] [--material-target <itemId:qty>]
@@ -817,7 +928,7 @@ public static class Program
               haa preview --root <dir> [--assets <dir>] --draft <file.json>
               haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--wait] [--timeout <seconds>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--screencap-methods <names|mask>] [--input-methods <names|mask>] [--emulator-type mumu12|ldplayer] [--emulator-path <dir>] [--emulator-index <n>] [--controller-config <json|@file>] [--no-emulator-extras] [--auto-launch-emulator] [--wait-for-device] [--adb-connect-target <host:port>] [--boot-timeout-seconds <n>]
               haa cancel --root <dir> [--assets <dir>] --intent <intentId> [--force]
-              haa events --root <dir> [--assets <dir>] [--after <seq>] [--limit <n>] [--intent <id>]
+              haa events [--root <dir>] [--assets <dir>] [--after <seq>] [--limit <n>] [--wait-ms <ms>] [--intent <id>]
               haa inventory import --root <dir> --file <haa.inventory.v1.json>
               haa inventory query --root <dir> [--player-space <id>] [--item-id <id>] [--name-contains <text>] [--category <cat>] [--min-quantity <n>] [--card-id <id>] [--ar-id <id>] [--no-resources] [--no-items] [--no-characters] [--no-ar-cards] [--limit <n>]
               haa version

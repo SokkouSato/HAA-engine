@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Abstractions;
 using Haa.Engine.Planner;
 
@@ -11,7 +10,7 @@ namespace Haa.Cli;
 /// inventory store, and catalog metadata from CliEngineClient.
 /// Keeps Haa.Engine core completely decoupled from Haa.Engine.Planner.
 /// </summary>
-public static partial class ApPlanFacade
+public static class ApPlanFacade
 {
     private static readonly JsonSerializerOptions WireJsonOptions = new()
     {
@@ -131,12 +130,7 @@ public static partial class ApPlanFacade
                 if (c.ChildOptions.Count > 0)
                     continue;
 
-                var m = ApCostLabelRegex().Match(c.Label);
-                if (!m.Success)
-                    continue;
-
-                var rawCost = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
-                if (!int.TryParse(rawCost, out var apCost) || apCost <= 0)
+                if (!TryParseApCostLabel(c.Label, out var apCost) || apCost <= 0)
                     continue;
 
                 Dictionary<string, OptionValue>? taskOptions = null;
@@ -175,6 +169,41 @@ public static partial class ApPlanFacade
         return false;
     }
 
-    [GeneratedRegex(@"(?:AP\s*[:=]?\s*(\d+)|(\d+)\s*AP)", RegexOptions.IgnoreCase)]
-    private static partial Regex ApCostLabelRegex();
+    private static bool TryParseApCostLabel(ReadOnlySpan<char> label, out int apCost)
+    {
+        apCost = 0;
+        for (var i = 0; i <= label.Length - 2; i++)
+        {
+            if ((label[i] is 'a' or 'A') && (label[i + 1] is 'p' or 'P'))
+            {
+                // Pattern 1: AP\s*[:=]?\s*(\d+)
+                var j = i + 2;
+                while (j < label.Length && char.IsWhiteSpace(label[j])) j++;
+                if (j < label.Length && label[j] is ':' or '=')
+                {
+                    j++;
+                    while (j < label.Length && char.IsWhiteSpace(label[j])) j++;
+                }
+                if (j < label.Length && char.IsAsciiDigit(label[j]))
+                {
+                    var end = j;
+                    while (end < label.Length && char.IsAsciiDigit(label[end])) end++;
+                    if (int.TryParse(label[j..end], out apCost))
+                        return true;
+                }
+
+                // Pattern 2: (\d+)\s*AP
+                var k = i - 1;
+                while (k >= 0 && char.IsWhiteSpace(label[k])) k--;
+                if (k >= 0 && char.IsAsciiDigit(label[k]))
+                {
+                    var end = k + 1;
+                    while (k >= 0 && char.IsAsciiDigit(label[k])) k--;
+                    if (int.TryParse(label[(k + 1)..end], out apCost))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
 }

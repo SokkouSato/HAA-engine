@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.NativeAgent.Actions;
@@ -10,7 +9,7 @@ namespace Haa.Engine.NativeAgent.Actions;
 /// Scans weekly mission progress across cn/jp/tw/en templates, updates session.ShowSupport,
 /// and persists data/state.json["HAA"]["weekly_missions"] atomically.
 /// </summary>
-public sealed partial class WeeklyMissionAction : IMaaCustomAction
+public sealed class WeeklyMissionAction : IMaaCustomAction
 {
     public const string HandlerName = "WeeklyMission";
     public string Name => HandlerName;
@@ -78,8 +77,31 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
         ]
     };
 
-    [GeneratedRegex(@"\d+")]
-    private static partial Regex DigitsRegex();
+    private static bool TryExtractFirstTwoUints(ReadOnlySpan<char> s, out int first, out int second)
+    {
+        first = 0;
+        second = 0;
+        var foundFirst = false;
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (!char.IsAsciiDigit(s[i])) continue;
+            var start = i;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+            if (!int.TryParse(s[start..i], out var v))
+                return false;
+            if (!foundFirst)
+            {
+                first = v;
+                foundFirst = true;
+            }
+            else
+            {
+                second = v;
+                return true;
+            }
+        }
+        return false;
+    }
 
     private readonly NativeSessionStore _sessions;
     private readonly AtomicStateStore _stateStore;
@@ -135,12 +157,9 @@ public sealed partial class WeeklyMissionAction : IMaaCustomAction
         var normalized = NormalizeOcrText(text).Replace('／', '/');
         if (!normalized.Contains('/'))
             return null;
-        var matches = DigitsRegex().Matches(normalized);
-        if (matches.Count < 2)
+        if (!TryExtractFirstTwoUints(normalized, out var cur, out var tgt))
             return null;
-        if (int.TryParse(matches[0].Value, out var cur) && int.TryParse(matches[1].Value, out var tgt))
-            return (cur, tgt);
-        return null;
+        return (cur, tgt);
     }
 
     public bool Run(IMaaActionContext context, MaaActionParam param)

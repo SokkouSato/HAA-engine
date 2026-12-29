@@ -13,11 +13,28 @@ public sealed class ExecutionLedger
     private readonly object _lock = new();
     private readonly string _ledgerPath;
     private readonly string _eventsPath;
+    private readonly int _maxRetainedEvents;
+    private readonly int _maxTerminalIntents;
+    private readonly int _maxIdempotencyEntries;
     private readonly ExecutionLedgerDocument _doc;
     private readonly List<RunEventRecord> _events = [];
+    private readonly List<TaskCompletionSource<bool>> _eventWaiters = [];
+    private int _eventsDiskLines;
 
-    public ExecutionLedger(string rootDirectory)
+    public ExecutionLedger(
+        string rootDirectory,
+        int maxRetainedEvents = 2000,
+        int maxTerminalIntents = 200,
+        int maxIdempotencyEntries = 500)
     {
+        if (maxRetainedEvents <= 0) throw new ArgumentOutOfRangeException(nameof(maxRetainedEvents));
+        if (maxTerminalIntents <= 0) throw new ArgumentOutOfRangeException(nameof(maxTerminalIntents));
+        if (maxIdempotencyEntries <= 0) throw new ArgumentOutOfRangeException(nameof(maxIdempotencyEntries));
+
+        _maxRetainedEvents = maxRetainedEvents;
+        _maxTerminalIntents = maxTerminalIntents;
+        _maxIdempotencyEntries = maxIdempotencyEntries;
+
         var fullRoot = Path.GetFullPath(rootDirectory);
         var execDir = Path.Combine(fullRoot, "data", "execution");
         Directory.CreateDirectory(execDir);
@@ -29,6 +46,7 @@ public sealed class ExecutionLedger
         _doc = LoadOrInitialize(installId);
         LoadEvents();
         RecoverInterruptedRunsLocked();
+        PruneLedgerLocked();
     }
 
     public string LedgerPath => _ledgerPath;
@@ -380,45 +398,108 @@ public sealed class ExecutionLedger
             };
             _doc.Intents[idx] = updated;
             AppendEventLocked(intentId, "run.completed", terminalState, reasonCode, message, nowUtc);
+            PruneLedgerLocked();
             PersistLedgerLocked();
             return updated;
         }
     }
 
+    public async Task<EventsReadResult> ReadEventsAsync(
+        long afterSeq = 0,
+        int limit = 100,
+        string? intentId = null,
+        int waitTimeoutMs = 0,
+        CancellationToken cancellationToken = default)
+    {
+        var immediate = ReadEvents(afterSeq, limit, intentId);
+        if (waitTimeoutMs <= 0 || immediate.Events.Count > 0 ||
+            (!string.IsNullOrWhiteSpace(intentId) && immediate.LatestReceipt is not null))
+        {
+            return immediate;
+        }
+
+        var boundedWaitMs = Math.Clamp(waitTimeoutMs, 1, 30_000);
+        var deadline = DateTimeOffset.UtcNow.AddMilliseconds(boundedWaitMs);
+
+        while (true)
+        {
+            TaskCompletionSource<bool> waiter;
+            lock (_lock)
+            {
+                var check = ReadEventsLocked(afterSeq, limit, intentId);
+                if (check.Events.Count > 0 ||
+                    (!string.IsNullOrWhiteSpace(intentId) && check.LatestReceipt is not null))
+                {
+                    return check;
+                }
+
+                waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _eventWaiters.Add(waiter);
+            }
+
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                lock (_lock) { _eventWaiters.Remove(waiter); }
+                return ReadEvents(afterSeq, limit, intentId);
+            }
+
+            try
+            {
+                await waiter.Task.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                lock (_lock) { _eventWaiters.Remove(waiter); }
+                return ReadEvents(afterSeq, limit, intentId);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (_lock) { _eventWaiters.Remove(waiter); }
+                throw;
+            }
+        }
+    }
+
     public EventsReadResult ReadEvents(long afterSeq = 0, int limit = 100, string? intentId = null)
     {
-        var boundedLimit = Math.Clamp(limit, 1, 1000);
         lock (_lock)
         {
-            IEnumerable<RunEventRecord> query = _events.Where(e => e.Seq > afterSeq);
-            if (!string.IsNullOrWhiteSpace(intentId))
-                query = query.Where(e => string.Equals(e.IntentId, intentId, StringComparison.Ordinal));
-
-            var matched = query.Take(boundedLimit + 1).ToList();
-            var hasMore = matched.Count > boundedLimit;
-            if (hasMore)
-                matched.RemoveAt(matched.Count - 1);
-
-            var nextSeq = matched.Count > 0 ? matched[^1].Seq : Math.Max(afterSeq, 0);
-
-            RunReceipt? latestReceipt = null;
-            if (!string.IsNullOrWhiteSpace(intentId))
-            {
-                latestReceipt = _doc.Intents
-                    .FirstOrDefault(i => string.Equals(i.IntentId, intentId, StringComparison.Ordinal))
-                    ?.Receipt;
-            }
-            else
-            {
-                latestReceipt = _doc.Intents
-                    .Where(i => i.Receipt is not null)
-                    .OrderByDescending(i => i.Receipt!.FinishedAtUtc)
-                    .FirstOrDefault()
-                    ?.Receipt;
-            }
-
-            return new EventsReadResult(matched, nextSeq, hasMore, latestReceipt);
+            return ReadEventsLocked(afterSeq, limit, intentId);
         }
+    }
+
+    private EventsReadResult ReadEventsLocked(long afterSeq, int limit, string? intentId)
+    {
+        var boundedLimit = Math.Clamp(limit, 1, 1000);
+        IEnumerable<RunEventRecord> query = _events.Where(e => e.Seq > afterSeq);
+        if (!string.IsNullOrWhiteSpace(intentId))
+            query = query.Where(e => string.Equals(e.IntentId, intentId, StringComparison.Ordinal));
+
+        var matched = query.Take(boundedLimit + 1).ToList();
+        var hasMore = matched.Count > boundedLimit;
+        if (hasMore)
+            matched.RemoveAt(matched.Count - 1);
+
+        var nextSeq = matched.Count > 0 ? matched[^1].Seq : Math.Max(afterSeq, 0);
+
+        RunReceipt? latestReceipt = null;
+        if (!string.IsNullOrWhiteSpace(intentId))
+        {
+            latestReceipt = _doc.Intents
+                .FirstOrDefault(i => string.Equals(i.IntentId, intentId, StringComparison.Ordinal))
+                ?.Receipt;
+        }
+        else
+        {
+            latestReceipt = _doc.Intents
+                .Where(i => i.Receipt is not null)
+                .OrderByDescending(i => i.Receipt!.FinishedAtUtc)
+                .FirstOrDefault()
+                ?.Receipt;
+        }
+
+        return new EventsReadResult(matched, nextSeq, hasMore, latestReceipt);
     }
 
     private void RecoverInterruptedRunsLocked()
@@ -508,10 +589,12 @@ public sealed class ExecutionLedger
         if (!File.Exists(_eventsPath))
             return;
 
+        var totalLines = 0;
         foreach (var line in File.ReadLines(_eventsPath, Encoding.UTF8))
         {
             if (string.IsNullOrWhiteSpace(line))
                 continue;
+            totalLines++;
             try
             {
                 var evt = JsonSerializer.Deserialize(line, EngineJsonContext.Default.RunEventRecord);
@@ -527,6 +610,79 @@ public sealed class ExecutionLedger
                 // Ignore truncated trailing line after power loss.
             }
         }
+
+        _eventsDiskLines = totalLines;
+        if (_events.Count > _maxRetainedEvents)
+        {
+            _events.RemoveRange(0, _events.Count - _maxRetainedEvents);
+        }
+        if (_eventsDiskLines > _maxRetainedEvents * 2)
+        {
+            CompactEventsFileLocked();
+        }
+    }
+
+    private void PruneLedgerLocked()
+    {
+        // Never prune Pending, DispatchMarked, Running, or OutcomeUnknown intents.
+        var prunableTerminal = _doc.Intents
+            .Where(i => i.State is RunState.Succeeded or RunState.Failed or RunState.Stopped or RunState.Cancelled)
+            .OrderBy(i => i.UpdatedAtUtc)
+            .ThenBy(i => i.CreatedAtUtc)
+            .ToList();
+
+        if (prunableTerminal.Count > _maxTerminalIntents)
+        {
+            var dropCount = prunableTerminal.Count - _maxTerminalIntents;
+            var dropIds = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < dropCount; i++)
+                dropIds.Add(prunableTerminal[i].IntentId);
+
+            _doc.Intents.RemoveAll(i => dropIds.Contains(i.IntentId));
+        }
+
+        var liveIds = new HashSet<string>(_doc.Intents.Select(i => i.IntentId), StringComparer.Ordinal);
+        var staleKeys = _doc.IdempotencyIndex
+            .Where(kv => !liveIds.Contains(kv.Value))
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (var k in staleKeys)
+            _doc.IdempotencyIndex.Remove(k);
+
+        if (_doc.IdempotencyIndex.Count > _maxIdempotencyEntries)
+        {
+            var protectedIds = new HashSet<string>(
+                _doc.Intents
+                    .Where(i => i.State is RunState.Pending or RunState.DispatchMarked or RunState.Running or RunState.OutcomeUnknown)
+                    .Select(i => i.IntentId),
+                StringComparer.Ordinal);
+            var orderByIntent = _doc.Intents
+                .Select((intent, idx) => (intent.IntentId, intent.CreatedAtUtc, idx))
+                .ToDictionary(x => x.IntentId, x => (x.CreatedAtUtc, x.idx), StringComparer.Ordinal);
+
+            var removable = _doc.IdempotencyIndex
+                .Where(kv => !protectedIds.Contains(kv.Value))
+                .OrderBy(kv => orderByIntent.TryGetValue(kv.Value, out var meta) ? meta.CreatedAtUtc : DateTimeOffset.MinValue)
+                .ThenBy(kv => orderByIntent.TryGetValue(kv.Value, out var meta) ? meta.idx : 0)
+                .Select(kv => kv.Key)
+                .ToList();
+
+            var toDrop = _doc.IdempotencyIndex.Count - _maxIdempotencyEntries;
+            for (var i = 0; i < toDrop && i < removable.Count; i++)
+                _doc.IdempotencyIndex.Remove(removable[i]);
+        }
+    }
+
+    private void CompactEventsFileLocked()
+    {
+        var sb = new StringBuilder(_events.Count * 128);
+        foreach (var evt in _events)
+        {
+            sb.Append(JsonSerializer.Serialize(evt, EngineJsonContext.Default.RunEventRecord));
+            sb.Append('\n');
+        }
+        AtomicFileWriter.WriteAllTextAtomic(_eventsPath, sb.ToString());
+        _eventsDiskLines = _events.Count;
     }
 
     private int FindIntentIndexLocked(string intentId)
@@ -558,8 +714,27 @@ public sealed class ExecutionLedger
             OccurredAtUtc: occurredAtUtc);
 
         _events.Add(evt);
-        var line = JsonSerializer.Serialize(evt, EngineJsonContext.Default.RunEventRecord) + "\n";
-        File.AppendAllText(_eventsPath, line, new UTF8Encoding(false));
+        if (_events.Count > _maxRetainedEvents)
+            _events.RemoveRange(0, _events.Count - _maxRetainedEvents);
+
+        _eventsDiskLines++;
+        if (_eventsDiskLines > _maxRetainedEvents * 2)
+        {
+            CompactEventsFileLocked();
+        }
+        else
+        {
+            var line = JsonSerializer.Serialize(evt, EngineJsonContext.Default.RunEventRecord) + "\n";
+            File.AppendAllText(_eventsPath, line, new UTF8Encoding(false));
+        }
+
+        if (_eventWaiters.Count > 0)
+        {
+            var waiters = _eventWaiters.ToArray();
+            _eventWaiters.Clear();
+            foreach (var waiter in waiters)
+                waiter.TrySetResult(true);
+        }
     }
 
     private void PersistLedgerLocked()

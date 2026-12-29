@@ -587,8 +587,38 @@ public static class StrictOptionCompiler
             return true;
         if (string.IsNullOrEmpty(raw) && string.IsNullOrEmpty(field.Default))
             return true;
-        return Regex.IsMatch(raw, field.Verify);
+        return field.Verify switch
+        {
+            ".+" => raw.Length > 0,
+            @".+\.json$" => raw.Length > 5 && raw.EndsWith(".json", StringComparison.Ordinal),
+            @"^(0|[1-9]\d*)$" => IsNonNegativeCanonicalInt(raw),
+            @"^[1-9]\d*$" => IsPositiveCanonicalInt(raw),
+            @"^([1-9]|1[0-5])$" => IsOneToFifteen(raw),
+            @"^(?!\d+$).+$" => raw.Length > 0 && !IsAllAsciiDigits(raw),
+            _ => Regex.IsMatch(raw, field.Verify)
+        };
     }
+
+    private static bool IsAllAsciiDigits(ReadOnlySpan<char> s)
+    {
+        foreach (var ch in s)
+        {
+            if (!char.IsAsciiDigit(ch))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool IsNonNegativeCanonicalInt(ReadOnlySpan<char> s)
+        => s.Length == 1 && char.IsAsciiDigit(s[0]) ||
+           s.Length > 1 && s[0] is >= '1' and <= '9' && IsAllAsciiDigits(s[1..]);
+
+    private static bool IsPositiveCanonicalInt(ReadOnlySpan<char> s)
+        => s.Length >= 1 && s[0] is >= '1' and <= '9' && IsAllAsciiDigits(s[1..]);
+
+    private static bool IsOneToFifteen(ReadOnlySpan<char> s)
+        => (s.Length == 1 && s[0] is >= '1' and <= '9') ||
+           (s.Length == 2 && s[0] == '1' && s[1] is >= '0' and <= '5');
 
     private static JsonObject BuildCustomActionParamOverride(string targetNode, string paramVal) => new()
     {

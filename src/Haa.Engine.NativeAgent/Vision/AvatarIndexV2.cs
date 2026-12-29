@@ -1,7 +1,8 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 
 namespace Haa.Engine.NativeAgent.Vision;
 
@@ -54,36 +55,77 @@ public sealed class AvatarChromaBank
 /// Reads avatar_descriptors_v2.npz directly via BCL ZipArchive and a pure C# NPY v1/v2/v3 parser
 /// without reflection, third-party packages, or full-bank 704-D float32 expansion.
 /// </summary>
-public sealed partial class AvatarIndexV2
+public sealed unsafe class AvatarIndexV2 : IDisposable
 {
     public const int Y24Dim = 576;
     public const int C8Dim = 128;
     public const int FeatureDim = 704;
+    public const uint FlatBinaryLayoutVersion = 1;
+    private const int HeaderSizeBytes = 64;
+    private const int SectionCount = 26;
+    private const int HeaderAndDirectorySize = 512; // 64 + 26 * 16 = 480, padded to 512 (64-byte aligned)
+    private static readonly byte[] FlatBinaryMagic = [(byte)'H', (byte)'A', (byte)'A', (byte)'V', (byte)'2', (byte)'B', (byte)'0', (byte)'1'];
+    private static readonly byte[] ZeroPad64 = new byte[64];
+
+    private readonly object _disposeLock = new();
+    private MemoryMappedFile? _mmf;
+    private MemoryMappedViewAccessor? _accessor;
+    private byte* _mappedPtr;
+    private long _mappedLength;
+    private bool _disposed;
+
+    private readonly long _charY24Offset, _charY24Len;
+    private readonly long _charC8Offset, _charC8Len;
+    private readonly long _svdBasisTOffset, _svdBasisTLen;
+    private readonly long _arSvdBasisTOffset, _arSvdBasisTLen;
+    private readonly long _charProjScaledOffset, _charProjScaledLen;
+    private readonly long _arY24Offset, _arY24Len;
+    private readonly long _arC8Offset, _arC8Len;
+    private readonly long _arProjScaledOffset, _arProjScaledLen;
+
+    private byte[]? _charY24;
+    private sbyte[]? _charC8;
+    private float[]? _svdBasisT;
+    private float[]? _arSvdBasisT;
+    private float[]? _charProjScaled;
+    private byte[]? _arY24;
+    private sbyte[]? _arC8;
+    private float[]? _arProjScaled;
 
     public string SourcePath { get; }
     public short FormatVersion { get; }
+    public bool IsMemoryMapped => _mmf is not null;
 
     public int CharCount { get; }
     public int ArCount { get; }
     public int CharSvdDim { get; }
     public int ArSvdDim { get; }
 
-    public byte[] CharY24 { get; }
-    public sbyte[] CharC8 { get; }
+    public byte[] CharY24 => _charY24 ??= ReadMappedBytes(_charY24Offset, _charY24Len);
+    public sbyte[] CharC8 => _charC8 ??= ReadMappedSBytes(_charC8Offset, _charC8Len);
 
     /// <summary>Transposed SVD basis (CharSvdDim x 704) for contiguous SIMD dot products with q_vec.</summary>
-    public float[] SvdBasisT { get; }
+    public float[] SvdBasisT => _svdBasisT ??= ReadMappedFloats(_svdBasisTOffset, _svdBasisTLen);
     /// <summary>Transposed AR SVD basis (ArSvdDim x 704) for contiguous SIMD dot products with q_vec.</summary>
-    public float[] ArSvdBasisT { get; }
+    public float[] ArSvdBasisT => _arSvdBasisT ??= ReadMappedFloats(_arSvdBasisTOffset, _arSvdBasisTLen);
 
     public sbyte[] CharProj { get; }
     public float[] CharProjScale { get; }
     /// <summary>Pre-scaled float32 coarse projection table (CharCount x CharSvdDim, ~0.76 MiB) for fast SIMD scan.</summary>
-    internal float[] CharProjScaled { get; }
+    internal float[] CharProjScaled => _charProjScaled ??= ReadMappedFloats(_charProjScaledOffset, _charProjScaledLen);
 
     public sbyte[] ArProj { get; }
     public float[] ArProjScale { get; }
-    internal float[] ArProjScaled { get; }
+    internal float[] ArProjScaled => _arProjScaled ??= ReadMappedFloats(_arProjScaledOffset, _arProjScaledLen);
+
+    public ReadOnlySpan<byte> CharY24Span => _charY24 is not null ? _charY24 : GetMappedSpan<byte>(_charY24Offset, _charY24Len);
+    public ReadOnlySpan<sbyte> CharC8Span => _charC8 is not null ? _charC8 : GetMappedSpan<sbyte>(_charC8Offset, _charC8Len);
+    public ReadOnlySpan<float> SvdBasisTSpan => _svdBasisT is not null ? _svdBasisT : GetMappedSpan<float>(_svdBasisTOffset, _svdBasisTLen);
+    public ReadOnlySpan<float> ArSvdBasisTSpan => _arSvdBasisT is not null ? _arSvdBasisT : GetMappedSpan<float>(_arSvdBasisTOffset, _arSvdBasisTLen);
+    public ReadOnlySpan<float> CharProjScaledSpan => _charProjScaled is not null ? _charProjScaled : GetMappedSpan<float>(_charProjScaledOffset, _charProjScaledLen);
+    public ReadOnlySpan<byte> ArY24Span => _arY24 is not null ? _arY24 : GetMappedSpan<byte>(_arY24Offset, _arY24Len);
+    public ReadOnlySpan<sbyte> ArC8Span => _arC8 is not null ? _arC8 : GetMappedSpan<sbyte>(_arC8Offset, _arC8Len);
+    public ReadOnlySpan<float> ArProjScaledSpan => _arProjScaled is not null ? _arProjScaled : GetMappedSpan<float>(_arProjScaledOffset, _arProjScaledLen);
 
     public string[] CharNameVocab { get; }
     public ushort[] CharNameIdx { get; }
@@ -109,8 +151,8 @@ public sealed partial class AvatarIndexV2
     public byte[] ColorcheckMaskBits { get; }
     public float[] ColorcheckRefEnergy { get; }
 
-    public byte[] ArY24 { get; }
-    public sbyte[] ArC8 { get; }
+    public byte[] ArY24 => _arY24 ??= ReadMappedBytes(_arY24Offset, _arY24Len);
+    public sbyte[] ArC8 => _arC8 ??= ReadMappedSBytes(_arC8Offset, _arC8Len);
     public string[] ArKeys { get; }
     public string[] ArTemplates { get; }
 
@@ -158,24 +200,24 @@ public sealed partial class AvatarIndexV2
     {
         SourcePath = sourcePath;
         FormatVersion = formatVersion;
-        CharY24 = charY24;
-        CharC8 = charC8;
+        _charY24 = charY24;
+        _charC8 = charC8;
         CharCount = charY24.Length / Y24Dim;
         CharSvdDim = charSvdDim;
         ArSvdDim = arSvdDim;
-        SvdBasisT = TransposeRowMajor(svdBasisRowMajor, FeatureDim, charSvdDim);
-        ArSvdBasisT = TransposeRowMajor(arSvdBasisRowMajor, FeatureDim, arSvdDim);
+        _svdBasisT = TransposeRowMajor(svdBasisRowMajor, FeatureDim, charSvdDim);
+        _arSvdBasisT = TransposeRowMajor(arSvdBasisRowMajor, FeatureDim, arSvdDim);
 
         CharProj = charProj;
         CharProjScale = charProjScale;
-        CharProjScaled = BuildScaledProj(charProj, charProjScale, CharCount, charSvdDim);
+        _charProjScaled = BuildScaledProj(charProj, charProjScale, CharCount, charSvdDim);
 
-        ArY24 = arY24;
-        ArC8 = arC8;
+        _arY24 = arY24;
+        _arC8 = arC8;
         ArCount = arY24.Length / Y24Dim;
         ArProj = arProj;
         ArProjScale = arProjScale;
-        ArProjScaled = BuildScaledProj(arProj, arProjScale, ArCount, arSvdDim);
+        _arProjScaled = BuildScaledProj(arProj, arProjScale, ArCount, arSvdDim);
 
         CharNameVocab = charNameVocab;
         CharNameIdx = charNameIdx;
@@ -201,35 +243,663 @@ public sealed partial class AvatarIndexV2
         ArTemplates = arTemplates;
     }
 
+    private AvatarIndexV2(
+        string sourcePath,
+        short formatVersion,
+        int charCount,
+        int arCount,
+        int charSvdDim,
+        int arSvdDim,
+        MemoryMappedFile mmf,
+        MemoryMappedViewAccessor accessor,
+        byte* mappedPtr,
+        long mappedLength,
+        (long Offset, long Length) charY24Range,
+        (long Offset, long Length) charC8Range,
+        (long Offset, long Length) svdBasisTRange,
+        (long Offset, long Length) arSvdBasisTRange,
+        (long Offset, long Length) charProjScaledRange,
+        (long Offset, long Length) arY24Range,
+        (long Offset, long Length) arC8Range,
+        (long Offset, long Length) arProjScaledRange,
+        sbyte[] charProj,
+        float[] charProjScale,
+        sbyte[] arProj,
+        float[] arProjScale,
+        string[] charNameVocab,
+        ushort[] charNameIdx,
+        short[] charIds,
+        string[] charElemVocab,
+        byte[] charElemIdx,
+        string[] charSkinVocab,
+        byte[] charSkinIdx,
+        bool[] charIsLowstar,
+        string[] charTemplates,
+        short[] charGroupIds,
+        short[] charFamilyIds,
+        short[] charIdentityIds,
+        int[] groupMemberOffsets,
+        int[] groupMemberIndices,
+        string[] groupKeys,
+        string[] familyKeys,
+        IReadOnlyDictionary<int, AvatarChromaBank> bankByGroup,
+        short[] colorcheckCharToPos,
+        byte[] colorcheckMaskBits,
+        float[] colorcheckRefEnergy,
+        string[] arKeys,
+        string[] arTemplates)
+    {
+        SourcePath = sourcePath;
+        FormatVersion = formatVersion;
+        CharCount = charCount;
+        ArCount = arCount;
+        CharSvdDim = charSvdDim;
+        ArSvdDim = arSvdDim;
+        _mmf = mmf;
+        _accessor = accessor;
+        _mappedPtr = mappedPtr;
+        _mappedLength = mappedLength;
+        _charY24Offset = charY24Range.Offset; _charY24Len = charY24Range.Length;
+        _charC8Offset = charC8Range.Offset; _charC8Len = charC8Range.Length;
+        _svdBasisTOffset = svdBasisTRange.Offset; _svdBasisTLen = svdBasisTRange.Length;
+        _arSvdBasisTOffset = arSvdBasisTRange.Offset; _arSvdBasisTLen = arSvdBasisTRange.Length;
+        _charProjScaledOffset = charProjScaledRange.Offset; _charProjScaledLen = charProjScaledRange.Length;
+        _arY24Offset = arY24Range.Offset; _arY24Len = arY24Range.Length;
+        _arC8Offset = arC8Range.Offset; _arC8Len = arC8Range.Length;
+        _arProjScaledOffset = arProjScaledRange.Offset; _arProjScaledLen = arProjScaledRange.Length;
+
+        CharProj = charProj;
+        CharProjScale = charProjScale;
+        ArProj = arProj;
+        ArProjScale = arProjScale;
+        CharNameVocab = charNameVocab;
+        CharNameIdx = charNameIdx;
+        CharIds = charIds;
+        CharElemVocab = charElemVocab;
+        CharElemIdx = charElemIdx;
+        CharSkinVocab = charSkinVocab;
+        CharSkinIdx = charSkinIdx;
+        CharIsLowstar = charIsLowstar;
+        CharTemplates = charTemplates;
+        CharGroupIds = charGroupIds;
+        CharFamilyIds = charFamilyIds;
+        CharIdentityIds = charIdentityIds;
+        GroupMemberOffsets = groupMemberOffsets;
+        GroupMemberIndices = groupMemberIndices;
+        GroupKeys = groupKeys;
+        FamilyKeys = familyKeys;
+        BankByGroup = bankByGroup;
+        ColorcheckCharToPos = colorcheckCharToPos;
+        ColorcheckMaskBits = colorcheckMaskBits;
+        ColorcheckRefEnergy = colorcheckRefEnergy;
+        ArKeys = arKeys;
+        ArTemplates = arTemplates;
+    }
+
+    ~AvatarIndexV2()
+    {
+        Dispose(disposing: false);
+    }
+
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    private void Dispose(bool disposing)
+    {
+        lock (_disposeLock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            if (_accessor is not null && _mappedPtr is not null)
+            {
+                try { _accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
+                _mappedPtr = null;
+            }
+            if (disposing)
+            {
+                try { _accessor?.Dispose(); } catch { }
+                try { _mmf?.Dispose(); } catch { }
+            }
+            _accessor = null;
+            _mmf = null;
+        }
+    }
+
+    private ReadOnlySpan<T> GetMappedSpan<T>(long offset, long byteLen) where T : unmanaged
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_mappedPtr is null || offset < 0 || byteLen < 0 || offset + byteLen > _mappedLength)
+            throw new InvalidOperationException("AvatarIndexV2 memory-mapped view is invalid or disposed.");
+        if (byteLen == 0)
+            return ReadOnlySpan<T>.Empty;
+        var count = checked((int)(byteLen / sizeof(T)));
+        return new ReadOnlySpan<T>(_mappedPtr + offset, count);
+    }
+
+    private byte[] ReadMappedBytes(long offset, long byteLen) => GetMappedSpan<byte>(offset, byteLen).ToArray();
+    private sbyte[] ReadMappedSBytes(long offset, long byteLen) => GetMappedSpan<sbyte>(offset, byteLen).ToArray();
+    private float[] ReadMappedFloats(long offset, long byteLen) => GetMappedSpan<float>(offset, byteLen).ToArray();
+
     public static string? ResolveIndexPath(string? workspaceRoot = null, string? explicitPath = null, string? assetsDirectory = null)
         => new NativeAssetLocator(workspaceRoot, assetsDirectory).ResolveAvatarIndexPath(explicitPath);
 
-    public static AvatarIndexV2? TryLoad(string? npzPath, out string? error)
+    public static AvatarIndexV2? TryLoad(string? indexPath, out string? error)
     {
         error = null;
-        if (string.IsNullOrWhiteSpace(npzPath) || !File.Exists(npzPath))
+        if (string.IsNullOrWhiteSpace(indexPath) || !File.Exists(indexPath))
         {
-            error = $"Avatar v2 index file not found: '{npzPath ?? ""}'.";
+            error = $"Avatar v2 index file not found: '{indexPath ?? ""}'.";
             return null;
         }
 
         try
         {
-            return Load(npzPath);
+            return Load(indexPath);
         }
         catch (Exception ex)
         {
-            error = $"Failed to load avatar v2 index '{npzPath}': {ex.Message}";
+            error = $"Failed to load avatar v2 index '{indexPath}': {ex.Message}";
             return null;
         }
     }
 
-    public static AvatarIndexV2 Load(string npzPath)
+    public static AvatarIndexV2 Load(string indexPath)
     {
-        if (string.IsNullOrWhiteSpace(npzPath))
-            throw new ArgumentException("Index path must be non-empty.", nameof(npzPath));
-        if (!File.Exists(npzPath))
-            throw new FileNotFoundException($"Avatar v2 index not found: {npzPath}", npzPath);
+        if (string.IsNullOrWhiteSpace(indexPath))
+            throw new ArgumentException("Index path must be non-empty.", nameof(indexPath));
+        if (!File.Exists(indexPath))
+            throw new FileNotFoundException($"Avatar v2 index not found: {indexPath}", indexPath);
+
+        if (HasFlatBinaryMagic(indexPath) || indexPath.EndsWith(".hbin", StringComparison.OrdinalIgnoreCase))
+            return LoadFlatBinary(indexPath);
+
+        return LoadNpz(indexPath);
+    }
+
+    private static bool HasFlatBinaryMagic(string path)
+    {
+        try
+        {
+            Span<byte> head = stackalloc byte[8];
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var read = fs.Read(head);
+            return read == 8 && head.SequenceEqual(FlatBinaryMagic);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Writes a deterministic 64-byte-aligned flat binary file (.hbin) suitable for zero-LOH
+    /// MemoryMappedFile loading via <see cref="LoadFlatBinary"/>.
+    /// </summary>
+    public void SaveFlatBinary(string outputPath)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath))
+            throw new ArgumentException("Output path must be non-empty.", nameof(outputPath));
+
+        var fullPath = Path.GetFullPath(outputPath);
+        var dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        var isLowstarBytes = new byte[CharIsLowstar.Length];
+        for (var i = 0; i < CharIsLowstar.Length; i++)
+            isLowstarBytes[i] = CharIsLowstar[i] ? (byte)1 : (byte)0;
+
+        byte[] metaBlob;
+        using (var metaMs = new MemoryStream())
+        using (var metaBw = new BinaryWriter(metaMs, Encoding.UTF8, leaveOpen: true))
+        {
+            WriteStringArray(metaBw, CharNameVocab);
+            WriteStringArray(metaBw, CharElemVocab);
+            WriteStringArray(metaBw, CharSkinVocab);
+            WriteStringArray(metaBw, CharTemplates);
+            WriteStringArray(metaBw, GroupKeys);
+            WriteStringArray(metaBw, FamilyKeys);
+            WriteStringArray(metaBw, ArKeys);
+            WriteStringArray(metaBw, ArTemplates);
+            metaBw.Write(BankByGroup.Count);
+            foreach (var kv in BankByGroup.OrderBy(p => p.Key))
+            {
+                var bank = kv.Value;
+                metaBw.Write(kv.Key);
+                metaBw.Write(bank.Ys.Length);
+                metaBw.Write(bank.Ys);
+                metaBw.Write(bank.Xs);
+                metaBw.Write(bank.MemberCharIndices.Length);
+                WriteSpan(metaBw, MemoryMarshal.AsBytes(bank.MemberCharIndices.AsSpan()));
+                metaBw.Write(bank.MemberProtos.Length);
+                WriteSpan(metaBw, MemoryMarshal.AsBytes(bank.MemberProtos.AsSpan()));
+            }
+            metaBw.Flush();
+            metaBlob = metaMs.ToArray();
+        }
+
+        long[] lengths =
+        [
+            CharY24Span.Length,
+            MemoryMarshal.AsBytes(CharC8Span).Length,
+            MemoryMarshal.AsBytes(SvdBasisTSpan).Length,
+            MemoryMarshal.AsBytes(ArSvdBasisTSpan).Length,
+            MemoryMarshal.AsBytes(CharProj.AsSpan()).Length,
+            MemoryMarshal.AsBytes(CharProjScale.AsSpan()).Length,
+            MemoryMarshal.AsBytes(CharProjScaledSpan).Length,
+            ArY24Span.Length,
+            MemoryMarshal.AsBytes(ArC8Span).Length,
+            MemoryMarshal.AsBytes(ArProj.AsSpan()).Length,
+            MemoryMarshal.AsBytes(ArProjScale.AsSpan()).Length,
+            MemoryMarshal.AsBytes(ArProjScaledSpan).Length,
+            MemoryMarshal.AsBytes(CharNameIdx.AsSpan()).Length,
+            MemoryMarshal.AsBytes(CharIds.AsSpan()).Length,
+            CharElemIdx.Length,
+            CharSkinIdx.Length,
+            isLowstarBytes.Length,
+            MemoryMarshal.AsBytes(CharGroupIds.AsSpan()).Length,
+            MemoryMarshal.AsBytes(CharFamilyIds.AsSpan()).Length,
+            MemoryMarshal.AsBytes(CharIdentityIds.AsSpan()).Length,
+            MemoryMarshal.AsBytes(GroupMemberOffsets.AsSpan()).Length,
+            MemoryMarshal.AsBytes(GroupMemberIndices.AsSpan()).Length,
+            MemoryMarshal.AsBytes(ColorcheckCharToPos.AsSpan()).Length,
+            ColorcheckMaskBits.Length,
+            MemoryMarshal.AsBytes(ColorcheckRefEnergy.AsSpan()).Length,
+            metaBlob.Length
+        ];
+
+        var offsets = new long[SectionCount];
+        long cursor = HeaderAndDirectorySize;
+        for (var i = 0; i < SectionCount; i++)
+        {
+            cursor = Align64(cursor);
+            offsets[i] = cursor;
+            cursor += lengths[i];
+        }
+        var totalBytes = cursor;
+
+        var tmpPath = fullPath + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                Span<byte> header = stackalloc byte[HeaderAndDirectorySize];
+                header.Clear();
+                FlatBinaryMagic.CopyTo(header[..8]);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(8, 4), FlatBinaryLayoutVersion);
+                BinaryPrimitives.WriteInt16LittleEndian(header.Slice(12, 2), FormatVersion);
+                BinaryPrimitives.WriteUInt16LittleEndian(header.Slice(14, 2), SectionCount);
+                BinaryPrimitives.WriteInt32LittleEndian(header.Slice(16, 4), CharCount);
+                BinaryPrimitives.WriteInt32LittleEndian(header.Slice(20, 4), ArCount);
+                BinaryPrimitives.WriteInt32LittleEndian(header.Slice(24, 4), CharSvdDim);
+                BinaryPrimitives.WriteInt32LittleEndian(header.Slice(28, 4), ArSvdDim);
+                BinaryPrimitives.WriteInt32LittleEndian(header.Slice(32, 4), BankByGroup.Count);
+                BinaryPrimitives.WriteInt64LittleEndian(header.Slice(36, 8), totalBytes);
+
+                for (var i = 0; i < SectionCount; i++)
+                {
+                    var entryPos = HeaderSizeBytes + i * 16;
+                    BinaryPrimitives.WriteInt64LittleEndian(header.Slice(entryPos, 8), offsets[i]);
+                    BinaryPrimitives.WriteInt64LittleEndian(header.Slice(entryPos + 8, 8), lengths[i]);
+                }
+
+                fs.Write(header);
+                long pos = HeaderAndDirectorySize;
+
+                void WriteAligned(int idx, ReadOnlySpan<byte> data)
+                {
+                    var gap = offsets[idx] - pos;
+                    if (gap > 0)
+                    {
+                        fs.Write(ZeroPad64, 0, (int)gap);
+                        pos += gap;
+                    }
+                    if (!data.IsEmpty)
+                        fs.Write(data);
+                    pos += data.Length;
+                }
+
+                WriteAligned(0, CharY24Span);
+                WriteAligned(1, MemoryMarshal.AsBytes(CharC8Span));
+                WriteAligned(2, MemoryMarshal.AsBytes(SvdBasisTSpan));
+                WriteAligned(3, MemoryMarshal.AsBytes(ArSvdBasisTSpan));
+                WriteAligned(4, MemoryMarshal.AsBytes(CharProj.AsSpan()));
+                WriteAligned(5, MemoryMarshal.AsBytes(CharProjScale.AsSpan()));
+                WriteAligned(6, MemoryMarshal.AsBytes(CharProjScaledSpan));
+                WriteAligned(7, ArY24Span);
+                WriteAligned(8, MemoryMarshal.AsBytes(ArC8Span));
+                WriteAligned(9, MemoryMarshal.AsBytes(ArProj.AsSpan()));
+                WriteAligned(10, MemoryMarshal.AsBytes(ArProjScale.AsSpan()));
+                WriteAligned(11, MemoryMarshal.AsBytes(ArProjScaledSpan));
+                WriteAligned(12, MemoryMarshal.AsBytes(CharNameIdx.AsSpan()));
+                WriteAligned(13, MemoryMarshal.AsBytes(CharIds.AsSpan()));
+                WriteAligned(14, CharElemIdx);
+                WriteAligned(15, CharSkinIdx);
+                WriteAligned(16, isLowstarBytes);
+                WriteAligned(17, MemoryMarshal.AsBytes(CharGroupIds.AsSpan()));
+                WriteAligned(18, MemoryMarshal.AsBytes(CharFamilyIds.AsSpan()));
+                WriteAligned(19, MemoryMarshal.AsBytes(CharIdentityIds.AsSpan()));
+                WriteAligned(20, MemoryMarshal.AsBytes(GroupMemberOffsets.AsSpan()));
+                WriteAligned(21, MemoryMarshal.AsBytes(GroupMemberIndices.AsSpan()));
+                WriteAligned(22, MemoryMarshal.AsBytes(ColorcheckCharToPos.AsSpan()));
+                WriteAligned(23, ColorcheckMaskBits);
+                WriteAligned(24, MemoryMarshal.AsBytes(ColorcheckRefEnergy.AsSpan()));
+                WriteAligned(25, metaBlob);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmpPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+    }
+
+    public static AvatarIndexV2 LoadFlatBinary(string hbinPath)
+    {
+        if (string.IsNullOrWhiteSpace(hbinPath))
+            throw new ArgumentException("Index path must be non-empty.", nameof(hbinPath));
+        if (!File.Exists(hbinPath))
+            throw new FileNotFoundException($"Avatar v2 flat binary index not found: {hbinPath}", hbinPath);
+
+        var fullPath = Path.GetFullPath(hbinPath);
+        FileStream? fs = null;
+        MemoryMappedFile? mmf = null;
+        MemoryMappedViewAccessor? accessor = null;
+        byte* mappedPtr = null;
+        var ptrAcquired = false;
+
+        try
+        {
+            fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var fileLen = fs.Length;
+            if (fileLen < HeaderAndDirectorySize)
+                throw new InvalidDataException($"Truncated flat binary header in '{fullPath}' ({fileLen} bytes).");
+
+            mmf = MemoryMappedFile.CreateFromFile(fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
+            fs = null; // owned by mmf
+            accessor = mmf.CreateViewAccessor(0, fileLen, MemoryMappedFileAccess.Read);
+            accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref mappedPtr);
+            ptrAcquired = true;
+
+            var head = new ReadOnlySpan<byte>(mappedPtr, HeaderAndDirectorySize);
+            if (!head[..8].SequenceEqual(FlatBinaryMagic))
+                throw new InvalidDataException($"Invalid flat binary magic in '{fullPath}'.");
+
+            var layoutVer = BinaryPrimitives.ReadUInt32LittleEndian(head.Slice(8, 4));
+            if (layoutVer != FlatBinaryLayoutVersion)
+                throw new InvalidDataException($"Unsupported flat binary layout version {layoutVer}.");
+
+            var formatVersion = BinaryPrimitives.ReadInt16LittleEndian(head.Slice(12, 2));
+            var secCount = BinaryPrimitives.ReadUInt16LittleEndian(head.Slice(14, 2));
+            if (secCount != SectionCount)
+                throw new InvalidDataException($"Unexpected flat binary section count {secCount} (expected {SectionCount}).");
+
+            var charCount = BinaryPrimitives.ReadInt32LittleEndian(head.Slice(16, 4));
+            var arCount = BinaryPrimitives.ReadInt32LittleEndian(head.Slice(20, 4));
+            var charSvdDim = BinaryPrimitives.ReadInt32LittleEndian(head.Slice(24, 4));
+            var arSvdDim = BinaryPrimitives.ReadInt32LittleEndian(head.Slice(28, 4));
+            var bankCount = BinaryPrimitives.ReadInt32LittleEndian(head.Slice(32, 4));
+            var totalBytes = BinaryPrimitives.ReadInt64LittleEndian(head.Slice(36, 8));
+
+            if (charCount < 0 || arCount < 0 || charSvdDim <= 0 || arSvdDim <= 0 || bankCount < 0)
+                throw new InvalidDataException("Invalid negative/zero dimension in flat binary header.");
+            if (totalBytes != fileLen)
+                throw new InvalidDataException($"Flat binary size mismatch: header={totalBytes}, file={fileLen}.");
+
+            var ranges = new (long Offset, long Length)[SectionCount];
+            long prevEnd = HeaderAndDirectorySize;
+            for (var i = 0; i < SectionCount; i++)
+            {
+                var entryPos = HeaderSizeBytes + i * 16;
+                var off = BinaryPrimitives.ReadInt64LittleEndian(head.Slice(entryPos, 8));
+                var len = BinaryPrimitives.ReadInt64LittleEndian(head.Slice(entryPos + 8, 8));
+                if (off < prevEnd || len < 0 || (off & 63) != 0 || off + len > fileLen)
+                    throw new InvalidDataException($"Invalid section {i} range [{off}, +{len}) in flat binary.");
+                ranges[i] = (off, len);
+                prevEnd = off + len;
+            }
+
+            void RequireBytes(int idx, long expected)
+            {
+                if (ranges[idx].Length != expected)
+                    throw new InvalidDataException($"Section {idx} length mismatch: expected {expected}, got {ranges[idx].Length}.");
+            }
+
+            RequireBytes(0, checked((long)charCount * Y24Dim));
+            RequireBytes(1, checked((long)charCount * C8Dim));
+            RequireBytes(2, checked((long)charSvdDim * FeatureDim * 4));
+            RequireBytes(3, checked((long)arSvdDim * FeatureDim * 4));
+            RequireBytes(4, checked((long)charCount * charSvdDim));
+            RequireBytes(5, checked((long)charCount * 4));
+            RequireBytes(6, checked((long)charCount * charSvdDim * 4));
+            RequireBytes(7, checked((long)arCount * Y24Dim));
+            RequireBytes(8, checked((long)arCount * C8Dim));
+            RequireBytes(9, checked((long)arCount * arSvdDim));
+            RequireBytes(10, checked((long)arCount * 4));
+            RequireBytes(11, checked((long)arCount * arSvdDim * 4));
+            RequireBytes(12, checked((long)charCount * 2));
+            RequireBytes(13, checked((long)charCount * 2));
+            RequireBytes(14, charCount);
+            RequireBytes(15, charCount);
+            RequireBytes(16, charCount);
+            RequireBytes(17, checked((long)charCount * 2));
+            RequireBytes(18, checked((long)charCount * 2));
+            RequireBytes(19, checked((long)charCount * 2));
+            RequireBytes(22, checked((long)charCount * 2));
+            if (ranges[20].Length % 4 != 0 || ranges[21].Length % 4 != 0 || ranges[23].Length % 32 != 0 || ranges[24].Length % 4 != 0)
+                throw new InvalidDataException("Unaligned variable-length section in flat binary.");
+
+            T[] CopySection<T>(int idx) where T : unmanaged
+            {
+                var byteLen = ranges[idx].Length;
+                if (byteLen == 0)
+                    return [];
+                var span = new ReadOnlySpan<T>(mappedPtr + ranges[idx].Offset, checked((int)(byteLen / sizeof(T))));
+                return span.ToArray();
+            }
+
+            var charProj = CopySection<sbyte>(4);
+            var charProjScale = CopySection<float>(5);
+            var arProj = CopySection<sbyte>(9);
+            var arProjScale = CopySection<float>(10);
+            var charNameIdx = CopySection<ushort>(12);
+            var charIds = CopySection<short>(13);
+            var charElemIdx = CopySection<byte>(14);
+            var charSkinIdx = CopySection<byte>(15);
+            var isLowstarBytes = new ReadOnlySpan<byte>(mappedPtr + ranges[16].Offset, charCount);
+            var charIsLowstar = new bool[charCount];
+            for (var i = 0; i < charCount; i++)
+                charIsLowstar[i] = isLowstarBytes[i] != 0;
+            var charGroupIds = CopySection<short>(17);
+            var charFamilyIds = CopySection<short>(18);
+            var charIdentityIds = CopySection<short>(19);
+            var groupMemberOffsets = CopySection<int>(20);
+            var groupMemberIndices = CopySection<int>(21);
+            var ccCharToPos = CopySection<short>(22);
+            var ccMaskBits = CopySection<byte>(23);
+            var ccRefEnergy = CopySection<float>(24);
+
+            string[] charNameVocab, charElemVocab, charSkinVocab, charTemplates, groupKeys, familyKeys, arKeys, arTemplates;
+            var bankByGroup = new Dictionary<int, AvatarChromaBank>(bankCount);
+            var metaSpan = new ReadOnlySpan<byte>(mappedPtr + ranges[25].Offset, checked((int)ranges[25].Length));
+            var metaOff = 0;
+            charNameVocab = ReadStringArray(metaSpan, ref metaOff);
+            charElemVocab = ReadStringArray(metaSpan, ref metaOff);
+            charSkinVocab = ReadStringArray(metaSpan, ref metaOff);
+            charTemplates = ReadStringArray(metaSpan, ref metaOff);
+            groupKeys = ReadStringArray(metaSpan, ref metaOff);
+            familyKeys = ReadStringArray(metaSpan, ref metaOff);
+            arKeys = ReadStringArray(metaSpan, ref metaOff);
+            arTemplates = ReadStringArray(metaSpan, ref metaOff);
+            var actualBankCount = ReadInt32(metaSpan, ref metaOff);
+            if (actualBankCount < 0 || actualBankCount != bankCount)
+                throw new InvalidDataException($"Chroma bank count mismatch: {actualBankCount} vs {bankCount}.");
+
+            for (var b = 0; b < actualBankCount; b++)
+            {
+                var gid = ReadInt32(metaSpan, ref metaOff);
+                var nPts = ReadInt32(metaSpan, ref metaOff);
+                if (nPts < 0 || nPts > 256)
+                    throw new InvalidDataException($"Invalid chroma bank point count {nPts}.");
+                var ys = ReadExactBytes(metaSpan, ref metaOff, nPts);
+                var xs = ReadExactBytes(metaSpan, ref metaOff, nPts);
+                var mCount = ReadInt32(metaSpan, ref metaOff);
+                if (mCount < 0)
+                    throw new InvalidDataException($"Invalid chroma bank member count {mCount}.");
+                var mIndices = ReadExactUnmanaged<int>(metaSpan, ref metaOff, mCount);
+                var protoLen = ReadInt32(metaSpan, ref metaOff);
+                if (protoLen < checked(mCount * nPts * 2))
+                    throw new InvalidDataException($"Invalid chroma bank proto length {protoLen}.");
+                var protos = ReadExactUnmanaged<sbyte>(metaSpan, ref metaOff, protoLen);
+                bankByGroup[gid] = new AvatarChromaBank(ys, xs, mIndices, protos);
+            }
+
+            if (charTemplates.Length != charCount || arKeys.Length != arCount || arTemplates.Length != arCount)
+                throw new InvalidDataException("Metadata string table length mismatch in flat binary.");
+            for (var i = 0; i < charCount; i++)
+            {
+                if (charNameIdx[i] >= charNameVocab.Length || charElemIdx[i] >= charElemVocab.Length || charSkinIdx[i] >= charSkinVocab.Length)
+                    throw new InvalidDataException($"Vocab index out of range at char {i} in flat binary.");
+            }
+
+            var result = new AvatarIndexV2(
+                sourcePath: fullPath,
+                formatVersion: formatVersion,
+                charCount: charCount,
+                arCount: arCount,
+                charSvdDim: charSvdDim,
+                arSvdDim: arSvdDim,
+                mmf: mmf,
+                accessor: accessor,
+                mappedPtr: mappedPtr,
+                mappedLength: fileLen,
+                charY24Range: ranges[0],
+                charC8Range: ranges[1],
+                svdBasisTRange: ranges[2],
+                arSvdBasisTRange: ranges[3],
+                charProjScaledRange: ranges[6],
+                arY24Range: ranges[7],
+                arC8Range: ranges[8],
+                arProjScaledRange: ranges[11],
+                charProj: charProj,
+                charProjScale: charProjScale,
+                arProj: arProj,
+                arProjScale: arProjScale,
+                charNameVocab: charNameVocab,
+                charNameIdx: charNameIdx,
+                charIds: charIds,
+                charElemVocab: charElemVocab,
+                charElemIdx: charElemIdx,
+                charSkinVocab: charSkinVocab,
+                charSkinIdx: charSkinIdx,
+                charIsLowstar: charIsLowstar,
+                charTemplates: charTemplates,
+                charGroupIds: charGroupIds,
+                charFamilyIds: charFamilyIds,
+                charIdentityIds: charIdentityIds,
+                groupMemberOffsets: groupMemberOffsets,
+                groupMemberIndices: groupMemberIndices,
+                groupKeys: groupKeys,
+                familyKeys: familyKeys,
+                bankByGroup: bankByGroup,
+                colorcheckCharToPos: ccCharToPos,
+                colorcheckMaskBits: ccMaskBits,
+                colorcheckRefEnergy: ccRefEnergy,
+                arKeys: arKeys,
+                arTemplates: arTemplates);
+
+            // Ownership transferred to AvatarIndexV2
+            mmf = null;
+            accessor = null;
+            ptrAcquired = false;
+            return result;
+        }
+        finally
+        {
+            if (ptrAcquired && accessor is not null)
+            {
+                try { accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
+            }
+            accessor?.Dispose();
+            mmf?.Dispose();
+            fs?.Dispose();
+        }
+    }
+
+    private static long Align64(long value) => (value + 63L) & ~63L;
+
+    private static void WriteSpan(BinaryWriter bw, ReadOnlySpan<byte> data)
+    {
+        if (data.Length > 0)
+            bw.Write(data);
+    }
+
+    private static void WriteStringArray(BinaryWriter bw, string[] values)
+    {
+        bw.Write(values.Length);
+        foreach (var s in values)
+        {
+            var bytes = Encoding.UTF8.GetBytes(s ?? "");
+            bw.Write(bytes.Length);
+            bw.Write(bytes);
+        }
+    }
+
+    private static int ReadInt32(ReadOnlySpan<byte> src, ref int offset)
+    {
+        if (offset < 0 || offset + 4 > src.Length)
+            throw new InvalidDataException("Truncated metadata section in flat binary.");
+        var val = BinaryPrimitives.ReadInt32LittleEndian(src.Slice(offset, 4));
+        offset += 4;
+        return val;
+    }
+
+    private static byte[] ReadExactBytes(ReadOnlySpan<byte> src, ref int offset, int count)
+    {
+        if (count < 0 || offset < 0 || offset + count > src.Length)
+            throw new InvalidDataException("Truncated byte array in flat binary metadata.");
+        var dst = src.Slice(offset, count).ToArray();
+        offset += count;
+        return dst;
+    }
+
+    private static T[] ReadExactUnmanaged<T>(ReadOnlySpan<byte> src, ref int offset, int count) where T : unmanaged
+    {
+        var byteLen = checked(count * sizeof(T));
+        if (count < 0 || offset < 0 || offset + byteLen > src.Length)
+            throw new InvalidDataException("Truncated typed array in flat binary metadata.");
+        var dst = new T[count];
+        if (byteLen > 0)
+            src.Slice(offset, byteLen).CopyTo(MemoryMarshal.AsBytes(dst.AsSpan()));
+        offset += byteLen;
+        return dst;
+    }
+
+    private static string[] ReadStringArray(ReadOnlySpan<byte> src, ref int offset)
+    {
+        var count = ReadInt32(src, ref offset);
+        if (count < 0 || count > 1_000_000)
+            throw new InvalidDataException($"Invalid string table count {count} in flat binary metadata.");
+        var dst = new string[count];
+        for (var i = 0; i < count; i++)
+        {
+            var byteLen = ReadInt32(src, ref offset);
+            if (byteLen < 0 || offset + byteLen > src.Length)
+                throw new InvalidDataException("Truncated string in flat binary metadata.");
+            dst[i] = byteLen == 0 ? "" : Encoding.UTF8.GetString(src.Slice(offset, byteLen));
+            offset += byteLen;
+        }
+        return dst;
+    }
+
+    private static AvatarIndexV2 LoadNpz(string npzPath)
+    {
 
         var arrays = new Dictionary<string, NpyArray>(StringComparer.Ordinal);
         using (var fs = new FileStream(npzPath, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -592,14 +1262,74 @@ public sealed partial class AvatarIndexV2
         byte[] RawBytes,
         int DataOffset);
 
-    [GeneratedRegex(@"'descr'\s*:\s*'([^']+)'")]
-    private static partial Regex DescrRegex();
+    private static bool TryExtractHeaderSingleQuotedValue(ReadOnlySpan<char> header, ReadOnlySpan<char> key, out string value)
+    {
+        value = "";
+        var keyPos = header.IndexOf(key, StringComparison.Ordinal);
+        if (keyPos < 0)
+            return false;
+        var rest = header[(keyPos + key.Length)..].TrimStart();
+        if (rest.IsEmpty || rest[0] != ':')
+            return false;
+        rest = rest[1..].TrimStart();
+        if (rest.IsEmpty || rest[0] != '\'')
+            return false;
+        rest = rest[1..];
+        var endQuote = rest.IndexOf('\'');
+        if (endQuote <= 0)
+            return false;
+        value = rest[..endQuote].ToString();
+        return true;
+    }
 
-    [GeneratedRegex(@"'fortran_order'\s*:\s*(True|False)")]
-    private static partial Regex FortranOrderRegex();
+    private static bool TryExtractHeaderBoolValue(ReadOnlySpan<char> header, ReadOnlySpan<char> key, out bool value)
+    {
+        value = false;
+        var keyPos = header.IndexOf(key, StringComparison.Ordinal);
+        if (keyPos < 0)
+            return false;
+        var rest = header[(keyPos + key.Length)..].TrimStart();
+        if (rest.IsEmpty || rest[0] != ':')
+            return false;
+        rest = rest[1..].TrimStart();
+        if (rest.StartsWith("True", StringComparison.Ordinal))
+        {
+            if (rest.Length == 4 || (!char.IsLetterOrDigit(rest[4]) && rest[4] != '_'))
+            {
+                value = true;
+                return true;
+            }
+        }
+        else if (rest.StartsWith("False", StringComparison.Ordinal))
+        {
+            if (rest.Length == 5 || (!char.IsLetterOrDigit(rest[5]) && rest[5] != '_'))
+            {
+                value = false;
+                return true;
+            }
+        }
+        return false;
+    }
 
-    [GeneratedRegex(@"'shape'\s*:\s*\(([^)]*)\)")]
-    private static partial Regex ShapeRegex();
+    private static bool TryExtractHeaderTupleValue(ReadOnlySpan<char> header, ReadOnlySpan<char> key, out string value)
+    {
+        value = "";
+        var keyPos = header.IndexOf(key, StringComparison.Ordinal);
+        if (keyPos < 0)
+            return false;
+        var rest = header[(keyPos + key.Length)..].TrimStart();
+        if (rest.IsEmpty || rest[0] != ':')
+            return false;
+        rest = rest[1..].TrimStart();
+        if (rest.IsEmpty || rest[0] != '(')
+            return false;
+        rest = rest[1..];
+        var closeParen = rest.IndexOf(')');
+        if (closeParen < 0)
+            return false;
+        value = rest[..closeParen].ToString();
+        return true;
+    }
 
     public static NpyArray ParseNpy(byte[] raw, string entryName)
     {
@@ -640,19 +1370,17 @@ public sealed partial class AvatarIndexV2
             throw new InvalidDataException($"Truncated NPY header payload in '{entryName}'.");
 
         var header = headerEncoding.GetString(raw, headerStart, headerLen).Trim();
-        var descrMatch = DescrRegex().Match(header);
-        var fortranMatch = FortranOrderRegex().Match(header);
-        var shapeMatch = ShapeRegex().Match(header);
-        if (!descrMatch.Success || !fortranMatch.Success || !shapeMatch.Success)
+        if (!TryExtractHeaderSingleQuotedValue(header, "'descr'", out var descr) ||
+            !TryExtractHeaderBoolValue(header, "'fortran_order'", out var fortranOrder) ||
+            !TryExtractHeaderTupleValue(header, "'shape'", out var shapeRaw))
+        {
             throw new InvalidDataException($"Malformed NPY header dictionary in '{entryName}': {header}");
-
-        var descr = descrMatch.Groups[1].Value;
-        var fortranOrder = string.Equals(fortranMatch.Groups[1].Value, "True", StringComparison.Ordinal);
+        }
 
         if (descr.Contains('O', StringComparison.Ordinal))
             throw new InvalidDataException($"Object arrays (pickle) are disallowed in '{entryName}'.");
 
-        var shapeText = shapeMatch.Groups[1].Value.Trim();
+        var shapeText = shapeRaw.Trim();
         int[] shape;
         if (string.IsNullOrEmpty(shapeText))
         {

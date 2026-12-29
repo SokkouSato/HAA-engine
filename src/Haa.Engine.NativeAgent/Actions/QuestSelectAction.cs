@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.NativeAgent.Actions;
@@ -10,7 +9,7 @@ namespace Haa.Engine.NativeAgent.Actions;
 /// Handles bracket/variant alias expansion, smart scroll-to-top, folder expand & difficulty matching,
 /// row AP cost extraction, session AP seeding, and consume_ap budget.v1 pre/post entry guards.
 /// </summary>
-public sealed partial class QuestSelectAction : IMaaCustomAction
+public sealed class QuestSelectAction : IMaaCustomAction
 {
     public const string HandlerName = "QuestSelect";
     public string Name => HandlerName;
@@ -29,8 +28,22 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         ("无", "無")
     ];
 
-    [GeneratedRegex(@"^[nN]\s*(\d+)$")]
-    private static partial Regex NumericDifficultyShorthandRegex();
+    private static bool TryParseNumericDifficultyShorthand(ReadOnlySpan<char> s, out string digits)
+    {
+        digits = "";
+        if (s.Length < 2 || s[0] is not ('n' or 'N'))
+            return false;
+        var rest = s[1..].TrimStart();
+        if (rest.IsEmpty)
+            return false;
+        foreach (var ch in rest)
+        {
+            if (!char.IsAsciiDigit(ch))
+                return false;
+        }
+        digits = rest.ToString();
+        return true;
+    }
 
     private readonly NativeSessionStore _sessions;
     private readonly AtomicStateStore _stateStore;
@@ -134,10 +147,8 @@ public sealed partial class QuestSelectAction : IMaaCustomAction
         if (rawDiffInputs.Count == 1)
         {
             var single = rawDiffInputs[0].Trim();
-            var mNum = NumericDifficultyShorthandRegex().Match(single);
-            if (mNum.Success)
+            if (TryParseNumericDifficultyShorthand(single, out var n))
             {
-                var n = mNum.Groups[1].Value;
                 rawDiffInputs = [$"（{n}）", $"({n})", single];
             }
             else if (single is "初" or "中" or "上")

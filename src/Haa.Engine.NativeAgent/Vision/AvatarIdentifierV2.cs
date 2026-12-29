@@ -183,7 +183,7 @@ public static class AvatarIdentifierV2
             var qCenter = feats.AsSpan(4 * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
 
             // Stage 1A: Compact SVD coarse scan across full bank -> Top-64 pool
-            ComputeCoarseSvdScores(index.CharProjScaled, index.SvdBasisT, nTotal, index.CharSvdDim, qCenter, approx);
+            ComputeCoarseSvdScores(index.CharProjScaledSpan, index.SvdBasisTSpan, nTotal, index.CharSvdDim, qCenter, approx);
             if (excludedMask is not null)
             {
                 var limit = Math.Min(nTotal, excludedMask.Length);
@@ -245,8 +245,8 @@ public static class AvatarIdentifierV2
                     var globalIdx = poolIdx[loc];
                     var dst = poolVecs.AsSpan(loc * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
                     DecodeY24C8Row(
-                        index.CharY24.AsSpan(globalIdx * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
-                        index.CharC8.AsSpan(globalIdx * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                        index.CharY24Span.Slice(globalIdx * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                        index.CharC8Span.Slice(globalIdx * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
                         masked: true,
                         dst);
                     exactPool[loc] = DotSimd(dst, qCenter);
@@ -368,8 +368,8 @@ public static class AvatarIdentifierV2
                             else
                             {
                                 DecodeY24C8Row(
-                                    index.CharY24.AsSpan(globalI * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
-                                    index.CharC8.AsSpan(globalI * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                                    index.CharY24Span.Slice(globalI * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                                    index.CharC8Span.Slice(globalI * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
                                     masked: true,
                                     dst);
                             }
@@ -684,7 +684,7 @@ public static class AvatarIdentifierV2
             Extract11VariantsRegion(frame, rx, ry, rw, rh, bgrOrder, masked: false, feats);
             var qCenter = feats.AsSpan(4 * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
 
-            ComputeCoarseSvdScores(index.ArProjScaled, index.ArSvdBasisT, nAr, index.ArSvdDim, qCenter, approx);
+            ComputeCoarseSvdScores(index.ArProjScaledSpan, index.ArSvdBasisTSpan, nAr, index.ArSvdDim, qCenter, approx);
             if (excludedMask is not null)
             {
                 var limit = Math.Min(nAr, excludedMask.Length);
@@ -710,8 +710,8 @@ public static class AvatarIdentifierV2
                     var gi = poolIdx[loc];
                     var dst = poolVecs.AsSpan(loc * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim);
                     DecodeY24C8Row(
-                        index.ArY24.AsSpan(gi * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
-                        index.ArC8.AsSpan(gi * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                        index.ArY24Span.Slice(gi * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                        index.ArC8Span.Slice(gi * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
                         masked: false,
                         dst);
                     exactCenter[loc] = DotSimd(dst, qCenter);
@@ -852,8 +852,8 @@ public static class AvatarIdentifierV2
         foreach (var idx in matching)
         {
             DecodeY24C8Row(
-                index.CharY24.AsSpan(idx * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
-                index.CharC8.AsSpan(idx * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                index.CharY24Span.Slice(idx * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                index.CharC8Span.Slice(idx * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
                 masked: true,
                 rowVec);
             var score = DotSimd(rowVec, q);
@@ -864,7 +864,7 @@ public static class AvatarIdentifierV2
         var approx = ArrayPool<float>.Shared.Rent(index.CharCount);
         try
         {
-            ComputeCoarseSvdScores(index.CharProjScaled, index.SvdBasisT, index.CharCount, index.CharSvdDim, q, approx);
+            ComputeCoarseSvdScores(index.CharProjScaledSpan, index.SvdBasisTSpan, index.CharCount, index.CharSvdDim, q, approx);
             var kPool = Math.Min(64, index.CharCount);
             Span<int> poolIdx = stackalloc int[64];
             var poolCount = SelectTopKValid(approx.AsSpan(0, index.CharCount), kPool, -2.0f, poolIdx);
@@ -874,8 +874,8 @@ public static class AvatarIdentifierV2
             {
                 var idx = poolIdx[i];
                 DecodeY24C8Row(
-                    index.CharY24.AsSpan(idx * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
-                    index.CharC8.AsSpan(idx * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                    index.CharY24Span.Slice(idx * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                    index.CharC8Span.Slice(idx * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
                     masked: true,
                     rowVec);
                 var score = DotSimd(rowVec, q);
@@ -1144,8 +1144,8 @@ public static class AvatarIdentifierV2
     }
 
     private static void ComputeCoarseSvdScores(
-        float[] projScaled,
-        float[] svdBasisT,
+        ReadOnlySpan<float> projScaled,
+        ReadOnlySpan<float> svdBasisT,
         int rowCount,
         int svdDim,
         ReadOnlySpan<float> qVec,
@@ -1158,11 +1158,10 @@ public static class AvatarIdentifierV2
         try
         {
             for (var k = 0; k < svdDim; k++)
-                qProj[k] = DotSimd(qVec, svdBasisT.AsSpan(k * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim));
+                qProj[k] = DotSimd(qVec, svdBasisT.Slice(k * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim));
 
-            var projSpan = projScaled.AsSpan();
             for (var r = 0; r < rowCount; r++)
-                outScores[r] = DotSimd(projSpan.Slice(r * svdDim, svdDim), qProj);
+                outScores[r] = DotSimd(projScaled.Slice(r * svdDim, svdDim), qProj);
         }
         finally
         {

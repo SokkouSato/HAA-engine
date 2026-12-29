@@ -38,6 +38,7 @@
     <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
     <IlcScanReflection>false</IlcScanReflection>
     <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
+    <IlcTrimMetadata>true</IlcTrimMetadata>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <StackTraceSupport>false</StackTraceSupport>
     <UseSystemZlib Condition="$(RuntimeIdentifier.StartsWith('linux-'))">true</UseSystemZlib>
@@ -49,6 +50,7 @@
     <IlcArg Include="--codegenopt:JitCloneLoopsSizeLimit=0" />
     <IlcArg Include="--codegenopt:JitLoopInversionSizeLimit=0" />
     <LinkerArg Include="-Wl,--as-needed" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
+    <LinkerArg Include="-Wl,--gc-sections" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
     <LinkerArg Include="-Wl,-O2" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
   </ItemGroup>
   <ItemGroup>

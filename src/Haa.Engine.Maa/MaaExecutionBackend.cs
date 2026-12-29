@@ -1762,8 +1762,34 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
             }
 
             try { handle.ForceStopCts.Dispose(); } catch { }
+            PruneOldMaaLogDirectories(Path.Combine(context.WorkspaceRoot, "data", "execution", "maa-logs"), maxRetainedDirs: 20);
 
             Emit("maa.teardown", "teardown", "TEARDOWN_COMPLETE", "Released MaaFramework native handles and agent resources.");
+        }
+    }
+
+    internal static void PruneOldMaaLogDirectories(string logsRoot, int maxRetainedDirs = 20)
+    {
+        if (maxRetainedDirs < 0 || string.IsNullOrWhiteSpace(logsRoot) || !Directory.Exists(logsRoot))
+            return;
+
+        try
+        {
+            var dirs = new DirectoryInfo(logsRoot)
+                .GetDirectories()
+                .OrderByDescending(d => d.LastWriteTimeUtc)
+                .ThenByDescending(d => d.Name, StringComparer.Ordinal)
+                .Skip(maxRetainedDirs)
+                .ToList();
+
+            foreach (var dir in dirs)
+            {
+                try { dir.Delete(recursive: true); } catch { }
+            }
+        }
+        catch
+        {
+            // Best-effort log pruning.
         }
     }
 

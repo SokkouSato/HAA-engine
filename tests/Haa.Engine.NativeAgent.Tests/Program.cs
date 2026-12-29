@@ -252,7 +252,8 @@ public static class Program
             ("RuntimeHardening: NativeAgentCatalog lazy TinyOcrBridge disposal via EngineRuntime and dry-run zero-instantiation", TestLazyTinyOcrDisposalAndDryRunDiagnosticsAsync),
             ("NativeAssetLocator: external --assets resolution across all 5 categories, local overrides, and haa doctor warn/ok diagnostics", TestNativeAssetLocatorAndExternalAssetsDoctorAsync),
             ("Diagnostics: native_agent.tiny_ocr reports ok/warn/info across Windows, missing files, eager-load, and non-Windows", TestTinyOcrDiagnosticCheckAsync),
-            ("Wave3B: negated structured & custom character filters in SupportRuleEngine and SelectSupportAction", Wave3ActionTests.TestNegatedCharacterFiltersEndToEndAsync)
+            ("Wave3B: negated structured & custom character filters in SupportRuleEngine and SelectSupportAction", Wave3ActionTests.TestNegatedCharacterFiltersEndToEndAsync),
+            ("Wave2B: AvatarIndexV2 flat binary (.hbin) zero-LOH MemoryMappedFile round-trip, parity, and disposal", VisionAndRecognizerTests.TestAvatarIndexV2FlatBinaryMmapRoundTripAsync)
         };
 
         var passed = 0;

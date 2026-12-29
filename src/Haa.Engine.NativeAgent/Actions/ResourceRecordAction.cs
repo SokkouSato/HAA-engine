@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.NativeAgent.Actions;
@@ -10,7 +9,7 @@ namespace Haa.Engine.NativeAgent.Actions;
 /// Attempts single-batch direct haa_ocr_tiny.dll read across homepage ROIs (Stone, RF, Coin, AP),
 /// falls back seamlessly to pipeline OCR RecognitionDetail results, and persists atomically to data/state.json.
 /// </summary>
-public sealed partial class ResourceRecordAction : IMaaCustomAction
+public sealed class ResourceRecordAction : IMaaCustomAction
 {
     public const string HandlerName = "ResourceRecord";
     public const int HomepageBatchWidth = 160;
@@ -24,14 +23,67 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
         ("AP", new MaaRect(320, 626, 76, 30))
     ];
 
-    [GeneratedRegex(@"^\d+$")]
-    private static partial Regex PureIntRegex();
+    private static bool IsAllAsciiDigits(ReadOnlySpan<char> s)
+    {
+        if (s.IsEmpty) return false;
+        foreach (var ch in s)
+        {
+            if (!char.IsAsciiDigit(ch)) return false;
+        }
+        return true;
+    }
 
-    [GeneratedRegex(@"^(\d+)\s*/\s*(\d+)$")]
-    private static partial Regex ApPairRegex();
+    private static bool TryParseApPair(ReadOnlySpan<char> s, out int value, out int upper)
+    {
+        value = 0;
+        upper = 0;
+        var slash = s.IndexOf('/');
+        if (slash <= 0 || slash >= s.Length - 1)
+            return false;
+        var left = s[..slash].Trim();
+        var right = s[(slash + 1)..].Trim();
+        return IsAllAsciiDigits(left) && IsAllAsciiDigits(right) &&
+               int.TryParse(left, out value) && int.TryParse(right, out upper);
+    }
 
-    [GeneratedRegex(@"\d+")]
-    private static partial Regex AnyDigitsRegex();
+    private static bool TryExtractFirstUint(ReadOnlySpan<char> s, out int value)
+    {
+        value = 0;
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (!char.IsAsciiDigit(s[i])) continue;
+            var start = i;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+            return int.TryParse(s[start..i], out value);
+        }
+        return false;
+    }
+
+    private static bool TryExtractFirstTwoUints(ReadOnlySpan<char> s, out int first, out int second)
+    {
+        first = 0;
+        second = 0;
+        var foundFirst = false;
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (!char.IsAsciiDigit(s[i])) continue;
+            var start = i;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+            if (!int.TryParse(s[start..i], out var v))
+                return false;
+            if (!foundFirst)
+            {
+                first = v;
+                foundFirst = true;
+            }
+            else
+            {
+                second = v;
+                return true;
+            }
+        }
+        return false;
+    }
 
     public string Name => HandlerName;
 
@@ -118,43 +170,34 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
                             dpVal = filtered.Count;
                         break;
                     case "AP":
-                        if (filtered.Count > 0)
+                        if (filtered.Count > 0 && TryExtractFirstTwoUints(filtered[0].Text ?? "", out var v, out var u))
                         {
-                            var matches = AnyDigitsRegex().Matches(filtered[0].Text ?? "");
-                            if (matches.Count >= 2 &&
-                                int.TryParse(matches[0].Value, out var v) &&
-                                int.TryParse(matches[1].Value, out var u))
-                            {
-                                apVal = v;
-                                apUpper = u;
-                            }
+                            apVal = v;
+                            apUpper = u;
                         }
                         break;
                     case "Stone":
                         if (filtered.Count > 0)
                         {
                             var cleaned = (filtered[0].Text ?? "").Replace(",", "").Trim();
-                            var m = AnyDigitsRegex().Match(cleaned);
-                            if (m.Success && int.TryParse(m.Value, out var v))
-                                stone = v;
+                            if (TryExtractFirstUint(cleaned, out var sv))
+                                stone = sv;
                         }
                         break;
                     case "RF":
                         if (filtered.Count > 0)
                         {
                             var cleaned = (filtered[0].Text ?? "").Replace(",", "").Trim();
-                            var m = AnyDigitsRegex().Match(cleaned);
-                            if (m.Success && int.TryParse(m.Value, out var v))
-                                rf = v;
+                            if (TryExtractFirstUint(cleaned, out var rv))
+                                rf = rv;
                         }
                         break;
                     case "Coin":
                         if (filtered.Count > 0)
                         {
                             var cleaned = (filtered[0].Text ?? "").Replace(",", "").Trim();
-                            var m = AnyDigitsRegex().Match(cleaned);
-                            if (m.Success && int.TryParse(m.Value, out var v))
-                                coin = v;
+                            if (TryExtractFirstUint(cleaned, out var cv))
+                                coin = cv;
                         }
                         break;
                 }
@@ -223,17 +266,13 @@ public sealed partial class ResourceRecordAction : IMaaCustomAction
             var field = HomepageTinyRois[i].Field;
             if (field == "AP")
             {
-                var m = ApPairRegex().Match(cleaned);
-                if (m.Success &&
-                    int.TryParse(m.Groups[1].Value, out var v) &&
-                    int.TryParse(m.Groups[2].Value, out var u) &&
-                    u > 0)
+                if (TryParseApPair(cleaned, out var v, out var u) && u > 0)
                 {
                     apVal = v;
                     apUpper = u;
                 }
             }
-            else if (PureIntRegex().IsMatch(cleaned) && int.TryParse(cleaned, out var num))
+            else if (IsAllAsciiDigits(cleaned) && int.TryParse(cleaned, out var num))
             {
                 switch (field)
                 {

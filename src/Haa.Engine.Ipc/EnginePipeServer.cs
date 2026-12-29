@@ -181,7 +181,7 @@ public sealed class EnginePipeServer : IAsyncDisposable
 
                 "run.cancel" => await HandleRunCancelAsync(req.Params, ct).ConfigureAwait(false),
 
-                "events.read" => HandleEventsRead(req.Params),
+                "events.read" => await HandleEventsReadAsync(req.Params, ct).ConfigureAwait(false),
 
                 "inventory.import" => HandleInventoryImport(req.Params),
 
@@ -263,12 +263,12 @@ public sealed class EnginePipeServer : IAsyncDisposable
         return ToNode(res, EngineJsonContext.Default.RunCancelResult);
     }
 
-    private JsonNode HandleEventsRead(JsonElement? p)
+    private async Task<JsonNode> HandleEventsReadAsync(JsonElement? p, CancellationToken ct)
     {
         var req = p.HasValue && p.Value.ValueKind == JsonValueKind.Object
             ? p.Value.Deserialize(EngineJsonContext.Default.EventsReadRequest) ?? new EventsReadRequest()
             : new EventsReadRequest();
-        var res = _runtime.Coordinator.ReadEvents(req);
+        var res = await _runtime.Coordinator.ReadEventsAsync(req, ct).ConfigureAwait(false);
         return ToNode(res, EngineJsonContext.Default.EventsReadResult);
     }
 

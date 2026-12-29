@@ -9,5 +9,6 @@ IpcTests.Register(runner);
 McpServerTests.Register(runner);
 MaaAdapterTests.Register(runner);
 DiagnosticsTests.Register(runner);
+Phase1HardeningTests.Register(runner);
 
 return await runner.RunAsync();

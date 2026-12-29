@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Text.RegularExpressions;
 using Haa.Engine.Abstractions;
 
 namespace Haa.Engine.Maa;
@@ -22,7 +21,7 @@ public sealed record ParsedAdbDeviceLine(
 /// Enforces strict command timeouts and blocks account/auth/transfer/login screens
 /// using both reason checks and live focused window/activity inspection.
 /// </summary>
-public sealed partial class AdbDeviceProvider : IDeviceProvider
+public sealed class AdbDeviceProvider : IDeviceProvider
 {
     private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -347,7 +346,7 @@ public sealed partial class AdbDeviceProvider : IDeviceProvider
                 continue;
             }
 
-            var parts = WhitespaceRegex().Split(line);
+            var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length < 2)
                 continue;
 
@@ -383,10 +382,9 @@ public sealed partial class AdbDeviceProvider : IDeviceProvider
         string? physical = null;
         foreach (var line in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
-            var m = WmSizeRegex().Match(line);
-            if (!m.Success)
+            if (!TryExtractWxH(line, out var w, out var h))
                 continue;
-            var size = $"{m.Groups[1].Value}x{m.Groups[2].Value}";
+            var size = $"{w}x{h}";
             if (line.Contains("Override", StringComparison.OrdinalIgnoreCase))
                 return size;
             physical ??= size;
@@ -410,9 +408,9 @@ public sealed partial class AdbDeviceProvider : IDeviceProvider
                 continue;
             }
 
-            var m = ComponentRegex().Match(line);
-            if (m.Success)
-                return m.Groups[1].Value;
+            var comp = ExtractComponentToken(line);
+            if (comp is not null)
+                return comp;
 
             if (line.Contains("Window{", StringComparison.Ordinal))
             {
@@ -481,12 +479,54 @@ public sealed partial class AdbDeviceProvider : IDeviceProvider
             ImageBase64: null,
             CapturedAtUtc: now);
 
-    [GeneratedRegex(@"\s+")]
-    private static partial Regex WhitespaceRegex();
+    private static bool TryExtractWxH(ReadOnlySpan<char> line, out string width, out string height)
+    {
+        width = "";
+        height = "";
+        for (var i = 0; i < line.Length; i++)
+        {
+            if (!char.IsAsciiDigit(line[i]))
+                continue;
+            var wStart = i;
+            while (i < line.Length && char.IsAsciiDigit(line[i])) i++;
+            var wEnd = i;
+            var j = i;
+            while (j < line.Length && char.IsWhiteSpace(line[j])) j++;
+            if (j >= line.Length || line[j] is not ('x' or 'X'))
+                continue;
+            j++;
+            while (j < line.Length && char.IsWhiteSpace(line[j])) j++;
+            if (j >= line.Length || !char.IsAsciiDigit(line[j]))
+                continue;
+            var hStart = j;
+            while (j < line.Length && char.IsAsciiDigit(line[j])) j++;
+            width = line[wStart..wEnd].ToString();
+            height = line[hStart..j].ToString();
+            return true;
+        }
+        return false;
+    }
 
-    [GeneratedRegex(@"(\d+)\s*x\s*(\d+)", RegexOptions.IgnoreCase)]
-    private static partial Regex WmSizeRegex();
+    private static string? ExtractComponentToken(ReadOnlySpan<char> line)
+    {
+        static bool IsLeftChar(char c) => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-';
+        static bool IsRightChar(char c) => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '$' or '-';
 
-    [GeneratedRegex(@"([A-Za-z0-9._-]+/[A-Za-z0-9._$-]+)")]
-    private static partial Regex ComponentRegex();
+        var search = 0;
+        while (search < line.Length)
+        {
+            var slash = line[search..].IndexOf('/');
+            if (slash < 0)
+                break;
+            slash += search;
+            var left = slash;
+            while (left > 0 && IsLeftChar(line[left - 1])) left--;
+            var right = slash + 1;
+            while (right < line.Length && IsRightChar(line[right])) right++;
+            if (left < slash && right > slash + 1)
+                return line[left..right].ToString();
+            search = slash + 1;
+        }
+        return null;
+    }
 }

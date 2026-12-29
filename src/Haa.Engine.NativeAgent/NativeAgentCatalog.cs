@@ -64,7 +64,8 @@ public sealed class NativeHandlerRegistrationContext
         AvatarIndexV2? avatarIndex = null,
         string? avatarIndexPath = null,
         TraverseMetadataCatalog? traverseMetadata = null,
-        string? assetsDirectory = null)
+        string? assetsDirectory = null,
+        Action<AvatarIndexV2?>? onAvatarIndexLoaded = null)
     {
         ArgumentNullException.ThrowIfNull(tinyOcrFactory);
         WorkspaceRoot = workspaceRoot;
@@ -83,7 +84,9 @@ public sealed class NativeHandlerRegistrationContext
             : new Lazy<AvatarIndexV2?>(() =>
             {
                 var resolved = AssetLocator.ResolveAvatarIndexPath(avatarIndexPath);
-                return resolved is not null ? AvatarIndexV2.TryLoad(resolved, out _) : null;
+                var loaded = resolved is not null ? AvatarIndexV2.TryLoad(resolved, out _) : null;
+                onAvatarIndexLoaded?.Invoke(loaded);
+                return loaded;
             });
 
         _lazyTraverseMetadata = traverseMetadata is not null
@@ -321,6 +324,7 @@ public sealed class NativeAgentCatalog
                 return created;
             };
 
+        AvatarIndexV2? ownedAvatarIndex = null;
         var ctx = new NativeHandlerRegistrationContext(
             workspaceRoot: workspaceRoot,
             sessionStore: sessionStore,
@@ -331,7 +335,15 @@ public sealed class NativeAgentCatalog
             log: opts.Log,
             avatarIndex: opts.AvatarIndex,
             avatarIndexPath: opts.AvatarIndexPath,
-            assetsDirectory: opts.AssetsDirectory);
+            assetsDirectory: opts.AssetsDirectory,
+            onAvatarIndexLoaded: idx =>
+            {
+                if (opts.AvatarIndex is null && idx is not null && ReferenceEquals(ownedAvatarIndex, null))
+                {
+                    ownedAvatarIndex = idx;
+                    try { registry.RegisterOwnedResource(idx); } catch { try { idx.Dispose(); } catch { } }
+                }
+            });
 
         var count = 0;
         foreach (var name in selected)
@@ -665,14 +677,15 @@ public sealed class NativeAgentCatalog
         DiagnosticCheck tinyOcrCheck;
         if (eagerLoadEnabled)
         {
-            AvatarIndexV2? loadedAvatarIndex = null;
             string? avatarLoadError = null;
+            using var loadedAvatarIndex = avatarIndexPath is not null
+                ? AvatarIndexV2.TryLoad(avatarIndexPath, out avatarLoadError)
+                : null;
             if (avatarIndexPath is not null)
             {
-                loadedAvatarIndex = AvatarIndexV2.TryLoad(avatarIndexPath, out avatarLoadError);
                 if (loadedAvatarIndex is not null)
                 {
-                    avatarStatus = $"loaded ({avatarIndexPath}; chars={loadedAvatarIndex.CharCount}, ar={loadedAvatarIndex.ArCount})";
+                    avatarStatus = $"loaded ({avatarIndexPath}; chars={loadedAvatarIndex.CharCount}, ar={loadedAvatarIndex.ArCount}, mmap={loadedAvatarIndex.IsMemoryMapped})";
                 }
                 else
                 {

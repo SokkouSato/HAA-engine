@@ -36,17 +36,20 @@ public sealed class McpServer
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _inflight = new(StringComparer.Ordinal);
     private readonly Func<string, CancellationToken, Task>? _beforeToolHook;
+    private readonly bool _compactSchemas;
 
     public McpServer(
         CliEngineClient engine,
         PermissionPolicy permissions,
         TextWriter? logWriter = null,
-        Func<string, CancellationToken, Task>? beforeToolHook = null)
+        Func<string, CancellationToken, Task>? beforeToolHook = null,
+        bool compactSchemas = false)
     {
         _engine = engine;
         _permissions = permissions;
         _log = logWriter ?? Console.Error;
         _beforeToolHook = beforeToolHook;
+        _compactSchemas = compactSchemas;
     }
 
     public static string NegotiateProtocolVersion(string? requestedVersion)
@@ -165,7 +168,7 @@ public sealed class McpServer
             {
                 "initialize" => HandleInitialize(idNode, paramsObj),
                 "ping" => BuildResultResponse(idNode, new JsonObject()),
-                "tools/list" => BuildResultResponse(idNode, BuildToolsListResult()),
+                "tools/list" => BuildResultResponse(idNode, BuildToolsListResult(_compactSchemas)),
                 "tools/call" => await HandleToolsCallAsync(idNode, paramsObj, reqCts.Token).ConfigureAwait(false),
                 _ => BuildErrorResponse(idNode, -32601, $"Method not found: '{method}'.")
             };
@@ -419,11 +422,14 @@ public sealed class McpServer
         int limit = 100;
         if (args["limit"] is JsonValue lv && lv.TryGetValue<int>(out var parsedLimit))
             limit = parsedLimit;
+        int waitTimeoutMs = 0;
+        if (args["waitTimeoutMs"] is JsonValue wv && wv.TryGetValue<int>(out var parsedWait))
+            waitTimeoutMs = Math.Clamp(parsedWait, 0, 30_000);
         var intentId = args["intentId"]?.GetValueKind() == JsonValueKind.String
             ? args["intentId"]!.GetValue<string>()
             : null;
 
-        var res = await _engine.ReadEventsAsync(new EventsReadRequest(afterSeq, limit, intentId), ct).ConfigureAwait(false);
+        var res = await _engine.ReadEventsAsync(new EventsReadRequest(afterSeq, limit, intentId, waitTimeoutMs), ct).ConfigureAwait(false);
         var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.EventsReadResult)!.AsObject();
         node["ok"] = true;
         return BuildResultResponse(idNode, BuildToolResult(false, node));
@@ -473,12 +479,12 @@ public sealed class McpServer
         return BuildResultResponse(idNode, BuildToolResult(false, node));
     }
 
-    private static JsonObject BuildToolsListResult()
+    private static JsonObject BuildToolsListResult(bool compactSchemas = false)
     {
         var tools = new JsonArray(
             BuildToolDef(
                 name: "haa_catalog_describe",
-                description: "Describe tasks, options, and capabilities directly from interface.json and task_capabilities.json.",
+                description: compactSchemas ? "List tasks/options from interface.json." : "Describe tasks, options, and capabilities directly from interface.json and task_capabilities.json.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
@@ -487,47 +493,47 @@ public sealed class McpServer
                         ["languageCode"] = new JsonObject
                         {
                             ["type"] = "string",
-                            ["description"] = "Locale code such as zh_cn, en_us, ja_jp, or zh_tw."
+                            ["description"] = compactSchemas ? "zh_cn|en_us|ja_jp|zh_tw" : "Locale code such as zh_cn, en_us, ja_jp, or zh_tw."
                         }
                     },
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok", "tasks", "options"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok", "tasks", "options"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_state_snapshot",
-                description: "Read current engine state, freshness-checked app resources, recent runs, and inventory summary.",
+                description: compactSchemas ? "Read AP, runs, and inventory summary." : "Read current engine state, freshness-checked app resources, recent runs, and inventory summary.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
                     ["properties"] = new JsonObject(),
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok", "installHash", "appState"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok", "installHash", "appState"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_device_discover",
-                description: "Discover online devices without exposing arbitrary shell execution.",
+                description: compactSchemas ? "List online ADB/emulator devices." : "Discover online devices without exposing arbitrary shell execution.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
                     ["properties"] = new JsonObject(),
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok", "devices"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok", "devices"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_device_capture_screen",
-                description: "Capture a single frame from an online device. Requires --allow-screen and blocks account/auth screens.",
+                description: compactSchemas ? "Capture frame (--allow-screen; blocks auth)." : "Capture a single frame from an online device. Requires --allow-screen and blocks account/auth screens.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
@@ -539,35 +545,37 @@ public sealed class McpServer
                     ["required"] = new JsonArray(JsonValue.Create("deviceId")),
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_run_preview",
-                description: "Strictly compile a RunDraft into an immutable CompiledCommitment with SHA-256 contentDigest.",
+                description: compactSchemas ? "Compile RunDraft to digest commitment." : "Strictly compile a RunDraft into an immutable CompiledCommitment with SHA-256 contentDigest.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
                     ["properties"] = new JsonObject
                     {
-                        ["draft"] = new JsonObject
-                        {
-                            ["type"] = "object",
-                            ["description"] = "RunDraft containing tasks, budget, optional policy, deviceId, playerSpaceId, and languageCode."
-                        }
+                        ["draft"] = compactSchemas
+                            ? new JsonObject { ["type"] = "object" }
+                            : new JsonObject
+                            {
+                                ["type"] = "object",
+                                ["description"] = "RunDraft containing tasks, budget, optional policy, deviceId, playerSpaceId, and languageCode."
+                            }
                     },
                     ["additionalProperties"] = true
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_run_submit",
-                description: "Submit an idempotent run by previewDigest. Requires --allow-run.",
+                description: compactSchemas ? "Submit previewDigest (--allow-run)." : "Submit an idempotent run by previewDigest. Requires --allow-run.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
@@ -580,14 +588,14 @@ public sealed class McpServer
                     ["required"] = new JsonArray(JsonValue.Create("previewDigest"), JsonValue.Create("idempotencyKey")),
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok"),
                 readOnly: false,
                 destructive: true,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_run_cancel",
-                description: "Cancel a pending or active run (force=false graceful, force=true force stop). Requires --allow-run.",
+                description: compactSchemas ? "Cancel run (--allow-run)." : "Cancel a pending or active run (force=false graceful, force=true force stop). Requires --allow-run.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
@@ -599,14 +607,14 @@ public sealed class McpServer
                     ["required"] = new JsonArray(JsonValue.Create("intentId")),
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok"),
                 readOnly: false,
                 destructive: true,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_events_read",
-                description: "Read monotonic execution events and terminal receipt after a cursor sequence number.",
+                description: compactSchemas ? "Read/long-poll execution events." : "Read monotonic execution events and terminal receipt after a cursor sequence number (supports waitTimeoutMs long-polling).",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
@@ -614,39 +622,42 @@ public sealed class McpServer
                     {
                         ["afterSeq"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0 },
                         ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 1000 },
-                        ["intentId"] = new JsonObject { ["type"] = "string" }
+                        ["intentId"] = new JsonObject { ["type"] = "string" },
+                        ["waitTimeoutMs"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 30000 }
                     },
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok", "events", "nextAfterSeq"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok", "events", "nextAfterSeq"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_inventory_import",
-                description: "Import and merge a haa.inventory.v1 snapshot with eventId deduplication and monotonic timestamp protection. Requires --allow-config-write.",
+                description: compactSchemas ? "Import haa.inventory.v1 (--allow-config-write)." : "Import and merge a haa.inventory.v1 snapshot with eventId deduplication and monotonic timestamp protection. Requires --allow-config-write.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
                     ["properties"] = new JsonObject
                     {
-                        ["snapshot"] = new JsonObject
-                        {
-                            ["type"] = "object",
-                            ["description"] = "haa.inventory.v1 JSON object."
-                        }
+                        ["snapshot"] = compactSchemas
+                            ? new JsonObject { ["type"] = "object" }
+                            : new JsonObject
+                            {
+                                ["type"] = "object",
+                                ["description"] = "haa.inventory.v1 JSON object."
+                            }
                     },
                     ["additionalProperties"] = true
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok"),
                 readOnly: false,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_inventory_query",
-                description: "Query stored haa.inventory.v1 resources, items, characters, and AR cards with fine-grained filters (read-only).",
+                description: compactSchemas ? "Query haa.inventory.v1 items/cards." : "Query stored haa.inventory.v1 resources, items, characters, and AR cards with fine-grained filters (read-only).",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
@@ -667,28 +678,28 @@ public sealed class McpServer
                     },
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok", "totalSpacesMatched", "spaces", "truncated"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok", "totalSpacesMatched", "spaces", "truncated"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_diagnose_inspect",
-                description: "Inspect read-only engine diagnostics: install identity, catalog load, state freshness, inventory, ledger health, and optional MaaFramework/ADB readiness.",
+                description: compactSchemas ? "Inspect engine/MAA/asset diagnostics." : "Inspect read-only engine diagnostics: install identity, catalog load, state freshness, inventory, ledger health, and optional MaaFramework/ADB readiness.",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
                     ["properties"] = new JsonObject(),
                     ["additionalProperties"] = false
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok", "overallStatus", "installHash", "pipeName", "checks"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok", "overallStatus", "installHash", "pipeName", "checks"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true),
 
             BuildToolDef(
                 name: "haa_plan_ap",
-                description: "Compute deterministic AP regeneration bounds, optimal 1D knapsack stage runs, potion budget, material gaps, and ready-to-preview suggestedDraft (read-only).",
+                description: compactSchemas ? "Compute AP plan and suggestedDraft." : "Compute deterministic AP regeneration bounds, optimal 1D knapsack stage runs, potion budget, material gaps, and ready-to-preview suggestedDraft (read-only).",
                 inputSchema: new JsonObject
                 {
                     ["type"] = "object",
@@ -714,7 +725,7 @@ public sealed class McpServer
                     },
                     ["additionalProperties"] = true
                 },
-                outputSchema: BuildGenericObjectOutputSchema("ok", "estimatedApMin", "estimatedApMax", "runs", "totalSpentAp", "expectedRemainingAp", "potionsUsed", "materialGaps", "warnings"),
+                outputSchema: compactSchemas ? null : BuildGenericObjectOutputSchema("ok", "estimatedApMin", "estimatedApMax", "runs", "totalSpentAp", "expectedRemainingAp", "potionsUsed", "materialGaps", "warnings"),
                 readOnly: true,
                 destructive: false,
                 idempotent: true)
@@ -748,25 +759,29 @@ public sealed class McpServer
         string name,
         string description,
         JsonObject inputSchema,
-        JsonObject outputSchema,
+        JsonObject? outputSchema,
         bool readOnly,
         bool destructive,
         bool idempotent)
     {
-        return new JsonObject
+        var def = new JsonObject
         {
             ["name"] = name,
             ["description"] = description,
-            ["inputSchema"] = inputSchema,
-            ["outputSchema"] = outputSchema,
-            ["annotations"] = new JsonObject
+            ["inputSchema"] = inputSchema
+        };
+        if (outputSchema is not null)
+        {
+            def["outputSchema"] = outputSchema;
+            def["annotations"] = new JsonObject
             {
                 ["readOnlyHint"] = readOnly,
                 ["destructiveHint"] = destructive,
                 ["idempotentHint"] = idempotent,
                 ["openWorldHint"] = false
-            }
-        };
+            };
+        }
+        return def;
     }
 
     private static JsonObject BuildToolResult(bool isError, JsonObject structured)
