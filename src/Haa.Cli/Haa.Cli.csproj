@@ -13,6 +13,7 @@
     <InvariantTimeZone>true</InvariantTimeZone>
     <PredefinedCulturesOnly>true</PredefinedCulturesOnly>
     <OptimizationPreference>Size</OptimizationPreference>
+    <UseSizeOptimizedLinq>true</UseSizeOptimizedLinq>
     <EventSourceSupport>false</EventSourceSupport>
     <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
     <MetricsSupport>false</MetricsSupport>
@@ -44,6 +45,7 @@
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <StackTraceSupport>false</StackTraceSupport>
     <UseSystemZlib Condition="$(RuntimeIdentifier.StartsWith('linux-'))">true</UseSystemZlib>
+    <UseLld Condition="'$(UseLld)' == '' and $(RuntimeIdentifier.StartsWith('linux-')) and (Exists('/usr/bin/ld.lld') or Exists('/usr/local/bin/ld.lld'))">true</UseLld>
   </PropertyGroup>
   <ItemGroup Condition="'$(PublishAot)' == 'true'">
     <IlcArg Include="--noinlinetls" />
@@ -51,6 +53,8 @@
     <IlcArg Include="--codegenopt:JitInlineMethodsWithEH=0" />
     <IlcArg Include="--codegenopt:JitCloneLoopsSizeLimit=0" />
     <IlcArg Include="--codegenopt:JitLoopInversionSizeLimit=0" />
+    <LinkerArg Include="-fuse-ld=lld" Condition="'$(UseLld)' == 'true'" />
+    <LinkerArg Include="-Wl,--icf=all" Condition="'$(UseLld)' == 'true'" />
     <LinkerArg Include="-Wl,--as-needed" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
     <LinkerArg Include="-Wl,--gc-sections" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
     <LinkerArg Include="-Wl,-O2" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
@@ -64,6 +68,6 @@
     <ProjectReference Include="..\Haa.Engine.Planner\Haa.Engine.Planner.csproj" />
   </ItemGroup>
   <Target Name="StripLinuxSymtab" AfterTargets="Publish" Condition="'$(PublishAot)' == 'true' and $(RuntimeIdentifier.StartsWith('linux-'))">
-    <Exec Command="strip --strip-unneeded &quot;$(PublishDir)$(TargetName)&quot;" />
+    <Exec Command="strip --strip-all &quot;$(PublishDir)$(TargetName)&quot;" />
   </Target>
 </Project>
