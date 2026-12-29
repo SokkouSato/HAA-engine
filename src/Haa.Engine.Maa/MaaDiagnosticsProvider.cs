@@ -25,12 +25,19 @@ public static class MaaDiagnosticsProvider
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
-        return BuildChecksFromProbe(probe);
+        var agentBinaryDir = MaaExecutionBackend.ResolveAgentBinaryDirectory(
+            workspaceRoot,
+            probe.RuntimeDirectory,
+            options?.AgentBinaryDirectory);
+
+        return BuildChecksFromProbe(probe, agentBinaryDir);
     }
 
-    public static IReadOnlyList<DiagnosticCheck> BuildChecksFromProbe(MaaRuntimeProbeResult probe)
+    public static IReadOnlyList<DiagnosticCheck> BuildChecksFromProbe(
+        MaaRuntimeProbeResult probe,
+        string? agentBinaryDirectory = null)
     {
-        var checks = new List<DiagnosticCheck>(3);
+        var checks = new List<DiagnosticCheck>(4);
 
         // 1. MaaFramework native DLL & MaaVersion()
         if (!probe.Found)
@@ -114,6 +121,17 @@ public static class MaaDiagnosticsProvider
                 Message: "No online ADB devices detected.",
                 Detail: probe.AdbError));
         }
+
+        // 4. MaaAgentBinary directory readiness (informational; optional for ADB/agent)
+        var hasAgentBinary = !string.IsNullOrWhiteSpace(agentBinaryDirectory) && Directory.Exists(agentBinaryDirectory);
+        checks.Add(new DiagnosticCheck(
+            Id: "maa.agent_binary",
+            Category: "maa",
+            Status: hasAgentBinary ? "ok" : "info",
+            Message: hasAgentBinary
+                ? $"MaaAgentBinary directory ready: {agentBinaryDirectory}"
+                : "MaaAgentBinary directory not found (optional).",
+            Detail: hasAgentBinary ? agentBinaryDirectory : null));
 
         return checks;
     }

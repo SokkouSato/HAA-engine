@@ -14,13 +14,48 @@ public sealed class CatalogLoader
     public const int SupportedCapabilitySchemaVersion = 1;
     public static readonly string TaskCapabilitiesRelativePath = Path.Combine("data", "task_capabilities.json");
 
-    private readonly ConcurrentDictionary<string, CatalogDocument> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> ForbiddenOverrideKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "pre_run_script",
+        "post_run_script",
+        "child_exec",
+        "auth_key",
+        "authkey",
+        "shell",
+        "command",
+        "preRunScript",
+        "postRunScript",
+        "childExec"
+    };
 
-    public CatalogDocument Load(string assetsDirectory, string languageCode = "zh_cn", bool bypassCache = false)
+    private readonly ConcurrentDictionary<string, CatalogDocument> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string? _defaultWorkspaceRoot;
+
+    public CatalogLoader()
+        : this(null)
+    {
+    }
+
+    public CatalogLoader(string? defaultWorkspaceRoot)
+    {
+        _defaultWorkspaceRoot = string.IsNullOrWhiteSpace(defaultWorkspaceRoot)
+            ? null
+            : Path.GetFullPath(defaultWorkspaceRoot);
+    }
+
+    public CatalogDocument Load(
+        string assetsDirectory,
+        string languageCode = "zh_cn",
+        bool bypassCache = false,
+        string? workspaceRoot = null)
     {
         var fullAssets = Path.GetFullPath(assetsDirectory);
         var lang = string.IsNullOrWhiteSpace(languageCode) ? "zh_cn" : languageCode.Trim().ToLowerInvariant();
-        var cacheKey = $"{fullAssets}|{lang}";
+        var effectiveWorkspaceRoot = string.IsNullOrWhiteSpace(workspaceRoot)
+            ? _defaultWorkspaceRoot
+            : Path.GetFullPath(workspaceRoot);
+        var overrideFiles = ResolveOverridePatchFiles(effectiveWorkspaceRoot, out var overrideStamp);
+        var cacheKey = $"{fullAssets}|{lang}|{effectiveWorkspaceRoot ?? ""}|{overrideStamp}";
 
         if (!bypassCache && _cache.TryGetValue(cacheKey, out var cached))
             return cached;
@@ -31,6 +66,11 @@ public sealed class CatalogLoader
 
         var root = JsonNode.Parse(File.ReadAllText(interfacePath))?.AsObject()
             ?? throw new InvalidDataException($"Invalid JSON object in '{interfacePath}'.");
+
+        foreach (var overridePath in overrideFiles)
+        {
+            ApplyOverridePatch(root, overridePath);
+        }
 
         var languages = ParseStringDictionary(root["languages"] as JsonObject);
         var i18n = LoadLocalizationMap(fullAssets, languages, lang);
@@ -467,5 +507,334 @@ public sealed class CatalogLoader
                 list.Add(s);
         }
         return list;
+    }
+
+    private static IReadOnlyList<string> ResolveOverridePatchFiles(string? workspaceRoot, out string cacheStamp)
+    {
+        cacheStamp = "";
+        if (string.IsNullOrWhiteSpace(workspaceRoot))
+            return [];
+
+        var fullWorkspace = Path.GetFullPath(workspaceRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var overridesDir = Path.Combine(fullWorkspace, "overrides");
+        if (!Directory.Exists(overridesDir))
+            return [];
+
+        ValidateContainedOverridePath(fullWorkspace, overridesDir, isDirectory: true);
+
+        var files = Directory.GetFiles(overridesDir, "*.patch.json", SearchOption.TopDirectoryOnly)
+            .OrderBy(Path.GetFileName, StringComparer.Ordinal)
+            .ToList();
+
+        if (files.Count == 0)
+            return [];
+
+        var stampParts = new List<string>(files.Count);
+        foreach (var file in files)
+        {
+            ValidateContainedOverridePath(overridesDir, file, isDirectory: false);
+            var info = new FileInfo(file);
+            stampParts.Add($"{info.Name}:{info.LastWriteTimeUtc.Ticks}:{info.Length}");
+        }
+
+        cacheStamp = string.Join(";", stampParts);
+        return files;
+    }
+
+    private static void ValidateContainedOverridePath(string baseDir, string candidatePath, bool isDirectory)
+    {
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        var normalizedBase = Path.GetFullPath(baseDir)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var prefix = normalizedBase + Path.DirectorySeparatorChar;
+        var fullCandidate = Path.GetFullPath(candidatePath)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        if (!fullCandidate.StartsWith(prefix, comparison))
+            throw new InvalidDataException($"Unsafe override path escape: '{candidatePath}'.");
+
+        try
+        {
+            FileSystemInfo? target = isDirectory
+                ? Directory.ResolveLinkTarget(fullCandidate, returnFinalTarget: true)
+                : File.ResolveLinkTarget(fullCandidate, returnFinalTarget: true);
+            if (target is not null)
+            {
+                var resolvedTarget = Path.GetFullPath(target.FullName)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!resolvedTarget.StartsWith(prefix, comparison))
+                    throw new InvalidDataException($"Unsafe override symlink escape: '{candidatePath}' -> '{resolvedTarget}'.");
+            }
+        }
+        catch (InvalidDataException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidDataException($"Failed to validate override path '{candidatePath}': {ex.Message}", ex);
+        }
+    }
+
+    private static void ApplyOverridePatch(JsonObject interfaceRoot, string patchPath)
+    {
+        JsonNode? parsed;
+        try
+        {
+            parsed = JsonNode.Parse(File.ReadAllText(patchPath));
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"Invalid JSON in override patch '{patchPath}': {ex.Message}", ex);
+        }
+
+        if (parsed is not JsonObject patchRoot)
+            throw new InvalidDataException($"Override patch '{patchPath}' root must be a JSON object.");
+
+        EnsureNoForbiddenKeys(patchRoot, patchPath);
+
+        foreach (var (topKey, _) in patchRoot)
+        {
+            if (!string.Equals(topKey, "option", StringComparison.Ordinal))
+                throw new InvalidDataException($"Override patch '{patchPath}' contains unsupported top-level key '{topKey}'.");
+        }
+
+        if (!patchRoot.TryGetPropertyValue("option", out var optionSection) || optionSection is null)
+            return;
+
+        if (optionSection is not JsonObject optionPatches)
+            throw new InvalidDataException($"Override patch '{patchPath}' property 'option' must be a JSON object.");
+
+        var targetOptions = interfaceRoot["option"] as JsonObject;
+
+        foreach (var (optName, optPatchNode) in optionPatches)
+        {
+            if (string.IsNullOrWhiteSpace(optName) || IsUnsafePathValue(optName))
+                throw new InvalidDataException($"Override patch '{patchPath}' contains invalid option name '{optName}'.");
+
+            if (optPatchNode is not JsonObject optPatchObj)
+                throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}' must be a JSON object.");
+
+            string? newDefaultCase = null;
+            var casePatches = new List<(string CaseName, JsonObject PipelineOverride)>();
+
+            foreach (var (propKey, propVal) in optPatchObj)
+            {
+                if (string.Equals(propKey, "default_case", StringComparison.Ordinal))
+                {
+                    if (propVal is not JsonValue dv || !dv.TryGetValue<string>(out var dcStr) || string.IsNullOrWhiteSpace(dcStr))
+                        throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.default_case' must be a non-empty string.");
+                    if (IsUnsafePathValue(dcStr))
+                        throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.default_case' contains unsafe path value '{dcStr}'.");
+                    newDefaultCase = dcStr;
+                }
+                else if (string.Equals(propKey, "cases", StringComparison.Ordinal))
+                {
+                    ParseCasePatches(propVal, optName, patchPath, casePatches);
+                }
+                else
+                {
+                    throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}' contains unsupported key '{propKey}'.");
+                }
+            }
+
+            if (targetOptions is null || targetOptions[optName] is not JsonObject targetOptObj)
+                continue;
+
+            if (newDefaultCase is not null)
+                targetOptObj["default_case"] = newDefaultCase;
+
+            if (casePatches.Count > 0 && targetOptObj["cases"] is JsonArray targetCasesArr)
+            {
+                foreach (var (caseName, pipelinePatch) in casePatches)
+                {
+                    var targetCase = targetCasesArr
+                        .OfType<JsonObject>()
+                        .FirstOrDefault(c =>
+                            c["name"] is JsonValue nv &&
+                            nv.TryGetValue<string>(out var existingName) &&
+                            string.Equals(existingName, caseName, StringComparison.Ordinal));
+
+                    if (targetCase is null)
+                        continue;
+
+                    if (targetCase["pipeline_override"] is not JsonObject targetPipeline)
+                    {
+                        targetPipeline = new JsonObject();
+                        targetCase["pipeline_override"] = targetPipeline;
+                    }
+
+                    StrictOptionCompiler.DeepMerge(targetPipeline, pipelinePatch);
+                }
+            }
+        }
+    }
+
+    private static void ParseCasePatches(
+        JsonNode? casesNode,
+        string optName,
+        string patchPath,
+        List<(string CaseName, JsonObject PipelineOverride)> output)
+    {
+        if (casesNode is null)
+            return;
+
+        if (casesNode is JsonObject casesObj)
+        {
+            foreach (var (caseName, caseNode) in casesObj)
+            {
+                if (string.IsNullOrWhiteSpace(caseName) || IsUnsafePathValue(caseName))
+                    throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}' contains invalid case name '{caseName}'.");
+
+                if (caseNode is not JsonObject caseObj)
+                    throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases.{caseName}' must be a JSON object.");
+
+                JsonObject? pipelineOverride = null;
+                foreach (var (k, v) in caseObj)
+                {
+                    if (string.Equals(k, "name", StringComparison.Ordinal))
+                    {
+                        if (v is not JsonValue nv || !nv.TryGetValue<string>(out var declaredName) || !string.Equals(declaredName, caseName, StringComparison.Ordinal))
+                            throw new InvalidDataException($"Override patch '{patchPath}' case '{caseName}' has mismatched 'name'.");
+                    }
+                    else if (string.Equals(k, "pipeline_override", StringComparison.Ordinal))
+                    {
+                        if (v is not JsonObject po)
+                            throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases.{caseName}.pipeline_override' must be a JSON object.");
+                        ValidatePipelineOverrideSafety(po, patchPath);
+                        pipelineOverride = po;
+                    }
+                    else
+                    {
+                        throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases.{caseName}' contains unsupported key '{k}'.");
+                    }
+                }
+
+                if (pipelineOverride is not null)
+                    output.Add((caseName, pipelineOverride));
+            }
+            return;
+        }
+
+        if (casesNode is JsonArray casesArr)
+        {
+            foreach (var item in casesArr)
+            {
+                if (item is not JsonObject caseObj)
+                    throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases' array entries must be JSON objects.");
+
+                if (caseObj["name"] is not JsonValue nv || !nv.TryGetValue<string>(out var caseName) || string.IsNullOrWhiteSpace(caseName))
+                    throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases' array entry requires a non-empty string 'name'.");
+
+                if (IsUnsafePathValue(caseName))
+                    throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}' contains invalid case name '{caseName}'.");
+
+                JsonObject? pipelineOverride = null;
+                foreach (var (k, v) in caseObj)
+                {
+                    if (string.Equals(k, "name", StringComparison.Ordinal))
+                        continue;
+
+                    if (string.Equals(k, "pipeline_override", StringComparison.Ordinal))
+                    {
+                        if (v is not JsonObject po)
+                            throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases[{caseName}].pipeline_override' must be a JSON object.");
+                        ValidatePipelineOverrideSafety(po, patchPath);
+                        pipelineOverride = po;
+                    }
+                    else
+                    {
+                        throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases[{caseName}]' contains unsupported key '{k}'.");
+                    }
+                }
+
+                if (pipelineOverride is not null)
+                    output.Add((caseName, pipelineOverride));
+            }
+            return;
+        }
+
+        throw new InvalidDataException($"Override patch '{patchPath}' option '{optName}.cases' must be a JSON object or array.");
+    }
+
+    private static void EnsureNoForbiddenKeys(JsonNode? node, string patchPath)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (var (key, value) in obj)
+            {
+                if (ForbiddenOverrideKeys.Contains(key))
+                    throw new InvalidDataException($"Override patch '{patchPath}' contains forbidden key '{key}'.");
+
+                EnsureNoForbiddenKeys(value, patchPath);
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                EnsureNoForbiddenKeys(item, patchPath);
+            }
+        }
+    }
+
+    private static void ValidatePipelineOverrideSafety(JsonNode? node, string patchPath)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (var (key, value) in obj)
+            {
+                if (string.Equals(key, "path", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(key, "template", StringComparison.OrdinalIgnoreCase))
+                {
+                    ValidateSafePathNode(value, key, patchPath);
+                }
+                else
+                {
+                    ValidatePipelineOverrideSafety(value, patchPath);
+                }
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                ValidatePipelineOverrideSafety(item, patchPath);
+            }
+        }
+    }
+
+    private static void ValidateSafePathNode(JsonNode? node, string key, string patchPath)
+    {
+        if (node is JsonValue jv && jv.TryGetValue<string>(out var s))
+        {
+            if (IsUnsafePathValue(s))
+                throw new InvalidDataException($"Override patch '{patchPath}' contains unsafe path value '{s}' in '{key}'.");
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                if (item is JsonValue ij && ij.TryGetValue<string>(out var itemStr) && IsUnsafePathValue(itemStr))
+                    throw new InvalidDataException($"Override patch '{patchPath}' contains unsafe path value '{itemStr}' in '{key}'.");
+            }
+        }
+    }
+
+    private static bool IsUnsafePathValue(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return false;
+
+        var norm = trimmed.Replace('\\', '/');
+        if (norm.StartsWith('/') || norm.Contains(':') || Path.IsPathRooted(trimmed) || Path.IsPathRooted(norm))
+            return true;
+
+        return norm.Split('/').Any(seg => seg == "..");
     }
 }

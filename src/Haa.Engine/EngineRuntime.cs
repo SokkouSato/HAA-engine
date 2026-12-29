@@ -38,7 +38,7 @@ public sealed class EngineRuntime : IAsyncDisposable
             : Path.GetFullPath(assetsDirectory);
 
         InstallHash = PathHashing.ComputeInstallPathHash(RootDirectory);
-        CatalogLoader = new CatalogLoader();
+        CatalogLoader = new CatalogLoader(RootDirectory);
         PreviewService = new RunPreviewService(CatalogLoader, AssetsDirectory);
         Ledger = new ExecutionLedger(RootDirectory);
         Coordinator = new RunCoordinator(RootDirectory, PreviewService, Ledger, backend);
@@ -65,7 +65,7 @@ public sealed class EngineRuntime : IAsyncDisposable
 
     public CatalogDescribeResult DescribeCatalog(string languageCode = "zh_cn")
     {
-        var doc = CatalogLoader.Load(AssetsDirectory, languageCode);
+        var doc = CatalogLoader.Load(AssetsDirectory, languageCode, workspaceRoot: RootDirectory);
         return CatalogLoader.Describe(doc);
     }
 

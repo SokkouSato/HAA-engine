@@ -1467,6 +1467,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
         IMaaNativeSession? session = null;
         NativeMaaSessionAdapter? nativeSession = null;
         IAgentChildProcess? agentProc = null;
+        var maaLogsRoot = Path.Combine(context.WorkspaceRoot, "data", "execution", "maa-logs");
+        var logDir = Path.Combine(maaLogsRoot, intentId);
 
         Action<MaaNativeCallbackException>? onRegistryCallbackException = null;
         Action<MaaNativeCallbackException>? onSessionCallbackException = null;
@@ -1523,7 +1525,6 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                 Emit("maa.task_event", "running", "MAA_EVENT", $"{nativeEvt.Message}: {nativeEvt.DetailsJson}");
             };
 
-            var logDir = Path.Combine(context.WorkspaceRoot, "data", "execution", "maa-logs", intentId);
             Directory.CreateDirectory(logDir);
             session.ConfigureGlobal(logDir);
 
@@ -1762,9 +1763,64 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
             }
 
             try { handle.ForceStopCts.Dispose(); } catch { }
-            PruneOldMaaLogDirectories(Path.Combine(context.WorkspaceRoot, "data", "execution", "maa-logs"), maxRetainedDirs: 20);
+            PruneLogDirectory(logDir);
+            PruneOldMaaLogDirectories(maaLogsRoot, maxRetainedDirs: 20);
 
             Emit("maa.teardown", "teardown", "TEARDOWN_COMPLETE", "Released MaaFramework native handles and agent resources.");
+        }
+    }
+
+    public static int PruneLogDirectory(
+        string logDirectory,
+        int maxFiles = 24,
+        long maxTotalBytes = 32L * 1024 * 1024)
+    {
+        if (maxFiles < 0 || maxTotalBytes < 0 || string.IsNullOrWhiteSpace(logDirectory) || !Directory.Exists(logDirectory))
+            return 0;
+
+        try
+        {
+            var files = new DirectoryInfo(logDirectory)
+                .GetFiles("*", SearchOption.AllDirectories)
+                .Where(f => !string.Equals(f.Extension, ".lock", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(f => f.LastWriteTimeUtc)
+                .ThenBy(f => f.FullName, StringComparer.Ordinal)
+                .ToList();
+
+            var remainingCount = files.Count;
+            long remainingBytes = 0;
+            foreach (var f in files)
+            {
+                try { remainingBytes += f.Length; } catch { }
+            }
+
+            var deleted = 0;
+            foreach (var file in files)
+            {
+                if (remainingCount <= maxFiles && remainingBytes <= maxTotalBytes)
+                    break;
+
+                long len = 0;
+                try { len = file.Length; } catch { }
+
+                try
+                {
+                    file.Delete();
+                    deleted++;
+                    remainingCount--;
+                    remainingBytes = Math.Max(0, remainingBytes - len);
+                }
+                catch
+                {
+                    // Best-effort pruning: skip files held open externally.
+                }
+            }
+
+            return deleted;
+        }
+        catch
+        {
+            return 0;
         }
     }
 
