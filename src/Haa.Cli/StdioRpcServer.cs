@@ -143,7 +143,9 @@ public sealed class StdioRpcServer
                     await _engine.InspectDiagnosticsAsync(ct).ConfigureAwait(false),
                     EngineJsonContext.Default.DiagnosticReport),
                 "catalog.describe" => JsonSerializer.SerializeToNode(
-                    await _engine.DescribeCatalogAsync(GetString(paramsObj, "languageCode") ?? "zh_cn", ct).ConfigureAwait(false),
+                    CatalogSubsetFilter.FilterByTask(
+                        await _engine.DescribeCatalogAsync(GetString(paramsObj, "languageCode") ?? "zh_cn", ct).ConfigureAwait(false),
+                        GetString(paramsObj, "taskEntry")),
                     EngineJsonContext.Default.CatalogDescribeResult),
                 "state.snapshot" => JsonSerializer.SerializeToNode(
                     await _engine.GetStateSnapshotAsync(ct).ConfigureAwait(false),
@@ -190,6 +192,11 @@ public sealed class StdioRpcServer
             {
                 await WriteJsonAsync(output, BuildError(idNode, -32601, "METHOD_NOT_FOUND", $"Method not found: '{method}'."), ct).ConfigureAwait(false);
                 return;
+            }
+
+            if (result is JsonObject resultObj && resultObj["ok"]?.GetValueKind() == JsonValueKind.False)
+            {
+                AgentErrorAdvisor.EnrichToolErrorPayload(resultObj);
             }
 
             var ok = new JsonObject
@@ -248,17 +255,23 @@ public sealed class StdioRpcServer
     private static string? GetString(JsonObject obj, string key)
         => obj[key]?.GetValueKind() == JsonValueKind.String ? obj[key]!.GetValue<string>() : null;
 
-    private static JsonObject BuildError(JsonNode? idNode, int code, string errorCode, string message) => new()
+    private static JsonObject BuildError(JsonNode? idNode, int code, string errorCode, string message)
     {
-        ["jsonrpc"] = "2.0",
-        ["id"] = idNode,
-        ["error"] = new JsonObject
+        var errorObj = new JsonObject
         {
             ["code"] = code,
             ["errorCode"] = errorCode,
             ["message"] = message
-        }
-    };
+        };
+        AgentErrorAdvisor.Attach(errorObj, errorCode);
+
+        return new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = idNode,
+            ["error"] = errorObj
+        };
+    }
 
     private async Task WriteJsonAsync(TextWriter output, JsonObject payload, CancellationToken ct)
     {

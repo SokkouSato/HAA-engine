@@ -247,9 +247,10 @@ public static class Program
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
         var lang = GetOption(args, "--lang") ?? "zh_cn";
+        var taskEntry = GetOption(args, "--task");
 
         await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
-        var res = await client.DescribeCatalogAsync(lang);
+        var res = CatalogSubsetFilter.FilterByTask(await client.DescribeCatalogAsync(lang), taskEntry);
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.CatalogDescribeResult));
         return 0;
     }
@@ -366,9 +367,8 @@ public static class Program
         using var interruptCts = new CancellationTokenSource();
         using var forceInterruptCts = new CancellationTokenSource();
         var interruptCount = 0;
-        ConsoleCancelEventHandler onCancelKeyPress = (_, e) =>
+        void OnInterrupt()
         {
-            e.Cancel = true;
             if (Interlocked.Increment(ref interruptCount) == 1)
             {
                 Console.Error.WriteLine("[haa-submit] Interrupt received; requesting graceful cancellation...");
@@ -379,9 +379,29 @@ public static class Program
                 Console.Error.WriteLine("[haa-submit] Second interrupt received; requesting force stop...");
                 try { forceInterruptCts.Cancel(); } catch (ObjectDisposedException) { }
             }
+        }
+
+        ConsoleCancelEventHandler onCancelKeyPress = (_, e) =>
+        {
+            e.Cancel = true;
+            OnInterrupt();
         };
 
         Console.CancelKeyPress += onCancelKeyPress;
+        PosixSignalRegistration? sigTerm = null;
+        try
+        {
+            sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+            {
+                ctx.Cancel = true;
+                OnInterrupt();
+            });
+        }
+        catch
+        {
+            // Unsupported on this platform/host.
+        }
+
         SubmitWaitOutcome waitOutcome;
         try
         {
@@ -396,6 +416,7 @@ public static class Program
         finally
         {
             Console.CancelKeyPress -= onCancelKeyPress;
+            try { sigTerm?.Dispose(); } catch { }
         }
 
         var (finalResult, exitCode) = BuildSubmitWaitOutput(res, waitOutcome, waitTimeout);
@@ -917,16 +938,16 @@ public static class Program
             haa - HAA-engine CLI and stdio MCP server
 
             Commands:
-              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--python <path>] [--agent-script <path>] [--demo-devices]
-              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--compact-schemas] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
-              haa rpc-stdio [--root <dir>] [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
-              haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--standalone]
+              haa serve --root <dir> [--assets <dir>] [--pipe <name>] [--backend dry-run|sim|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--python <path>] [--agent-script <path>] [--demo-devices]
+              haa mcp --root <dir> [--assets <dir>] [--pipe <name>] [--standalone] [--compact-schemas] [--backend dry-run|sim|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa rpc-stdio [--root <dir>] [--assets <dir>] [--pipe <name>] [--standalone] [--backend dry-run|sim|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--read-only] [--allow-run] [--allow-config-write] [--allow-screen] [--demo-devices]
+              haa doctor [--root <dir>] [--assets <dir>] [--backend dry-run|sim|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--adb <path>] [--maa-dir <dir>] [--standalone]
               haa maa-probe [--root <dir>] [--assets <dir>] [--maa-dir <dir>] [--adb <path>] [--device <serial>] [--lang <lang>] [--resource <name>] [--probe-agent] [--screencap-methods <names|mask>] [--input-methods <names|mask>] [--emulator-type mumu12|ldplayer] [--emulator-path <dir>] [--emulator-index <n>] [--controller-config <json|@file>] [--no-emulator-extras] [--auto-launch-emulator] [--wait-for-device] [--adb-connect-target <host:port>] [--boot-timeout-seconds <n>]
               haa plan ap [--root <dir>] [--assets <dir>] [--request <plan.json>] [--current-ap <n>] [--max-ap <n>] [--stage <id:cost[:label[:entry]]>] [--allow-potions] [--mini-potions <n>] [--half-potions <n>] [--full-potions <n>] [--material-target <itemId:qty>]
-              haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>]
+              haa catalog [--root <dir>] [--assets <dir>] [--lang <lang>] [--task <entry>]
               haa state [--root <dir>] [--assets <dir>]
               haa preview --root <dir> [--assets <dir>] --draft <file.json>
-              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--wait] [--timeout <seconds>] [--standalone] [--backend dry-run|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--screencap-methods <names|mask>] [--input-methods <names|mask>] [--emulator-type mumu12|ldplayer] [--emulator-path <dir>] [--emulator-index <n>] [--controller-config <json|@file>] [--no-emulator-extras] [--auto-launch-emulator] [--wait-for-device] [--adb-connect-target <host:port>] [--boot-timeout-seconds <n>]
+              haa submit --root <dir> [--assets <dir>] --digest <sha256> --key <idempotencyKey> [--wait] [--timeout <seconds>] [--standalone] [--backend dry-run|sim|maa] [--native-handlers auto|none|<wave>|<csv>] [--agent-mode auto|required|disabled] [--no-agent] [--screencap-methods <names|mask>] [--input-methods <names|mask>] [--emulator-type mumu12|ldplayer] [--emulator-path <dir>] [--emulator-index <n>] [--controller-config <json|@file>] [--no-emulator-extras] [--auto-launch-emulator] [--wait-for-device] [--adb-connect-target <host:port>] [--boot-timeout-seconds <n>]
               haa cancel --root <dir> [--assets <dir>] --intent <intentId> [--force]
               haa events [--root <dir>] [--assets <dir>] [--after <seq>] [--limit <n>] [--wait-ms <ms>] [--intent <id>]
               haa inventory import --root <dir> --file <haa.inventory.v1.json>
