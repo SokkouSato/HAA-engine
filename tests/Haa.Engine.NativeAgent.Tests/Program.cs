@@ -255,6 +255,7 @@ public static class Program
             ("Wave3B: negated structured & custom character filters in SupportRuleEngine and SelectSupportAction", Wave3ActionTests.TestNegatedCharacterFiltersEndToEndAsync),
             ("Wave2B: AvatarIndexV2 flat binary (.hbin) zero-LOH MemoryMappedFile round-trip, parity, and disposal", VisionAndRecognizerTests.TestAvatarIndexV2FlatBinaryMmapRoundTripAsync)
         };
+        Phase2CustomizationTests.Register(tests);
 
         var passed = 0;
         var failed = 0;
