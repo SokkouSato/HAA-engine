@@ -1031,4 +1031,46 @@ def test_verify_aot_release_require_tiny_ocr_with_no_zero_python_fails_closed() 
             )
 
 
+def test_resolve_default_max_size_mb_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert aot_gate.resolve_default_max_size_mb({}) == aot_gate.DEFAULT_MAX_SIZE_MB
+    assert aot_gate.resolve_default_max_size_mb({"HAA_MAX_AOT_SIZE_MB": "20.5"}) == 20.5
+
+    with tempfile.TemporaryDirectory(prefix="haa_aot_unbounded_") as tmp:
+        tmp_path = Path(tmp)
+        exe = tmp_path / "haa.exe"
+        exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 4096)
+
+        # Fake doctor JSON output when invoked by verify_aot_release
+        def fake_measure(cmd: list[str], runs: int = 3, env=None):
+            if "--help" in cmd:
+                return (10.0, 10.0, 12.0, "haa - HAA-engine CLI")
+            if "version" in cmd:
+                return (10.0, 10.0, 12.0, "haa-engine 0.1.0")
+            return (
+                15.0,
+                15.0,
+                14.0,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "catalogLoaded": True,
+                        "backend": "maa",
+                        "checks": [
+                            {"id": "maa.runtime", "status": "warn"},
+                            {"id": "maa.adb", "status": "warn"},
+                            {"id": "maa.devices", "status": "info"},
+                            {"id": "native_agent.handlers", "status": "ok", "detail": "eager_load=true"},
+                            {"id": "native_agent.tiny_ocr", "status": "warn"},
+                        ],
+                    }
+                ),
+            )
+
+        monkeypatch.setattr(aot_gate, "measure_command_with_rss", fake_measure)
+        res = aot_gate.verify_aot_release(exe, max_size_mb=0, skip_mcp=True)
+        assert res["ok"] is True
+        assert res["maxSizeMb"] == 0
+        assert res["haaExeBytes"] > 4096
+
+
 

@@ -107,7 +107,7 @@ Publish NativeAOT single-file `win-x64` `haa.exe` (automated on GitHub Actions `
 
 ```powershell
 dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -warnaserror -o dist/win-x64
-python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-size-mb 8.0
+python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe
 ```
 
 Run Named Pipe host (`--backend dry-run` default for safe offline operation, or `--backend maa` for live MaaFramework/ADB):

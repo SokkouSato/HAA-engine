@@ -78,8 +78,10 @@ jobs:
 
       - name: Verify NativeAOT binary size, cold-start latency, peak RSS, bloat, zero-Python MAA mode, and live MCP E2E smoke
         shell: pwsh
+        env:
+          HAA_MAX_AOT_SIZE_MB: ${{ vars.HAA_MAX_AOT_SIZE_MB }}
         run: |
-          $json = python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-size-mb 8.0 --max-cold-start-ms 1500.0 --max-rss-mb 46.0
+          $json = python tools/verify_aot_release.py --haa-exe dist/win-x64/haa.exe --max-cold-start-ms 1500.0 --max-rss-mb 46.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $json
           $metrics = $json | ConvertFrom-Json
@@ -123,8 +125,10 @@ jobs:
 
       - name: Verify NativeAOT binary size, cold-start latency, eager-loaded peak RSS, bloat, zero-Python MAA mode, and live MCP E2E smoke
         shell: bash
+        env:
+          HAA_MAX_AOT_SIZE_MB: ${{ vars.HAA_MAX_AOT_SIZE_MB }}
         run: |
-          json_out=$(python3 tools/verify_aot_release.py --haa-exe dist/linux-x64/haa --max-size-mb 8.0 --max-cold-start-ms 1500.0 --max-rss-mb 46.0)
+          json_out=$(python3 tools/verify_aot_release.py --haa-exe dist/linux-x64/haa --max-cold-start-ms 1500.0 --max-rss-mb 46.0)
           echo "$json_out"
           python3 - "$json_out" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json, sys

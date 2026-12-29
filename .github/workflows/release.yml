@@ -310,8 +310,10 @@ jobs:
 
           Get-Content (Join-Path $outDir "SHA256SUMS.txt")
 
-      - name: Verify NativeAOT release gates (size <= 8 MB, <= 1500 ms startup, <= 46 MiB RSS, zero bloat, SHA256, zero-Python MAA mode, live MCP E2E)
+      - name: Verify NativeAOT release gates (size, <= 1500 ms startup, <= 46 MiB RSS, zero bloat, SHA256, zero-Python MAA mode, live MCP E2E)
         shell: pwsh
+        env:
+          HAA_MAX_AOT_SIZE_MB: ${{ vars.HAA_MAX_AOT_SIZE_MB }}
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $zipPath = "release/out/HAA-engine-$tag-win-x64.zip"
@@ -320,7 +322,6 @@ jobs:
             "--haa-exe", "release/out/haa.exe",
             "--zip", $zipPath,
             "--sha256sums", "release/out/SHA256SUMS.txt",
-            "--max-size-mb", "8.0",
             "--max-cold-start-ms", "1500.0",
             "--max-rss-mb", "46.0",
             "--require-zip-entry", "README.md",

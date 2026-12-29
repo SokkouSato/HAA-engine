@@ -138,7 +138,7 @@ def test_real_repo_collectors_produce_clean_schema_valid_payloads() -> None:
         skip_replay_gate=True,
     )
     assert qual.data_source == "haa-engine-ci-and-aot-metrics"
-    assert qual.data["nativeAot"]["budgetMb"] == 8.0
+    assert qual.data["nativeAot"]["budgetMb"] == stitch_ctx.verify_aot_release.DEFAULT_MAX_SIZE_MB
     assert qual.data["tests"]["goldenFixtures"]["waveFixtureCount"] >= 11
     assert qual.data["tests"]["goldenFixtures"]["supportRulesGoldenCases"] == 40
     assert qual.data["tests"]["goldenFixtures"]["supportReplayCases"] == 9

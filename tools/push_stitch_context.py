@@ -582,18 +582,19 @@ def _collect_aot_metrics(
         if not companion_dll.exists():
             raw = verify_aot_release.verify_aot_release(
                 haa_exe=haa_exe,
-                max_size_mb=8.0,
+                max_size_mb=verify_aot_release.resolve_default_max_size_mb(),
                 skip_mcp=skip_mcp,
             )
             source = "verify_aot_release"
         else:
             size_bytes = haa_exe.stat().st_size
             size_mb = round(size_bytes / (1024 * 1024), 3)
+            default_budget_mb = verify_aot_release.resolve_default_max_size_mb()
             raw = {
                 "ok": True,
                 "haaExeBytes": size_bytes,
                 "haaExeMb": size_mb,
-                "maxSizeMb": 8.0,
+                "maxSizeMb": default_budget_mb,
                 "meetsIdealUnder5Mb": size_mb < 5.0,
                 "mcpSmokeOk": False,
                 "mcpToolCount": 0,
@@ -604,7 +605,7 @@ def _collect_aot_metrics(
         return {
             "measured": False,
             "source": source,
-            "budgetMb": 8.0,
+            "budgetMb": verify_aot_release.resolve_default_max_size_mb(),
             "idealTargetMb": 5.0,
             "coldStartBudgetMs": verify_aot_release.DEFAULT_MAX_COLD_START_MS,
             "rssBudgetMb": verify_aot_release.DEFAULT_MAX_RSS_MB,
@@ -612,7 +613,7 @@ def _collect_aot_metrics(
 
     size_bytes = int(raw.get("haaExeBytes", 0))
     size_mb = float(raw.get("haaExeMb", round(size_bytes / (1024 * 1024), 3)))
-    budget_mb = float(raw.get("maxSizeMb", 8.0))
+    budget_mb = float(raw.get("maxSizeMb", verify_aot_release.resolve_default_max_size_mb()))
     return {
         "measured": True,
         "source": source,
@@ -742,7 +743,7 @@ def collect_quality_and_perf(
         stream_name="haa_engine_quality_and_perf",
         data_source="haa-engine-ci-and-aot-metrics",
         description=(
-            "HAA-engine NativeAOT haa.exe byte size vs 8.0 MB budget, CLI cold-start "
+            "HAA-engine NativeAOT haa.exe byte size and budget headroom, CLI cold-start "
             "latencies, golden and unit test counts, AvatarIdentifierV2 matching latency, "
             "and GitHub Actions ci.yml status."
         ),

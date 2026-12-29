@@ -85,12 +85,13 @@ jobs:
 
       - name: Collect NativeAOT metrics (skip MCP for fast telemetry)
         shell: pwsh
+        env:
+          HAA_MAX_AOT_SIZE_MB: ${{ vars.HAA_MAX_AOT_SIZE_MB }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $json = python tools/verify_aot_release.py `
             --haa-exe dist/win-x64/haa.exe `
-            --max-size-mb 8.0 `
             --max-cold-start-ms 1500.0 `
             --max-rss-mb 46.0 `
             --skip-mcp

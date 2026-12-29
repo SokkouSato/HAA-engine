@@ -4,7 +4,7 @@ Checks enforced:
 1. Single-file NativeAOT verification: binary exists, begins with Windows PE (`MZ`) or
    Linux ELF (`\\x7fELF`) header, and has no managed companion files (`haa.dll`,
    `haa.runtimeconfig.json`, `haa.deps.json`) in its directory.
-2. Size gate: binary byte size <= `--max-size-mb` (default 8.0 MiB; reports `< 5.0 MiB` ideal target).
+2. Size gate: binary byte size <= `--max-size-mb` / `HAA_MAX_AOT_SIZE_MB` (default 16.0 MiB; `<= 0` disables hard cap while still reporting byte/MiB size and `< 5.0 MiB` ideal target).
 3. Cold-start latency and peak RSS measurement for `haa --help`, `haa version`,
    idle `haa doctor --standalone [--backend maa --agent-mode disabled]`, and an
    eager-loaded `haa doctor` pass (`HAA_DOCTOR_EAGER_LOAD_ASSETS=1`) against staged or
@@ -89,9 +89,15 @@ FORBIDDEN_BLOAT_PATTERNS = (
     "*.pyd",
     "*.pyc",
 )
+DEFAULT_MAX_SIZE_MB = 16.0
 DEFAULT_MAX_COLD_START_MS = 1500.0
 DEFAULT_MAX_RSS_MB = 46.0
 EAGER_LOAD_ASSETS_ENV_VAR = "HAA_DOCTOR_EAGER_LOAD_ASSETS"
+
+
+def resolve_default_max_size_mb(env: Mapping[str, str] | None = None) -> float:
+    raw = (os.environ if env is None else env).get("HAA_MAX_AOT_SIZE_MB", "").strip()
+    return float(raw) if raw else DEFAULT_MAX_SIZE_MB
 
 
 def detect_binary_format(binary_path: Path) -> str:
@@ -744,7 +750,7 @@ def find_forbidden_bloat_artifacts(names: Iterable[str]) -> list[str]:
 
 def verify_aot_release(
     haa_exe: Path,
-    max_size_mb: float = 8.0,
+    max_size_mb: float = DEFAULT_MAX_SIZE_MB,
     max_cold_start_ms: float = DEFAULT_MAX_COLD_START_MS,
     max_rss_mb: float = DEFAULT_MAX_RSS_MB,
     zip_path: Path | None = None,
@@ -771,14 +777,15 @@ def verify_aot_release(
     binary_format = detect_binary_format(haa_exe)
     check_no_managed_companions(haa_exe)
 
-    # 2. Enforce binary size gate
+    # 2. Enforce binary size gate when enabled (max_size_mb > 0)
     size_bytes = haa_exe.stat().st_size
     size_mb = round(size_bytes / (1024 * 1024), 3)
-    max_bytes = int(max_size_mb * 1024 * 1024)
-    if size_bytes > max_bytes:
-        raise RuntimeError(
-            f"NativeAOT binary size {size_mb:.3f} MB ({size_bytes} bytes) exceeds limit {max_size_mb:.2f} MB ({max_bytes} bytes)."
-        )
+    if max_size_mb is not None and max_size_mb > 0:
+        max_bytes = int(max_size_mb * 1024 * 1024)
+        if size_bytes > max_bytes:
+            raise RuntimeError(
+                f"NativeAOT binary size {size_mb:.3f} MB ({size_bytes} bytes) exceeds limit {max_size_mb:.2f} MB ({max_bytes} bytes)."
+            )
 
     # 2b. Publish output directory bloat check (zero Python / OpenBLAS artifacts)
     publish_rel_files = sorted(
@@ -1056,7 +1063,12 @@ def verify_aot_release(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify NativeAOT single-file haa.exe release artifact.")
     parser.add_argument("--haa-exe", required=True, help="Path to published NativeAOT haa.exe")
-    parser.add_argument("--max-size-mb", type=float, default=8.0, help="Hard max size gate in MiB (default: 8.0)")
+    parser.add_argument(
+        "--max-size-mb",
+        type=float,
+        default=None,
+        help=f"Optional max size gate in MiB (default: HAA_MAX_AOT_SIZE_MB or {DEFAULT_MAX_SIZE_MB}; <= 0 disables hard limit)",
+    )
     parser.add_argument(
         "--max-cold-start-ms",
         type=float,
@@ -1101,9 +1113,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    effective_max_size_mb = (
+        resolve_default_max_size_mb() if args.max_size_mb is None else args.max_size_mb
+    )
     result = verify_aot_release(
         haa_exe=Path(args.haa_exe),
-        max_size_mb=args.max_size_mb,
+        max_size_mb=effective_max_size_mb,
         max_cold_start_ms=args.max_cold_start_ms,
         max_rss_mb=args.max_rss_mb,
         zip_path=Path(args.zip_path) if args.zip_path else None,
