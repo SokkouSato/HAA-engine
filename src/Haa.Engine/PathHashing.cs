@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Haa.Engine;
 
@@ -107,6 +109,90 @@ public static class AtomicFileWriter
                 // Best-effort cleanup of temp file.
             }
             throw;
+        }
+    }
+}
+
+public sealed class WorkspaceFileLock : IDisposable
+{
+    private readonly FileStream _stream;
+
+    private WorkspaceFileLock(FileStream stream) => _stream = stream;
+
+    public static WorkspaceFileLock Acquire(string lockPath, TimeSpan? timeout = null)
+    {
+        var fullPath = Path.GetFullPath(lockPath);
+        var dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        var limit = timeout ?? TimeSpan.FromSeconds(5);
+        var deadline = Environment.TickCount64 + Math.Max(1, (long)limit.TotalMilliseconds);
+
+        while (true)
+        {
+            try
+            {
+                var fs = new FileStream(fullPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return new WorkspaceFileLock(fs);
+            }
+            catch (IOException) when (Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(Random.Shared.Next(5, 26));
+            }
+        }
+    }
+
+    public void Dispose() => _stream.Dispose();
+}
+
+public static class AtomicFileReader
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    public static T? ReadJsonWithBackupFallback<T>(string primaryPath, JsonTypeInfo<T> typeInfo)
+    {
+        var fullPrimary = Path.GetFullPath(primaryPath);
+        var text = File.ReadAllText(fullPrimary, Utf8NoBom);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            if (TryReadBackup(fullPrimary + ".bak", typeInfo, out var backup))
+                return backup;
+            throw new InvalidDataException($"JSON file '{fullPrimary}' is empty.");
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize(text, typeInfo);
+        }
+        catch (JsonException)
+        {
+            if (TryReadBackup(fullPrimary + ".bak", typeInfo, out var backup))
+                return backup;
+            throw;
+        }
+    }
+
+    private static bool TryReadBackup<T>(string backupPath, JsonTypeInfo<T> typeInfo, out T? value)
+    {
+        value = default;
+        if (!File.Exists(backupPath))
+            return false;
+
+        try
+        {
+            var bakText = File.ReadAllText(backupPath, Utf8NoBom);
+            if (string.IsNullOrWhiteSpace(bakText))
+                return false;
+            var parsed = JsonSerializer.Deserialize(bakText, typeInfo);
+            if (parsed is null)
+                return false;
+            value = parsed;
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 }

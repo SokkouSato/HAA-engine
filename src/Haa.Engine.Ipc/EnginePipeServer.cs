@@ -17,7 +17,8 @@ public sealed class EnginePipeServer : IAsyncDisposable
     private readonly EngineRuntime _runtime;
     private readonly string _pipeName;
     private readonly CancellationTokenSource _cts = new();
-    private readonly ConcurrentBag<Task> _connectionTasks = [];
+    private readonly ConcurrentDictionary<long, Task> _connectionTasks = new();
+    private long _nextConnId;
     private List<Task>? _acceptLoopTasks;
 
     public EnginePipeServer(EngineRuntime runtime, string? pipeName = null)
@@ -90,8 +91,14 @@ public sealed class EnginePipeServer : IAsyncDisposable
                 active = standby;
                 standby = CreateListener();
 
+                var connId = Interlocked.Increment(ref _nextConnId);
                 var task = Task.Run(() => HandleConnectionAsync(connected));
-                _connectionTasks.Add(task);
+                _connectionTasks[connId] = task;
+                _ = task.ContinueWith(
+                    _ => _connectionTasks.TryRemove(connId, out Task? _),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
         }
         finally
@@ -318,7 +325,7 @@ public sealed class EnginePipeServer : IAsyncDisposable
         {
             try
             {
-                await Task.WhenAll(_connectionTasks).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                await Task.WhenAll(_connectionTasks.Values).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             }
             catch
             {

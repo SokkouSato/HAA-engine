@@ -1174,7 +1174,7 @@ public static class Program
             Assert.False(res.IsValid, $"Expected invalid filter for '{bad}'.");
         }
 
-        // 3. Catastrophic/polynomial backtracking regex without nested quantifiers fails closed to false without throwing
+        // 3. Catastrophic/polynomial backtracking regex (>2 unbounded quantifiers) is rejected fail-closed at compile time
         var slowPattern = ".*a.*a.*a.*a.*a.*a.*a.*b";
         var evilCandidate = new SupportCardCandidate
         {
@@ -1185,7 +1185,7 @@ public static class Program
             ArEffects = []
         };
         var evilRes = SupportRuleVm.EvaluateFilter($"char ~= '{slowPattern}'", evilCandidate);
-        Assert.True(evilRes.IsValid, evilRes.Error);
+        Assert.False(evilRes.IsValid, "Polynomial unbounded quantifier regex should be rejected at compile time.");
         Assert.False(evilRes.Matched);
 
         // 4. Deterministic RegexMatchTimeoutException MUST fail closed to false even under !~ and !(...)

@@ -201,7 +201,8 @@ public static class Program
             preferPipe: !standaloneOnly,
             includeDemoDevices: demoDevices,
             backendMode: backendMode,
-            maaOptions: maaOptions);
+            maaOptions: maaOptions,
+            enableExecutionHost: policy.AllowRun);
 
         Console.Error.WriteLine(
             $"[haa-mcp] Ready (mode={client.TransportMode}, backend={backendMode}, compact={compactSchemas}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
@@ -230,7 +231,8 @@ public static class Program
             preferPipe: !standaloneOnly,
             includeDemoDevices: demoDevices,
             backendMode: backendMode,
-            maaOptions: maaOptions);
+            maaOptions: maaOptions,
+            enableExecutionHost: policy.AllowRun);
 
         Console.Error.WriteLine(
             $"[haa-rpc-stdio] Ready (mode={client.TransportMode}, backend={backendMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
@@ -249,7 +251,7 @@ public static class Program
         var lang = GetOption(args, "--lang") ?? "zh_cn";
         var taskEntry = GetOption(args, "--task");
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe, enableExecutionHost: false);
         var res = CatalogSubsetFilter.FilterByTask(await client.DescribeCatalogAsync(lang), taskEntry);
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.CatalogDescribeResult));
         return 0;
@@ -261,7 +263,7 @@ public static class Program
         var assets = GetOption(args, "--assets") ?? GetOption(args, "--assets-root");
         var pipe = GetOption(args, "--pipe");
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe, enableExecutionHost: false);
         var res = await client.GetStateSnapshotAsync();
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.EngineStateSnapshot));
         return 0;
@@ -280,7 +282,7 @@ public static class Program
         if (draft is null)
             return Fail("Failed to parse RunDraft JSON.");
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe, enableExecutionHost: false);
         var res = await client.PreviewAsync(draft);
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.RunPreviewResult));
         return res.Ok ? 0 : 2;
@@ -520,7 +522,7 @@ public static class Program
         var waitMs = int.TryParse(GetOption(args, "--wait-ms"), out var parsedWaitMs) ? Math.Clamp(parsedWaitMs, 0, 30_000) : 0;
         var intentId = GetOption(args, "--intent");
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe, enableExecutionHost: false);
         var res = await client.ReadEventsAsync(new EventsReadRequest(afterSeq, limit, intentId, waitMs));
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.EventsReadResult));
         return 0;
@@ -575,7 +577,7 @@ public static class Program
         if (snap is null)
             return Fail("Failed to parse haa.inventory.v1 JSON.");
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe, enableExecutionHost: false);
         var res = await client.ImportInventoryAsync(snap);
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.InventoryImportResult));
         return res.Ok ? 0 : 2;
@@ -631,7 +633,7 @@ public static class Program
             IncludeArCards: includeArCards,
             Limit: limit);
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe, enableExecutionHost: false);
         var res = await client.QueryInventoryAsync(req);
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.InventoryQueryResult));
         return res.Ok ? 0 : 2;
@@ -656,7 +658,8 @@ public static class Program
             preferPipe: !standaloneOnly && !nativeHandlersSpecified && string.Equals(backendMode, "dry-run", StringComparison.Ordinal),
             includeDemoDevices: demoDevices,
             backendMode: backendMode,
-            maaOptions: maaOptions);
+            maaOptions: maaOptions,
+            enableExecutionHost: false);
 
         var report = await client.InspectDiagnosticsAsync();
         Console.WriteLine(JsonSerializer.Serialize(report, EngineJsonContext.Default.DiagnosticReport));
@@ -732,7 +735,8 @@ public static class Program
             rootDirectory: root,
             assetsDirectory: assets,
             pipeName: pipe,
-            preferPipe: !standaloneOnly);
+            preferPipe: !standaloneOnly,
+            enableExecutionHost: false);
 
         ApPlanResult result;
         if (!string.IsNullOrWhiteSpace(requestFile))

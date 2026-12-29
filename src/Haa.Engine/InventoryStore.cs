@@ -16,14 +16,22 @@ public sealed class InventoryStore
 
     private readonly object _lock = new();
     private readonly string _storePath;
-    private readonly InventoryStoreDocument _doc;
+    private readonly string _lockPath;
+    private InventoryStoreDocument _doc;
+    private (DateTime LastWriteUtc, long Length) _lastDiskStamp;
 
     public InventoryStore(string rootDirectory)
     {
         var invDir = Path.Combine(Path.GetFullPath(rootDirectory), "data", "inventory");
         Directory.CreateDirectory(invDir);
         _storePath = Path.Combine(invDir, "inventory.json");
-        _doc = LoadOrInitialize();
+        _lockPath = Path.Combine(invDir, "inventory.lock");
+        lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
+        {
+            _doc = LoadOrInitialize();
+            _lastDiskStamp = GetFileStamp(_storePath);
+        }
     }
 
     public string StorePath => _storePath;
@@ -66,7 +74,9 @@ public sealed class InventoryStore
         var source = snapshot.Source.Trim();
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
+            ReloadIfChangedLocked();
             if (_doc.Spaces.TryGetValue(spaceId, out var existingSpace) &&
                 existingSpace.AppliedEventIds.Contains(eventId, StringComparer.Ordinal))
             {
@@ -92,13 +102,27 @@ public sealed class InventoryStore
             var validatedResources = new List<(string Key, InventoryResourceValue Value, DateTimeOffset ObservedAt)>();
             if (snapshot.Resources is not null)
             {
+                long? foldedApMax = null;
+                if (snapshot.Resources.TryGetValue("ap", out var apVal) &&
+                    apVal is not null &&
+                    apVal.UpperLimit is null &&
+                    snapshot.Resources.TryGetValue("apMax", out var apMaxVal) &&
+                    apMaxVal is not null &&
+                    apMaxVal.Value > 0)
+                {
+                    foldedApMax = apMaxVal.Value;
+                }
+
                 foreach (var (resKey, resVal) in snapshot.Resources)
                 {
                     if (string.IsNullOrWhiteSpace(resKey) || resVal is null) continue;
                     var obsAt = (resVal.ObservedAtUtc ?? capturedAt).ToUniversalTime();
                     if (obsAt > maxAllowedObservedAt)
                         return Error("FUTURE_TIMESTAMP_REJECTED", $"Resource '{resKey}' has future observedAtUtc '{obsAt:O}'.", snapshot);
-                    validatedResources.Add((resKey, resVal, obsAt));
+                    var effectiveVal = foldedApMax.HasValue && string.Equals(resKey, "ap", StringComparison.Ordinal)
+                        ? resVal with { UpperLimit = foldedApMax.Value }
+                        : resVal;
+                    validatedResources.Add((resKey, effectiveVal, obsAt));
                 }
             }
 
@@ -276,7 +300,9 @@ public sealed class InventoryStore
     public InventoryPlayerSpaceDocument? GetPlayerSpace(string playerSpaceId)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
+            ReloadIfChangedLocked();
             return _doc.Spaces.TryGetValue(playerSpaceId, out var space) ? space : null;
         }
     }
@@ -284,7 +310,9 @@ public sealed class InventoryStore
     public InventorySummary GetSummary()
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
+            ReloadIfChangedLocked();
             var spaces = _doc.Spaces.Values
                 .OrderBy(s => s.PlayerSpaceId, StringComparer.Ordinal)
                 .Select(s => new InventorySpaceSummary(
@@ -328,7 +356,9 @@ public sealed class InventoryStore
         var arIdFilter = string.IsNullOrWhiteSpace(req.ArId) ? null : req.ArId.Trim();
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
+            ReloadIfChangedLocked();
             IEnumerable<InventoryPlayerSpaceDocument> candidateSpaces = _doc.Spaces.Values
                 .OrderBy(s => s.PlayerSpaceId, StringComparer.Ordinal);
 
@@ -518,8 +548,7 @@ public sealed class InventoryStore
     {
         if (File.Exists(_storePath))
         {
-            var text = File.ReadAllText(_storePath, Encoding.UTF8);
-            var parsed = JsonSerializer.Deserialize(text, EngineJsonContext.Default.InventoryStoreDocument);
+            var parsed = AtomicFileReader.ReadJsonWithBackupFallback(_storePath, EngineJsonContext.Default.InventoryStoreDocument);
             if (parsed is not null)
                 return parsed;
         }
@@ -531,5 +560,24 @@ public sealed class InventoryStore
     {
         var json = JsonSerializer.Serialize(_doc, EngineJsonContext.Default.InventoryStoreDocument);
         AtomicFileWriter.WriteAllTextAtomic(_storePath, json);
+        _lastDiskStamp = GetFileStamp(_storePath);
+    }
+
+    private void ReloadIfChangedLocked()
+    {
+        var stamp = GetFileStamp(_storePath);
+        if (stamp != _lastDiskStamp)
+        {
+            _doc = LoadOrInitialize();
+            _lastDiskStamp = stamp;
+        }
+    }
+
+    private static (DateTime LastWriteUtc, long Length) GetFileStamp(string path)
+    {
+        if (!File.Exists(path))
+            return default;
+        var info = new FileInfo(path);
+        return (info.LastWriteTimeUtc, info.Length);
     }
 }

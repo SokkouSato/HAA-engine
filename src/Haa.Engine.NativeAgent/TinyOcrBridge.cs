@@ -235,8 +235,10 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
     public static TinyOcrCrop SliceFrameRoi(MaaBgrFrame frame, MaaRect roi)
     {
         ArgumentNullException.ThrowIfNull(frame);
+        if (frame.Channels != 3)
+            throw new ArgumentException($"TinyOCR requires 3-channel BGR frames, got {frame.Channels} channels.", nameof(frame));
         if (roi.X < 0 || roi.Y < 0 || roi.Width <= 0 || roi.Height <= 0 ||
-            roi.X + roi.Width > frame.Width || roi.Y + roi.Height > frame.Height)
+            (long)roi.X + roi.Width > frame.Width || (long)roi.Y + roi.Height > frame.Height)
         {
             throw new ArgumentOutOfRangeException(nameof(roi), "ROI exceeds frame bounds.");
         }

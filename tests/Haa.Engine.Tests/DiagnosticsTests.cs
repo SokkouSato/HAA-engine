@@ -100,6 +100,7 @@ public static class DiagnosticsTests
             var created = runtime.Ledger.TryCreateIdempotent("diag-crash-1", preview.Commitment!, now);
             Assert.True(created.Created);
             Assert.NotNull(runtime.Ledger.TryMarkDispatched(created.Record!.IntentId, now));
+            await runtime.DisposeAsync();
 
             await using var restarted = new EngineRuntime(ws.Root, assets);
             var degraded = await restarted.InspectDiagnosticsAsync(now.AddSeconds(5));

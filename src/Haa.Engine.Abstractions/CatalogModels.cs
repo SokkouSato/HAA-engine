@@ -174,7 +174,8 @@ public sealed record CatalogOptionSummary(
     string Label,
     string? DefaultCase,
     IReadOnlyList<CatalogOptionCaseSummary> Cases,
-    IReadOnlyList<CatalogInputSummary> Inputs);
+    IReadOnlyList<CatalogInputSummary> Inputs,
+    IReadOnlyList<string>? DefaultCases = null);
 
 public sealed record CatalogDescribeResult(
     int InterfaceVersion,

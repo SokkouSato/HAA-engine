@@ -147,19 +147,21 @@ public sealed class RunCoordinator : IAsyncDisposable
 
             if (now > commitment.ExpiresAtUtc)
             {
-                // Still allow idempotent replay of an already-submitted intent with the same key.
-                var existingBeforeExpiry = _ledger.TryCreateIdempotent(request.IdempotencyKey.Trim(), commitment, now);
-                if (!existingBeforeExpiry.Created && !existingBeforeExpiry.Conflict && existingBeforeExpiry.Record is not null)
+                // Still allow idempotent replay of an already-submitted intent with the same key,
+                // without inserting a zombie Pending record for a new idempotency key.
+                var existingBeforeExpiry = _ledger.FindByIdempotencyKey(idempotencyKey);
+                if (existingBeforeExpiry is not null &&
+                    string.Equals(existingBeforeExpiry.ContentDigest, commitment.ContentDigest, StringComparison.Ordinal))
                 {
                     return new RunSubmitResult(
                         Ok: true,
                         ErrorCode: null,
                         Message: "Idempotent replay of previously submitted run.",
-                        IntentId: existingBeforeExpiry.Record.IntentId,
-                        State: existingBeforeExpiry.Record.State,
+                        IntentId: existingBeforeExpiry.IntentId,
+                        State: existingBeforeExpiry.State,
                         IdempotentReplay: true,
-                        ContentDigest: existingBeforeExpiry.Record.ContentDigest,
-                        CreatedAtUtc: existingBeforeExpiry.Record.CreatedAtUtc);
+                        ContentDigest: existingBeforeExpiry.ContentDigest,
+                        CreatedAtUtc: existingBeforeExpiry.CreatedAtUtc);
                 }
 
                 return new RunSubmitResult(

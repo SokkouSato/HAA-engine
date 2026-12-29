@@ -8,24 +8,37 @@ namespace Haa.Engine;
 /// Single-writer atomic JSON execution ledger (`data/execution/ledger.json`)
 /// with monotonic event log (`data/execution/events.jsonl`) and crash recovery.
 /// </summary>
-public sealed class ExecutionLedger
+public sealed class ExecutionLedger : IDisposable
 {
+    private static readonly object RunnerLeaseRegistryLock = new();
+    private static readonly HashSet<string> ActiveRunnerLeasePaths = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     private readonly object _lock = new();
+    private readonly string _installId;
     private readonly string _ledgerPath;
     private readonly string _eventsPath;
+    private readonly string _ledgerLockPath;
+    private readonly string _runnerLeasePath;
     private readonly int _maxRetainedEvents;
     private readonly int _maxTerminalIntents;
     private readonly int _maxIdempotencyEntries;
-    private readonly ExecutionLedgerDocument _doc;
+    private ExecutionLedgerDocument _doc;
     private readonly List<RunEventRecord> _events = [];
     private readonly List<TaskCompletionSource<bool>> _eventWaiters = [];
+    private FileStream? _runnerLeaseStream;
+    private bool _ownsInProcessRunnerLease;
+    private (DateTime LastWriteUtc, long Length) _lastDiskStamp;
+    private (DateTime LastWriteUtc, long Length) _lastEventsDiskStamp;
     private int _eventsDiskLines;
+    private bool _disposed;
 
     public ExecutionLedger(
         string rootDirectory,
         int maxRetainedEvents = 2000,
         int maxTerminalIntents = 200,
-        int maxIdempotencyEntries = 500)
+        int maxIdempotencyEntries = 500,
+        bool recoverOnStartup = true)
     {
         if (maxRetainedEvents <= 0) throw new ArgumentOutOfRangeException(nameof(maxRetainedEvents));
         if (maxTerminalIntents <= 0) throw new ArgumentOutOfRangeException(nameof(maxTerminalIntents));
@@ -41,22 +54,63 @@ public sealed class ExecutionLedger
 
         _ledgerPath = Path.Combine(execDir, "ledger.json");
         _eventsPath = Path.Combine(execDir, "events.jsonl");
+        _ledgerLockPath = Path.Combine(execDir, "ledger.lock");
+        _runnerLeasePath = Path.Combine(execDir, "runner.lease");
+        _installId = PathHashing.ComputeInstallPathHash(fullRoot);
 
-        var installId = PathHashing.ComputeInstallPathHash(fullRoot);
-        _doc = LoadOrInitialize(installId);
-        LoadEvents();
-        RecoverInterruptedRunsLocked();
-        PruneLedgerLocked();
+        if (recoverOnStartup)
+        {
+            var normalizedLeasePath = Path.GetFullPath(_runnerLeasePath);
+            lock (RunnerLeaseRegistryLock)
+            {
+                if (ActiveRunnerLeasePaths.Add(normalizedLeasePath))
+                {
+                    try
+                    {
+                        _runnerLeaseStream = new FileStream(
+                            _runnerLeasePath,
+                            FileMode.OpenOrCreate,
+                            FileAccess.ReadWrite,
+                            FileShare.None);
+                        _ownsInProcessRunnerLease = true;
+                    }
+                    catch (IOException)
+                    {
+                        ActiveRunnerLeasePaths.Remove(normalizedLeasePath);
+                        _runnerLeaseStream = null;
+                        _ownsInProcessRunnerLease = false;
+                    }
+                }
+            }
+        }
+
+        lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
+        {
+            _doc = LoadOrInitialize(_installId);
+            LoadEvents();
+            if (recoverOnStartup && HasRunnerLease)
+                RecoverInterruptedRunsLocked();
+            PruneLedgerLocked();
+            _lastDiskStamp = GetFileStamp(_ledgerPath);
+            _lastEventsDiskStamp = GetFileStamp(_eventsPath);
+        }
     }
 
     public string LedgerPath => _ledgerPath;
     public string EventsPath => _eventsPath;
+    public bool HasRunnerLease => _runnerLeaseStream is not null;
 
     public long LastEventSeq
     {
         get
         {
-            lock (_lock) return _doc.LastEventSeq;
+            lock (_lock)
+            using (WorkspaceFileLock.Acquire(_ledgerLockPath))
+            {
+                ReloadIfChangedLocked();
+                return _doc.LastEventSeq;
+            }
         }
     }
 
@@ -66,7 +120,9 @@ public sealed class ExecutionLedger
         DateTimeOffset nowUtc)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             if (_doc.IdempotencyIndex.TryGetValue(idempotencyKey, out var existingId))
             {
                 var existing = _doc.Intents.FirstOrDefault(i => string.Equals(i.IntentId, existingId, StringComparison.Ordinal));
@@ -105,7 +161,9 @@ public sealed class ExecutionLedger
             return null;
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             if (!_doc.IdempotencyIndex.TryGetValue(idempotencyKey, out var existingId))
                 return null;
             return _doc.Intents.FirstOrDefault(i => string.Equals(i.IntentId, existingId, StringComparison.Ordinal));
@@ -115,7 +173,9 @@ public sealed class ExecutionLedger
     public RunIntentRecord? GetIntent(string intentId)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             return _doc.Intents.FirstOrDefault(i => string.Equals(i.IntentId, intentId, StringComparison.Ordinal));
         }
     }
@@ -123,7 +183,9 @@ public sealed class ExecutionLedger
     public IReadOnlyList<RunIntentSummary> GetRecentIntents(int limit = 20)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             return _doc.Intents
                 .OrderByDescending(i => i.CreatedAtUtc)
                 .Take(Math.Max(1, limit))
@@ -141,7 +203,9 @@ public sealed class ExecutionLedger
     public RunIntentRecord? GetActiveIntent()
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             return _doc.Intents.FirstOrDefault(i =>
                 i.State is RunState.DispatchMarked or RunState.Running);
         }
@@ -153,7 +217,9 @@ public sealed class ExecutionLedger
         var errorCap = Math.Clamp(recentErrorLimit, 1, 100);
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             var active = 0;
             var unknown = 0;
             var failed = 0;
@@ -243,7 +309,9 @@ public sealed class ExecutionLedger
     public RunIntentRecord? TryMarkDispatched(string intentId, DateTimeOffset nowUtc)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             var idx = FindIntentIndexLocked(intentId);
             if (idx < 0) return null;
 
@@ -267,7 +335,9 @@ public sealed class ExecutionLedger
     public RunIntentRecord? TryMarkRunning(string intentId, DateTimeOffset nowUtc)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             var idx = FindIntentIndexLocked(intentId);
             if (idx < 0) return null;
 
@@ -290,7 +360,9 @@ public sealed class ExecutionLedger
     public RunIntentRecord? RecordCancelRequested(string intentId, bool force, DateTimeOffset nowUtc)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             var idx = FindIntentIndexLocked(intentId);
             if (idx < 0) return null;
 
@@ -344,7 +416,9 @@ public sealed class ExecutionLedger
         DateTimeOffset occurredAtUtc)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             var idx = FindIntentIndexLocked(intentId);
             if (idx < 0)
                 return null;
@@ -370,7 +444,9 @@ public sealed class ExecutionLedger
             throw new ArgumentException($"State '{terminalState}' is not terminal.", nameof(terminalState));
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             var idx = FindIntentIndexLocked(intentId);
             if (idx < 0) return null;
 
@@ -425,7 +501,9 @@ public sealed class ExecutionLedger
         {
             TaskCompletionSource<bool> waiter;
             lock (_lock)
+            using (WorkspaceFileLock.Acquire(_ledgerLockPath))
             {
+                ReloadIfChangedLocked();
                 var check = ReadEventsLocked(afterSeq, limit, intentId);
                 if (check.Events.Count > 0 ||
                     (!string.IsNullOrWhiteSpace(intentId) && check.LatestReceipt is not null))
@@ -464,7 +542,9 @@ public sealed class ExecutionLedger
     public EventsReadResult ReadEvents(long afterSeq = 0, int limit = 100, string? intentId = null)
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
         {
+            ReloadIfChangedLocked();
             return ReadEventsLocked(afterSeq, limit, intentId);
         }
     }
@@ -566,8 +646,7 @@ public sealed class ExecutionLedger
     {
         if (File.Exists(_ledgerPath))
         {
-            var text = File.ReadAllText(_ledgerPath, Encoding.UTF8);
-            var parsed = JsonSerializer.Deserialize(text, EngineJsonContext.Default.ExecutionLedgerDocument);
+            var parsed = AtomicFileReader.ReadJsonWithBackupFallback(_ledgerPath, EngineJsonContext.Default.ExecutionLedgerDocument);
             if (parsed is not null)
             {
                 if (string.IsNullOrWhiteSpace(parsed.InstallInstanceId))
@@ -727,6 +806,7 @@ public sealed class ExecutionLedger
             var line = JsonSerializer.Serialize(evt, EngineJsonContext.Default.RunEventRecord) + "\n";
             File.AppendAllText(_eventsPath, line, new UTF8Encoding(false));
         }
+        _lastEventsDiskStamp = GetFileStamp(_eventsPath);
 
         if (_eventWaiters.Count > 0)
         {
@@ -741,5 +821,66 @@ public sealed class ExecutionLedger
     {
         var json = JsonSerializer.Serialize(_doc, EngineJsonContext.Default.ExecutionLedgerDocument);
         AtomicFileWriter.WriteAllTextAtomic(_ledgerPath, json);
+        _lastDiskStamp = GetFileStamp(_ledgerPath);
+    }
+
+    private void ReloadIfChangedLocked()
+    {
+        var ledgerStamp = GetFileStamp(_ledgerPath);
+        if (ledgerStamp != _lastDiskStamp)
+        {
+            _doc = LoadOrInitialize(_installId);
+            _lastDiskStamp = ledgerStamp;
+        }
+
+        var eventsStamp = GetFileStamp(_eventsPath);
+        if (eventsStamp != _lastEventsDiskStamp)
+        {
+            _events.Clear();
+            LoadEvents();
+            _lastEventsDiskStamp = GetFileStamp(_eventsPath);
+        }
+        else if (_events.Count > 0 && _events[^1].Seq > _doc.LastEventSeq)
+        {
+            _doc.LastEventSeq = _events[^1].Seq;
+        }
+    }
+
+    private static (DateTime LastWriteUtc, long Length) GetFileStamp(string path)
+    {
+        if (!File.Exists(path))
+            return default;
+        var info = new FileInfo(path);
+        return (info.LastWriteTimeUtc, info.Length);
+    }
+
+    public void Dispose()
+    {
+        FileStream? lease;
+        bool releaseRegistry;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            lease = _runnerLeaseStream;
+            _runnerLeaseStream = null;
+            releaseRegistry = _ownsInProcessRunnerLease;
+            _ownsInProcessRunnerLease = false;
+        }
+
+        if (lease is not null)
+        {
+            try { lease.Dispose(); } catch { }
+        }
+
+        if (releaseRegistry)
+        {
+            var normalizedLeasePath = Path.GetFullPath(_runnerLeasePath);
+            lock (RunnerLeaseRegistryLock)
+            {
+                ActiveRunnerLeasePaths.Remove(normalizedLeasePath);
+            }
+        }
     }
 }

@@ -37,6 +37,7 @@ public sealed class CliEngineClient : IAsyncDisposable
         bool includeDemoDevices = false,
         string backendMode = "dry-run",
         MaaBackendOptions? maaOptions = null,
+        bool enableExecutionHost = true,
         CancellationToken cancellationToken = default)
     {
         var fullRoot = Path.GetFullPath(rootDirectory);
@@ -53,7 +54,7 @@ public sealed class CliEngineClient : IAsyncDisposable
             }
         }
 
-        var runtime = CreateRuntime(fullRoot, assetsDirectory, includeDemoDevices, backendMode, maaOptions);
+        var runtime = CreateRuntime(fullRoot, assetsDirectory, includeDemoDevices, backendMode, maaOptions, enableExecutionHost);
         return new CliEngineClient(runtime, ownsRuntime: true, pipeClient: null);
     }
 
@@ -62,7 +63,8 @@ public sealed class CliEngineClient : IAsyncDisposable
         string? assetsDirectory = null,
         bool includeDemoDevices = false,
         string backendMode = "dry-run",
-        MaaBackendOptions? maaOptions = null)
+        MaaBackendOptions? maaOptions = null,
+        bool enableExecutionHost = true)
     {
         var fullRoot = Path.GetFullPath(rootDirectory);
         var normalizedBackend = NormalizeBackendMode(backendMode);
@@ -113,7 +115,8 @@ public sealed class CliEngineClient : IAsyncDisposable
                     all.AddRange(maaChecks);
                     all.AddRange(nativeDiagChecks);
                     return all;
-                });
+                },
+                enableExecutionHost: enableExecutionHost);
         }
 
         var dryRunNativeDiagChecks = NativeAgentCatalog.Default.BuildDiagnosticChecks(
@@ -164,7 +167,8 @@ public sealed class CliEngineClient : IAsyncDisposable
                         : null));
                 checks.AddRange(dryRunNativeDiagChecks);
                 return checks;
-            });
+            },
+            enableExecutionHost: enableExecutionHost);
     }
 
     public static string NormalizeBackendMode(string? raw)

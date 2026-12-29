@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Haa.Engine.NativeAgent.Vision;
 
@@ -67,12 +68,23 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
     private static readonly byte[] FlatBinaryMagic = [(byte)'H', (byte)'A', (byte)'A', (byte)'V', (byte)'2', (byte)'B', (byte)'0', (byte)'1'];
     private static readonly byte[] ZeroPad64 = new byte[64];
 
-    private readonly object _disposeLock = new();
     private MemoryMappedFile? _mmf;
     private MemoryMappedViewAccessor? _accessor;
+    private SafeMemoryMappedViewHandle? _viewHandle;
     private byte* _mappedPtr;
     private long _mappedLength;
-    private bool _disposed;
+    private int _pinRefCount;
+    private int _disposedFlag;
+    private bool _disposed => Volatile.Read(ref _disposedFlag) != 0;
+
+    public readonly struct ReadLease : IDisposable
+    {
+        private readonly AvatarIndexV2? _owner;
+
+        internal ReadLease(AvatarIndexV2? owner) => _owner = owner;
+
+        public void Dispose() => _owner?.ReleaseRef(disposing: true);
+    }
 
     private readonly long _charY24Offset, _charY24Len;
     private readonly long _charC8Offset, _charC8Len;
@@ -297,8 +309,10 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
         ArSvdDim = arSvdDim;
         _mmf = mmf;
         _accessor = accessor;
+        _viewHandle = accessor?.SafeMemoryMappedViewHandle;
         _mappedPtr = mappedPtr;
         _mappedLength = mappedLength;
+        _pinRefCount = mappedPtr is not null ? 1 : 0;
         _charY24Offset = charY24Range.Offset; _charY24Len = charY24Range.Length;
         _charC8Offset = charC8Range.Offset; _charC8Len = charC8Range.Length;
         _svdBasisTOffset = svdBasisTRange.Offset; _svdBasisTLen = svdBasisTRange.Length;
@@ -347,37 +361,73 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    public ReadLease EnterReadLease()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(AvatarIndexV2));
+
+        if (_mappedPtr is null || _viewHandle is null)
+            return default;
+
+        while (true)
+        {
+            var count = Volatile.Read(ref _pinRefCount);
+            if (count <= 0 || _disposed)
+                throw new ObjectDisposedException(nameof(AvatarIndexV2));
+            if (Interlocked.CompareExchange(ref _pinRefCount, count + 1, count) == count)
+            {
+                if (_disposed)
+                {
+                    ReleaseRef(disposing: true);
+                    throw new ObjectDisposedException(nameof(AvatarIndexV2));
+                }
+                return new ReadLease(this);
+            }
+        }
+    }
+
+    private void ReleaseRef(bool disposing)
+    {
+        if (Interlocked.Decrement(ref _pinRefCount) != 0)
+            return;
+
+        var viewHandle = Interlocked.Exchange(ref _viewHandle, null);
+        _mappedPtr = null;
+        if (viewHandle is not null)
+        {
+            try { viewHandle.ReleasePointer(); } catch { }
+        }
+        if (disposing)
+        {
+            var accessor = Interlocked.Exchange(ref _accessor, null);
+            var mmf = Interlocked.Exchange(ref _mmf, null);
+            try { accessor?.Dispose(); } catch { }
+            try { mmf?.Dispose(); } catch { }
+        }
+    }
+
     private void Dispose(bool disposing)
     {
-        lock (_disposeLock)
-        {
-            if (_disposed)
-                return;
-            _disposed = true;
-            if (_accessor is not null && _mappedPtr is not null)
-            {
-                try { _accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { }
-                _mappedPtr = null;
-            }
-            if (disposing)
-            {
-                try { _accessor?.Dispose(); } catch { }
-                try { _mmf?.Dispose(); } catch { }
-            }
-            _accessor = null;
-            _mmf = null;
-        }
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
+            return;
+        if (_viewHandle is not null)
+            ReleaseRef(disposing);
     }
 
     private ReadOnlySpan<T> GetMappedSpan<T>(long offset, long byteLen) where T : unmanaged
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_mappedPtr is null || offset < 0 || byteLen < 0 || offset + byteLen > _mappedLength)
+        if (Volatile.Read(ref _pinRefCount) <= 0)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            throw new InvalidOperationException("AvatarIndexV2 memory-mapped view is invalid or disposed.");
+        }
+        var ptr = _mappedPtr;
+        if (ptr is null || offset < 0 || byteLen < 0 || offset > _mappedLength || byteLen > _mappedLength - offset)
             throw new InvalidOperationException("AvatarIndexV2 memory-mapped view is invalid or disposed.");
         if (byteLen == 0)
             return ReadOnlySpan<T>.Empty;
         var count = checked((int)(byteLen / sizeof(T)));
-        return new ReadOnlySpan<T>(_mappedPtr + offset, count);
+        return new ReadOnlySpan<T>(ptr + offset, count);
     }
 
     private byte[] ReadMappedBytes(long offset, long byteLen) => GetMappedSpan<byte>(offset, byteLen).ToArray();
@@ -659,7 +709,7 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
                 var entryPos = HeaderSizeBytes + i * 16;
                 var off = BinaryPrimitives.ReadInt64LittleEndian(head.Slice(entryPos, 8));
                 var len = BinaryPrimitives.ReadInt64LittleEndian(head.Slice(entryPos + 8, 8));
-                if (off < prevEnd || len < 0 || (off & 63) != 0 || off + len > fileLen)
+                if (off < prevEnd || off < 0 || len < 0 || (off & 63) != 0 || off > fileLen || len > fileLen - off)
                     throw new InvalidDataException($"Invalid section {i} range [{off}, +{len}) in flat binary.");
                 ranges[i] = (off, len);
                 prevEnd = off + len;
@@ -768,6 +818,17 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
                     throw new InvalidDataException($"Vocab index out of range at char {i} in flat binary.");
             }
 
+            ValidateCrossTableInvariants(
+                charCount,
+                groupMemberOffsets,
+                groupMemberIndices,
+                groupKeys,
+                charGroupIds,
+                bankByGroup,
+                ccCharToPos,
+                ccRefEnergy,
+                ccMaskBits);
+
             var result = new AvatarIndexV2(
                 sourcePath: fullPath,
                 formatVersion: formatVersion,
@@ -830,6 +891,74 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
             mmf?.Dispose();
             fs?.Dispose();
         }
+    }
+
+    private static void ValidateCrossTableInvariants(
+        int charCount,
+        int[] groupMemberOffsets,
+        int[] groupMemberIndices,
+        string[] groupKeys,
+        short[] charGroupIds,
+        IReadOnlyDictionary<int, AvatarChromaBank> bankByGroup,
+        short[] ccCharToPos,
+        float[] ccRefEnergy,
+        byte[] ccMaskBits)
+    {
+        if (groupMemberOffsets.Length < 1 || groupMemberOffsets[0] != 0)
+            throw new InvalidDataException("groupMemberOffsets must have length >= 1 and start at 0.");
+        if (groupKeys.Length > 0 && groupMemberOffsets.Length != groupKeys.Length + 1)
+            throw new InvalidDataException($"groupMemberOffsets length {groupMemberOffsets.Length} does not match groupKeys length + 1 ({groupKeys.Length + 1}).");
+
+        for (var g = 0; g < groupMemberOffsets.Length; g++)
+        {
+            var off = groupMemberOffsets[g];
+            if (off < 0 || off > groupMemberIndices.Length)
+                throw new InvalidDataException($"groupMemberOffsets[{g}]={off} out of range [0, {groupMemberIndices.Length}].");
+            if (g > 0 && off < groupMemberOffsets[g - 1])
+                throw new InvalidDataException($"groupMemberOffsets is not monotonic at index {g}: {groupMemberOffsets[g - 1]} > {off}.");
+        }
+
+        for (var p = 0; p < groupMemberIndices.Length; p++)
+        {
+            if ((uint)groupMemberIndices[p] >= (uint)charCount)
+                throw new InvalidDataException($"groupMemberIndices[{p}]={groupMemberIndices[p]} out of range [0, {charCount}).");
+        }
+
+        var maxGroupCount = groupMemberOffsets.Length - 1;
+        for (var i = 0; i < charCount; i++)
+        {
+            if (charGroupIds[i] < 0 || charGroupIds[i] >= maxGroupCount)
+                throw new InvalidDataException($"charGroupIds[{i}]={charGroupIds[i]} out of range [0, {maxGroupCount}).");
+        }
+
+        foreach (var bank in bankByGroup.Values)
+        {
+            for (var p = 0; p < bank.Ys.Length; p++)
+            {
+                if (bank.Ys[p] >= 16 || bank.Xs[p] >= 16)
+                    throw new InvalidDataException($"Chroma bank coordinate ({bank.Ys[p]}, {bank.Xs[p]}) must be < 16.");
+            }
+            for (var m = 0; m < bank.MemberCharIndices.Length; m++)
+            {
+                if ((uint)bank.MemberCharIndices[m] >= (uint)charCount)
+                    throw new InvalidDataException($"Chroma bank member index {bank.MemberCharIndices[m]} out of range [0, {charCount}).");
+            }
+            var requiredProtos = checked((long)bank.MemberCharIndices.Length * bank.Ys.Length * 2);
+            if (bank.MemberProtos.Length < requiredProtos)
+                throw new InvalidDataException($"Chroma bank MemberProtos length {bank.MemberProtos.Length} is smaller than required {requiredProtos}.");
+        }
+
+        if (ccCharToPos.Length != charCount)
+            throw new InvalidDataException($"colorcheckCharToPos length {ccCharToPos.Length} does not match charCount {charCount}.");
+        for (var i = 0; i < ccCharToPos.Length; i++)
+        {
+            var pos = ccCharToPos[i];
+            if (pos != -1 && (uint)pos >= (uint)ccRefEnergy.Length)
+                throw new InvalidDataException($"colorcheckCharToPos[{i}]={pos} out of range [-1, {ccRefEnergy.Length}).");
+        }
+        var expectedMaskLen = checked(ccRefEnergy.Length * 32);
+        if (ccMaskBits.Length != expectedMaskLen)
+            throw new InvalidDataException($"colorcheckMaskBits length {ccMaskBits.Length} does not match expected {expectedMaskLen}.");
     }
 
     private static long Align64(long value) => (value + 63L) & ~63L;
@@ -1684,7 +1813,7 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
         var dst = new float[arr.ElementCount];
         var span = arr.RawBytes.AsSpan(arr.DataOffset);
         var be = IsBigEndian(arr.Descr);
-        var kind = arr.Descr[1];
+        var kind = GetDtypeKind(arr.Descr);
 
         if (kind == 'f' && arr.ItemSize == 4)
         {
@@ -1721,7 +1850,7 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
     private static string[] ReadStringArray(NpyArray arr, bool lower)
     {
         var dst = new string[arr.ElementCount];
-        var kind = arr.Descr[1];
+        var kind = GetDtypeKind(arr.Descr);
         var itemSize = arr.ItemSize;
         var span = arr.RawBytes.AsSpan(arr.DataOffset);
 
@@ -1763,6 +1892,8 @@ public sealed unsafe class AvatarIndexV2 : IDisposable
                     var cp = be
                         ? BinaryPrimitives.ReadInt32BigEndian(row.Slice(c * 4, 4))
                         : BinaryPrimitives.ReadInt32LittleEndian(row.Slice(c * 4, 4));
+                    if ((uint)cp > 0x10FFFFu || (cp >= 0xD800 && cp <= 0xDFFF))
+                        throw new InvalidDataException($"Invalid UTF-32 codepoint 0x{cp:X} in string array.");
                     sb.Append(char.ConvertFromUtf32(cp));
                 }
                 var s = sb.ToString();

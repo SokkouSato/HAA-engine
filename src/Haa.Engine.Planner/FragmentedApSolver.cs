@@ -1,3 +1,4 @@
+using System.Buffers;
 using Haa.Engine.Abstractions;
 
 namespace Haa.Engine.Planner;
@@ -51,102 +52,115 @@ public static class FragmentedApSolver
         }
 
         var cappedBudget = Math.Min(budgetAp, MaxDpBudgetAp);
-        var reachable = new bool[cappedBudget + 1];
-        var bestUtility = new double[cappedBudget + 1];
-        var bestRuns = new int[cappedBudget + 1];
-        var lastStage = new int[cappedBudget + 1];
-        var prevAp = new int[cappedBudget + 1];
-
-        Array.Fill(bestRuns, int.MaxValue);
-        Array.Fill(lastStage, -1);
-        Array.Fill(prevAp, -1);
-
-        reachable[0] = true;
-        bestUtility[0] = 0.0;
-        bestRuns[0] = 0;
-
-        for (var a = 1; a <= cappedBudget; a++)
+        var dpLen = cappedBudget + 1;
+        var reachable = ArrayPool<bool>.Shared.Rent(dpLen);
+        var bestUtility = ArrayPool<double>.Shared.Rent(dpLen);
+        var bestRuns = ArrayPool<int>.Shared.Rent(dpLen);
+        var lastStage = ArrayPool<int>.Shared.Rent(dpLen);
+        var prevAp = ArrayPool<int>.Shared.Rent(dpLen);
+        try
         {
-            for (var s = 0; s < validStages.Count; s++)
+            Array.Clear(reachable, 0, dpLen);
+            Array.Clear(bestUtility, 0, dpLen);
+            Array.Fill(bestRuns, int.MaxValue, 0, dpLen);
+            Array.Fill(lastStage, -1, 0, dpLen);
+            Array.Fill(prevAp, -1, 0, dpLen);
+
+            reachable[0] = true;
+            bestUtility[0] = 0.0;
+            bestRuns[0] = 0;
+
+            for (var a = 1; a <= cappedBudget; a++)
             {
-                var stage = validStages[s];
-                var cost = stage.ApCost;
-                if (cost > a)
-                    continue;
-
-                var prev = a - cost;
-                if (!reachable[prev])
-                    continue;
-
-                var candUtility = bestUtility[prev] + stage.Utility;
-                var candRuns = bestRuns[prev] + 1;
-
-                var isBetter = !reachable[a]
-                    || candUtility > bestUtility[a] + UtilityEpsilon
-                    || (Math.Abs(candUtility - bestUtility[a]) <= UtilityEpsilon && candRuns < bestRuns[a]);
-
-                if (isBetter)
+                for (var s = 0; s < validStages.Count; s++)
                 {
-                    reachable[a] = true;
-                    bestUtility[a] = candUtility;
-                    bestRuns[a] = candRuns;
-                    lastStage[a] = s;
-                    prevAp[a] = prev;
+                    var stage = validStages[s];
+                    var cost = stage.ApCost;
+                    if (cost > a)
+                        continue;
+
+                    var prev = a - cost;
+                    if (!reachable[prev])
+                        continue;
+
+                    var candUtility = bestUtility[prev] + stage.Utility;
+                    var candRuns = bestRuns[prev] + 1;
+
+                    var isBetter = !reachable[a]
+                        || candUtility > bestUtility[a] + UtilityEpsilon
+                        || (Math.Abs(candUtility - bestUtility[a]) <= UtilityEpsilon && candRuns < bestRuns[a]);
+
+                    if (isBetter)
+                    {
+                        reachable[a] = true;
+                        bestUtility[a] = candUtility;
+                        bestRuns[a] = candRuns;
+                        lastStage[a] = s;
+                        prevAp[a] = prev;
+                    }
                 }
             }
-        }
 
-        var bestSpent = 0;
-        for (var a = cappedBudget; a >= 0; a--)
-        {
-            if (reachable[a])
+            var bestSpent = 0;
+            for (var a = cappedBudget; a >= 0; a--)
             {
-                bestSpent = a;
-                break;
+                if (reachable[a])
+                {
+                    bestSpent = a;
+                    break;
+                }
             }
-        }
 
-        if (bestSpent == 0)
-        {
+            if (bestSpent == 0)
+            {
+                return new ApKnapsackResult(
+                    BudgetAp: budgetAp,
+                    Runs: [],
+                    TotalSpentAp: 0,
+                    RemainingAp: budgetAp,
+                    TotalUtility: 0.0,
+                    TotalRunCount: 0);
+            }
+
+            var counts = new int[validStages.Count];
+            var cursor = bestSpent;
+            while (cursor > 0)
+            {
+                var stageIdx = lastStage[cursor];
+                counts[stageIdx]++;
+                cursor = prevAp[cursor];
+            }
+
+            var runs = new List<ApPlannedRun>();
+            for (var s = 0; s < validStages.Count; s++)
+            {
+                if (counts[s] <= 0)
+                    continue;
+
+                var stage = validStages[s];
+                runs.Add(new ApPlannedRun(
+                    StageId: stage.StageId,
+                    Label: stage.Label,
+                    Count: counts[s],
+                    ApCost: stage.ApCost));
+            }
+
             return new ApKnapsackResult(
                 BudgetAp: budgetAp,
-                Runs: [],
-                TotalSpentAp: 0,
-                RemainingAp: budgetAp,
-                TotalUtility: 0.0,
-                TotalRunCount: 0);
+                Runs: runs,
+                TotalSpentAp: bestSpent,
+                RemainingAp: budgetAp - bestSpent,
+                TotalUtility: bestUtility[bestSpent],
+                TotalRunCount: bestRuns[bestSpent]);
         }
-
-        var counts = new int[validStages.Count];
-        var cursor = bestSpent;
-        while (cursor > 0)
+        finally
         {
-            var stageIdx = lastStage[cursor];
-            counts[stageIdx]++;
-            cursor = prevAp[cursor];
+            ArrayPool<bool>.Shared.Return(reachable);
+            ArrayPool<double>.Shared.Return(bestUtility);
+            ArrayPool<int>.Shared.Return(bestRuns);
+            ArrayPool<int>.Shared.Return(lastStage);
+            ArrayPool<int>.Shared.Return(prevAp);
         }
-
-        var runs = new List<ApPlannedRun>();
-        for (var s = 0; s < validStages.Count; s++)
-        {
-            if (counts[s] <= 0)
-                continue;
-
-            var stage = validStages[s];
-            runs.Add(new ApPlannedRun(
-                StageId: stage.StageId,
-                Label: stage.Label,
-                Count: counts[s],
-                ApCost: stage.ApCost));
-        }
-
-        return new ApKnapsackResult(
-            BudgetAp: budgetAp,
-            Runs: runs,
-            TotalSpentAp: bestSpent,
-            RemainingAp: budgetAp - bestSpent,
-            TotalUtility: bestUtility[bestSpent],
-            TotalRunCount: bestRuns[bestSpent]);
     }
 
     /// <summary>

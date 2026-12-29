@@ -23,6 +23,8 @@ public sealed class CatalogLoader
         "authkey",
         "shell",
         "command",
+        "exec",
+        "detach",
         "preRunScript",
         "postRunScript",
         "childExec"
@@ -280,7 +282,8 @@ public sealed class CatalogLoader
                     Label: i.Label,
                     Default: i.Default,
                     PipelineType: i.PipelineType,
-                    Verify: i.Verify)).ToList());
+                    Verify: i.Verify)).ToList(),
+                DefaultCases: opt.DefaultCases);
         }
 
         return new CatalogDescribeResult(
@@ -788,15 +791,25 @@ public sealed class CatalogLoader
         {
             foreach (var (key, value) in obj)
             {
+                if ((string.Equals(key, "action", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(key, "type", StringComparison.OrdinalIgnoreCase)) &&
+                    value is JsonValue jv &&
+                    jv.TryGetValue<string>(out var actionValue) &&
+                    string.Equals(actionValue.Trim(), "Command", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException(
+                        $"Override patch '{patchPath}' forbids '{key}': '{actionValue}'.");
+                }
+
                 if (string.Equals(key, "path", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(key, "template", StringComparison.OrdinalIgnoreCase))
+                    string.Equals(key, "template", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(key, "model", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(key, "image", StringComparison.OrdinalIgnoreCase))
                 {
                     ValidateSafePathNode(value, key, patchPath);
                 }
-                else
-                {
-                    ValidatePipelineOverrideSafety(value, patchPath);
-                }
+
+                ValidatePipelineOverrideSafety(value, patchPath);
             }
         }
         else if (node is JsonArray arr)

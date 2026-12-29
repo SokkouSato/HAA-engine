@@ -302,7 +302,8 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         long sinkId,
         MaaNativeCustomHandlerBinding? customHandlerBinding,
         NativeTeardownOps teardownOps,
-        Func<MaaCustomHandlerRegistry, nint, string?, MaaNativeCustomHandlerBinding>? attachCustomHandlers = null)
+        Func<MaaCustomHandlerRegistry, nint, string?, MaaNativeCustomHandlerBinding>? attachCustomHandlers = null,
+        bool controllerBound = false)
     {
         _teardownOps = teardownOps ?? throw new ArgumentNullException(nameof(teardownOps));
         _attachCustomHandlers = attachCustomHandlers ?? (static (reg, res, sk) => reg.AttachToResource(res, sk));
@@ -311,6 +312,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         _controller = controllerHandle;
         _agentClient = agentClientHandle;
         _sinkId = sinkId;
+        _controllerBound = controllerBound;
         _customHandlerBinding = customHandlerBinding;
         _eventSinkState = new TaskerEventSinkState(evt => TaskerEvent?.Invoke(evt), TryDispatchCallbackException);
         _eventSinkPin = GCHandle.Alloc(_eventSinkState, GCHandleType.Normal);
@@ -383,6 +385,18 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
     public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry)
         => RegisterCustomHandlers(registry, sessionKey: null);
 
+    private void RetireBinding(MaaNativeCustomHandlerBinding? binding)
+    {
+        if (binding is null)
+            return;
+
+        try { binding.UnregisterHandlers(); } catch { }
+        lock (_lock)
+        {
+            _lateUnregisteredBindings.Add(binding);
+        }
+    }
+
     public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry, string? sessionKey)
     {
         ArgumentNullException.ThrowIfNull(registry);
@@ -401,7 +415,7 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         MaaNativeCustomHandlerBinding? displacedBinding = null;
         try
         {
-            oldBinding?.Dispose();
+            RetireBinding(oldBinding);
 
             if (registry.Count == 0 || res == nint.Zero)
                 return 0;
@@ -428,15 +442,11 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
                 // calling ResourceDestroy(res), so res is still alive. Perform phase 1
                 // (UnregisterHandlers) now outside _lock, then hand the binding to Dispose()
                 // so phase 2 (ReleasePins) executes strictly after ResourceDestroy(res).
-                try { binding.UnregisterHandlers(); } catch { }
-                lock (_lock)
-                {
-                    _lateUnregisteredBindings.Add(binding);
-                }
+                RetireBinding(binding);
                 ThrowIfDisposed();
             }
 
-            displacedBinding?.Dispose();
+            RetireBinding(displacedBinding);
             return binding.RegisteredActionCount + binding.RegisteredRecognitionCount;
         }
         finally
@@ -794,18 +804,36 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         }
     }
 
-    private void DestroyController()
+    internal void DestroyController()
     {
         nint oldCtrl;
+        nint oldTasker = nint.Zero;
+        long oldSink = 0;
         lock (_lock)
         {
             oldCtrl = _controller;
             _controller = nint.Zero;
+            if (_tasker != nint.Zero && _controllerBound)
+            {
+                oldTasker = _tasker;
+                _tasker = nint.Zero;
+                oldSink = _sinkId;
+                _sinkId = 0;
+            }
             _controllerBound = false;
             _controllerSinkRegistered = false;
         }
+        if (oldTasker != nint.Zero)
+        {
+            try { _teardownOps.TaskerPostStop(oldTasker); } catch { }
+            if (oldSink != 0)
+            {
+                try { _teardownOps.TaskerRemoveSink(oldTasker, oldSink); } catch { }
+            }
+            try { _teardownOps.TaskerDestroy(oldTasker); } catch { }
+        }
         if (oldCtrl != nint.Zero)
-            MaaNativeInterop.MaaControllerDestroy(oldCtrl);
+            _teardownOps.ControllerDestroy(oldCtrl);
     }
 
     private void DestroyAgentClient()

@@ -1,5 +1,8 @@
+using System.Buffers.Binary;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent.Customization;
+using Haa.Engine.NativeAgent.Rules;
+using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent.Tests;
 
@@ -12,6 +15,8 @@ internal static class Phase2CustomizationTests
         tests.Add(("Phase2: NativeAssetLocator.ResolveLayoutConfigPath workspace override precedence", TestLayoutConfigLocatorPrecedenceAsync));
         tests.Add(("Phase2: StopConditionVm compilation, evaluation, drops lookup, and bounds enforcement", TestStopConditionVmCompileAndEvaluateAsync));
         tests.Add(("Phase2: StopConditionVm Evaluate hot loop allocates 0 bytes", TestStopConditionVmZeroAllocHotLoopAsync));
+        tests.Add(("CarbonAudit P0-1/P1-1/P1-2: AvatarIndexV2 .hbin 64-bit overflow, cross-table invariants, and concurrent ReadLease + Dispose", TestAvatarIndexV2CarbonAuditHardeningAsync));
+        tests.Add(("CarbonAudit P2-6/P3-1: SupportRuleVm regex backrefs/unbounded quantifiers and TinyOcrBridge SliceFrameRoi bounds", TestRuleVmAndTinyOcrCarbonAuditHardeningAsync));
     }
 
     private static Task TestLayoutConfigScalingAsync()
@@ -345,6 +350,155 @@ internal static class Phase2CustomizationTests
         var delAfter = GC.GetAllocatedBytesForCurrentThread();
         Assert.Equal(10_000, hits);
         Assert.Equal(0L, delAfter - delBefore, "Expected 0 heap bytes allocated in Evaluate hot loop with DropLookup delegate.");
+
+        return Task.CompletedTask;
+    }
+
+    private static async Task TestAvatarIndexV2CarbonAuditHardeningAsync()
+    {
+        using var tmp = new TempDir();
+        var npzPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "mini_avatar_descriptors_v2.npz");
+        if (!File.Exists(npzPath))
+        {
+            var candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "Fixtures", "mini_avatar_descriptors_v2.npz"));
+            if (File.Exists(candidate))
+                npzPath = candidate;
+        }
+        Assert.True(File.Exists(npzPath), $"Missing fixture: {npzPath}");
+
+        using var orig = AvatarIndexV2.Load(npzPath);
+        var validHbin = Path.Combine(tmp.Root, "valid.hbin");
+        orig.SaveFlatBinary(validHbin);
+        var baseBytes = File.ReadAllBytes(validHbin);
+
+        // 1. P0-1: 64-bit off + len wraparound overflow in section directory MUST fail closed with InvalidDataException
+        var overflowBytes = (byte[])baseBytes.Clone();
+        // Section 0 directory entry is at offset 64: [offset:8][length:8]
+        BinaryPrimitives.WriteInt64LittleEndian(overflowBytes.AsSpan(64, 8), 512L);
+        BinaryPrimitives.WriteInt64LittleEndian(overflowBytes.AsSpan(72, 8), long.MaxValue - 256L);
+        var overflowPath = Path.Combine(tmp.Root, "overflow.hbin");
+        File.WriteAllBytes(overflowPath, overflowBytes);
+        var overflowThrew = false;
+        try { using var _ = AvatarIndexV2.LoadFlatBinary(overflowPath); }
+        catch (InvalidDataException) { overflowThrew = true; }
+        Assert.True(overflowThrew, "Expected InvalidDataException for 64-bit section length overflow.");
+        File.Delete(overflowPath); // Verifies handles were cleanly released on failure
+
+        // 2. P1-2: Cross-table out-of-bounds groupMemberIndices MUST fail closed and release handles
+        var badGroupBytes = (byte[])baseBytes.Clone();
+        var sec21Off = BinaryPrimitives.ReadInt64LittleEndian(badGroupBytes.AsSpan(64 + 21 * 16, 8));
+        var sec21Len = BinaryPrimitives.ReadInt64LittleEndian(badGroupBytes.AsSpan(64 + 21 * 16 + 8, 8));
+        Assert.True(sec21Len >= 4);
+        BinaryPrimitives.WriteInt32LittleEndian(badGroupBytes.AsSpan((int)sec21Off, 4), orig.CharCount + 99);
+        var badGroupPath = Path.Combine(tmp.Root, "bad_group.hbin");
+        File.WriteAllBytes(badGroupPath, badGroupBytes);
+        var badGroupThrew = false;
+        try { using var _ = AvatarIndexV2.LoadFlatBinary(badGroupPath); }
+        catch (InvalidDataException) { badGroupThrew = true; }
+        Assert.True(badGroupThrew, "Expected InvalidDataException for out-of-bounds groupMemberIndices.");
+        File.Delete(badGroupPath);
+
+        // 3. P1-2: Cross-table out-of-bounds colorcheckCharToPos MUST fail closed and release handles
+        var badCcBytes = (byte[])baseBytes.Clone();
+        var sec22Off = BinaryPrimitives.ReadInt64LittleEndian(badCcBytes.AsSpan(64 + 22 * 16, 8));
+        var sec22Len = BinaryPrimitives.ReadInt64LittleEndian(badCcBytes.AsSpan(64 + 22 * 16 + 8, 8));
+        Assert.True(sec22Len >= 2);
+        BinaryPrimitives.WriteInt16LittleEndian(badCcBytes.AsSpan((int)sec22Off, 2), (short)(orig.ColorcheckRefEnergy.Length + 50));
+        var badCcPath = Path.Combine(tmp.Root, "bad_cc.hbin");
+        File.WriteAllBytes(badCcPath, badCcBytes);
+        var badCcThrew = false;
+        try { using var _ = AvatarIndexV2.LoadFlatBinary(badCcPath); }
+        catch (InvalidDataException) { badCcThrew = true; }
+        Assert.True(badCcThrew, "Expected InvalidDataException for out-of-bounds colorcheckCharToPos.");
+        File.Delete(badCcPath);
+
+        // 4. P1-1: Concurrent EnterReadLease() + Dispose() keeps view alive until lease exits, then frees handle
+        var mmapIdx = AvatarIndexV2.LoadFlatBinary(validHbin);
+        var dummyFrame = new MaaBgrFrame(new byte[64 * 64 * 3], 64, 64, 3);
+        using (var lease = mmapIdx.EnterReadLease())
+        {
+            // Dispose while lease is held -> must NOT unmap while lease is active
+            await Task.Run(() => mmapIdx.Dispose());
+            Assert.True(mmapIdx.CharY24Span.Length > 0);
+            Assert.True(mmapIdx.ArY24Span.Length > 0);
+
+            // New leases after Dispose() must fail closed even while an existing lease is active
+            var newLeaseAfterDisposeThrew = false;
+            try { using var _ = mmapIdx.EnterReadLease(); }
+            catch (ObjectDisposedException) { newLeaseAfterDisposeThrew = true; }
+            Assert.True(newLeaseAfterDisposeThrew, "Expected ObjectDisposedException on new EnterReadLease after Dispose.");
+        }
+
+        // Now lease is released -> handle is unmapped, file is deletable, and IdentifyAvatar throws ObjectDisposedException
+        File.Delete(validHbin);
+        var postDisposeIdentifyThrew = false;
+        try { _ = AvatarIdentifierV2.IdentifyAvatar(dummyFrame, mmapIdx); }
+        catch (ObjectDisposedException) { postDisposeIdentifyThrew = true; }
+        Assert.True(postDisposeIdentifyThrew, "Expected ObjectDisposedException on IdentifyAvatar after Dispose.");
+
+        // Also stress-test concurrent IdentifyAvatar + IdentifyAr racing with Dispose() (never AVs/crashes)
+        var raceHbin = Path.Combine(tmp.Root, "race.hbin");
+        orig.SaveFlatBinary(raceHbin);
+        for (var iter = 0; iter < 5; iter++)
+        {
+            var raceIdx = AvatarIndexV2.LoadFlatBinary(raceHbin);
+            var startGate = new ManualResetEventSlim(false);
+            var readerTask = Task.Run(() =>
+            {
+                startGate.Wait();
+                try
+                {
+                    _ = AvatarIdentifierV2.IdentifyAvatar(dummyFrame, raceIdx);
+                    _ = AvatarIdentifierV2.IdentifyAr(dummyFrame, raceIdx);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Expected when Dispose wins the race before EnterReadLease().
+                }
+            });
+            var disposeTask = Task.Run(() =>
+            {
+                startGate.Wait();
+                raceIdx.Dispose();
+            });
+            startGate.Set();
+            await Task.WhenAll(readerTask, disposeTask);
+        }
+        File.Delete(raceHbin);
+    }
+
+    private static Task TestRuleVmAndTinyOcrCarbonAuditHardeningAsync()
+    {
+        // P2-6: Reject named backreferences (\k, \K) and > 2 unbounded quantifiers (.*.*.*x)
+        var badBackref1 = SupportRuleVm.CompileFilterExpression(@"char ~= 'a\\k<n>'");
+        Assert.False(badBackref1.IsValid, "Named backreference \\k must be rejected.");
+        var badBackref2 = SupportRuleVm.CompileFilterExpression(@"char ~= 'a\\K'");
+        Assert.False(badBackref2.IsValid, "Backreference/reset \\K must be rejected.");
+        var directBackrefThrew = false;
+        try { _ = SupportRuleVm.CompileSafeRegex(@"a\k<n>"); }
+        catch (FormatException) { directBackrefThrew = true; }
+        Assert.True(directBackrefThrew, "CompileSafeRegex must reject \\k<n>.");
+        var directCapKThrew = false;
+        try { _ = SupportRuleVm.CompileSafeRegex(@"a\K"); }
+        catch (FormatException) { directCapKThrew = true; }
+        Assert.True(directCapKThrew, "CompileSafeRegex must reject \\K.");
+        var polyRedos = SupportRuleVm.CompileFilterExpression(@"char ~= '.*.*.*x'");
+        Assert.False(polyRedos.IsValid, "Polynomial >2 unbounded quantifiers .*.*.*x must be rejected.");
+        var boundedOk = SupportRuleVm.CompileFilterExpression(@"char ~= 'foo.*bar.*baz'");
+        Assert.True(boundedOk.IsValid, $"<=2 unbounded quantifiers should be allowed: {boundedOk.Error}");
+
+        // P3-1: TinyOcrBridge.SliceFrameRoi rejects != 3 channels and 32-bit overflow ROI bounds
+        var fourChanFrame = new MaaBgrFrame(new byte[32 * 32 * 4], 32, 32, 4);
+        var chanThrew = false;
+        try { _ = TinyOcrBridge.SliceFrameRoi(fourChanFrame, new MaaRect(0, 0, 8, 8)); }
+        catch (ArgumentException) { chanThrew = true; }
+        Assert.True(chanThrew, "Expected ArgumentException for non-3-channel frame.");
+
+        var bgrFrame = new MaaBgrFrame(new byte[32 * 32 * 3], 32, 32, 3);
+        var overflowRoiThrew = false;
+        try { _ = TinyOcrBridge.SliceFrameRoi(bgrFrame, new MaaRect(int.MaxValue - 2, 0, 10, 8)); }
+        catch (ArgumentOutOfRangeException) { overflowRoiThrew = true; }
+        Assert.True(overflowRoiThrew, "Expected ArgumentOutOfRangeException for 32-bit ROI overflow.");
 
         return Task.CompletedTask;
     }

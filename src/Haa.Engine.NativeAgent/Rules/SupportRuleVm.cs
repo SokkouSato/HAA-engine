@@ -1247,6 +1247,7 @@ public static class SupportRuleVm
         var groups = new Stack<RegexGroupFrame>();
         RegexGroupFrame? lastClosed = null;
         var inCharClass = false;
+        var unboundedQuantifierCount = 0;
         var i = 0;
 
         while (i < pattern.Length)
@@ -1254,8 +1255,11 @@ public static class SupportRuleVm
             var ch = pattern[i];
             if (ch == '\\')
             {
-                if (i + 1 < pattern.Length && !inCharClass && pattern[i + 1] is >= '1' and <= '9')
+                if (i + 1 < pattern.Length && !inCharClass &&
+                    (pattern[i + 1] is (>= '1' and <= '9') or 'k' or 'K'))
+                {
                     throw new FormatException($"Backreferences are forbidden in regex '{pattern}'.");
+                }
                 i += (i + 1 < pattern.Length) ? 2 : 1;
                 lastClosed = null;
                 continue;
@@ -1333,8 +1337,14 @@ public static class SupportRuleVm
                 continue;
             }
 
-            if (TryReadQuantifier(pattern, i, out var nextIdx, out var isRepeating, out var isVariable))
+            if (TryReadQuantifier(pattern, i, out var nextIdx, out var isRepeating, out var isVariable, out var isUnbounded))
             {
+                if (isUnbounded)
+                {
+                    unboundedQuantifierCount++;
+                    if (unboundedQuantifierCount > 2)
+                        throw new FormatException($"Too many unbounded quantifiers in regex '{pattern}'.");
+                }
                 if (isRepeating && lastClosed is not null)
                 {
                     if (lastClosed.ContainsQuantifier)
@@ -1360,17 +1370,20 @@ public static class SupportRuleVm
         int index,
         out int nextIndex,
         out bool isRepeating,
-        out bool isVariable)
+        out bool isVariable,
+        out bool isUnbounded)
     {
         nextIndex = index;
         isRepeating = false;
         isVariable = false;
+        isUnbounded = false;
 
         var ch = pattern[index];
         if (ch is '*' or '+' or '?')
         {
             isRepeating = ch is '*' or '+';
             isVariable = true;
+            isUnbounded = ch is '*' or '+';
             nextIndex = index + 1;
             if (nextIndex < pattern.Length && pattern[nextIndex] == '?')
                 nextIndex++;
@@ -1407,6 +1420,7 @@ public static class SupportRuleVm
                     nextIndex++;
                 isRepeating = maxVal > 1;
                 isVariable = isRepeating || minVal != maxVal;
+                isUnbounded = maxVal == int.MaxValue;
                 return true;
             }
         }

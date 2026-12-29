@@ -229,6 +229,15 @@ public sealed class AdbDeviceProvider : IDeviceProvider
 
         // Inspect focused window/activity before capturing any pixels.
         var screenTag = await InspectCurrentScreenTagAsync(adbPath, serial, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(screenTag))
+        {
+            return FailCapture(
+                "AUTH_SCREEN_BLOCKED",
+                "Screen capture blocked because focused window/activity could not be verified via dumpsys (fail-closed auth guard).",
+                serial,
+                screenTag,
+                now);
+        }
         if (IsBlockedScreen(screenTag))
         {
             return FailCapture(

@@ -110,10 +110,19 @@ public sealed class StdioRpcServer
         // Map RPC method names to PermissionPolicy tool gates (permanent blacklist enforced).
         var mappedTool = method switch
         {
+            "host.ping" => "haa_diagnose_inspect",
+            "diagnose.inspect" => "haa_diagnose_inspect",
+            "catalog.describe" => "haa_catalog_describe",
+            "state.snapshot" => "haa_state_snapshot",
+            "device.discover" => "haa_device_discover",
+            "device.capture_screen" => "haa_device_capture_screen",
+            "inventory.query" => "haa_inventory_query",
+            "inventory.import" => "haa_inventory_import",
+            "plan.ap" => "haa_plan_ap",
+            "run.preview" => "haa_run_preview",
             "run.submit" => "haa_run_submit",
             "run.cancel" => "haa_run_cancel",
-            "inventory.import" => "haa_inventory_import",
-            "device.capture_screen" => "haa_device_capture_screen",
+            "events.read" => "haa_events_read",
             _ => null
         };
         if (mappedTool is not null)

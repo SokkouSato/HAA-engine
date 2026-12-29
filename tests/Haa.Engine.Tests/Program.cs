@@ -11,5 +11,6 @@ MaaAdapterTests.Register(runner);
 DiagnosticsTests.Register(runner);
 Phase1HardeningTests.Register(runner);
 Phase2CoreAndMaaTests.Register(runner);
+CarbonAuditHardeningTests.Register(runner);
 
 return await runner.RunAsync();

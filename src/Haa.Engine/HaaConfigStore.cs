@@ -14,6 +14,7 @@ public sealed class HaaConfigStore
 
     private readonly object _lock = new();
     private readonly string _configPath;
+    private readonly string _lockPath;
 
     public HaaConfigStore(string workspaceRoot)
     {
@@ -21,7 +22,9 @@ public sealed class HaaConfigStore
             throw new ArgumentException("Workspace root directory must not be empty.", nameof(workspaceRoot));
 
         var fullRoot = Path.GetFullPath(workspaceRoot);
-        _configPath = Path.Combine(fullRoot, "data", "config.json");
+        var dataDir = Path.Combine(fullRoot, "data");
+        _configPath = Path.Combine(dataDir, "config.json");
+        _lockPath = Path.Combine(dataDir, "config.lock");
     }
 
     public string ConfigPath => _configPath;
@@ -77,6 +80,7 @@ public sealed class HaaConfigStore
     public HaaConfig Load()
     {
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
             return LoadLocked();
         }
@@ -88,6 +92,7 @@ public sealed class HaaConfigStore
         var normalized = ValidateAndNormalize(config, forLoad: false);
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
             PersistLocked(normalized);
         }
@@ -99,6 +104,7 @@ public sealed class HaaConfigStore
         var validatedName = ValidateProfileName(profile.Name, nameof(profile));
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
             var current = LoadLocked();
             var profiles = new Dictionary<string, HaaProfile>(StringComparer.Ordinal);
@@ -127,6 +133,7 @@ public sealed class HaaConfigStore
             ValidateProfileName(profileName, nameof(profileName));
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
             var config = LoadLocked();
             var target = profileName ?? config.DefaultProfile;
@@ -156,6 +163,7 @@ public sealed class HaaConfigStore
         var validatedName = ValidateProfileName(profileName, nameof(profileName));
 
         lock (_lock)
+        using (WorkspaceFileLock.Acquire(_lockPath))
         {
             var current = LoadLocked();
             if (current.Profiles is null || !current.Profiles.ContainsKey(validatedName))
@@ -187,8 +195,7 @@ public sealed class HaaConfigStore
         if (!File.Exists(_configPath))
             return CreateEmptyConfig();
 
-        var json = File.ReadAllText(_configPath, Encoding.UTF8);
-        var parsed = JsonSerializer.Deserialize(json, EngineJsonContext.Default.HaaConfig);
+        var parsed = AtomicFileReader.ReadJsonWithBackupFallback(_configPath, EngineJsonContext.Default.HaaConfig);
         if (parsed is null)
             throw new InvalidDataException("Config JSON root must be an object, not null.");
 

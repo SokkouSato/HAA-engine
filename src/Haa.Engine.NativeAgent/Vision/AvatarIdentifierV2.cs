@@ -167,7 +167,11 @@ public static class AvatarIdentifierV2
         if (rw < 8 || rh < 8)
             return Rejected("invalid_crop");
 
-        if (index is null || index.CharCount == 0)
+        if (index is null)
+            return Rejected("no_index");
+
+        using var _lease = index.EnterReadLease();
+        if (index.CharCount == 0)
             return Rejected("no_index");
 
         var nTotal = index.CharCount;
@@ -669,7 +673,11 @@ public static class AvatarIdentifierV2
         var ry = Math.Clamp(region.Y, 0, frame.Height);
         var rw = Math.Clamp(region.Width, 0, frame.Width - rx);
         var rh = Math.Clamp(region.Height, 0, frame.Height - ry);
-        if (rw < 8 || rh < 8 || index is null || index.ArCount == 0)
+        if (rw < 8 || rh < 8 || index is null)
+            return new ArIdentifyResult(false, null, 0f, 0f, null);
+
+        using var _lease = index.EnterReadLease();
+        if (index.ArCount == 0)
             return new ArIdentifyResult(false, null, 0f, 0f, null);
 
         var nAr = index.ArCount;
@@ -780,7 +788,11 @@ public static class AvatarIdentifierV2
         string? expectedElement = null,
         AvatarIndexV2? index = null)
     {
-        if (image is null || image.Channels < 3 || index is null || index.CharCount == 0)
+        if (image is null || image.Channels < 3 || index is null)
+            return true;
+
+        using var _lease = index.EnterReadLease();
+        if (index.CharCount == 0)
             return true;
 
         var name = (expectedName ?? "").Trim().ToLowerInvariant();

@@ -28,7 +28,8 @@ public sealed class EngineRuntime : IAsyncDisposable
         string? assetsDirectory = null,
         IExecutionBackend? backend = null,
         IDeviceProvider? deviceProvider = null,
-        Func<CancellationToken, Task<IReadOnlyList<DiagnosticCheck>>>? diagnosticProbeAsync = null)
+        Func<CancellationToken, Task<IReadOnlyList<DiagnosticCheck>>>? diagnosticProbeAsync = null,
+        bool enableExecutionHost = true)
     {
         RootDirectory = Path.GetFullPath(rootDirectory);
         Directory.CreateDirectory(RootDirectory);
@@ -40,7 +41,7 @@ public sealed class EngineRuntime : IAsyncDisposable
         InstallHash = PathHashing.ComputeInstallPathHash(RootDirectory);
         CatalogLoader = new CatalogLoader(RootDirectory);
         PreviewService = new RunPreviewService(CatalogLoader, AssetsDirectory);
-        Ledger = new ExecutionLedger(RootDirectory);
+        Ledger = new ExecutionLedger(RootDirectory, recoverOnStartup: enableExecutionHost);
         Coordinator = new RunCoordinator(RootDirectory, PreviewService, Ledger, backend);
         StateReader = new AppStateReader();
         Inventory = new InventoryStore(RootDirectory);
@@ -88,5 +89,9 @@ public sealed class EngineRuntime : IAsyncDisposable
             Inventory: invSummary);
     }
 
-    public ValueTask DisposeAsync() => Coordinator.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        await Coordinator.DisposeAsync().ConfigureAwait(false);
+        Ledger.Dispose();
+    }
 }
