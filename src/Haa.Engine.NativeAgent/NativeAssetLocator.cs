@@ -8,6 +8,7 @@ public sealed class NativeAssetLocator
 {
     public const string AvatarIndexFileName = "avatar_descriptors_v2.npz";
     public const string AvatarIndexBinaryFileName = "avatar_descriptors_v2.hbin";
+    public const string LayoutConfigFileName = "layout.v1.json";
 
     public string WorkspaceRoot { get; }
     public string? AssetsDirectory { get; }
@@ -269,6 +270,29 @@ public sealed class NativeAssetLocator
         }
 
         return roots;
+    }
+
+    public string? ResolveLayoutConfigPath(string? explicitPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
+            return Path.GetFullPath(explicitPath);
+
+        // Workspace overrides always take precedence over shared external --assets layout data.
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+        {
+            var workspaceOverride = Path.Combine(WorkspaceRoot, "overrides", LayoutConfigFileName);
+            if (File.Exists(workspaceOverride))
+                return Path.GetFullPath(workspaceOverride);
+        }
+
+        if (!string.IsNullOrWhiteSpace(AssetsDirectory))
+        {
+            var assetsLayout = Path.Combine(AssetsDirectory, "data", LayoutConfigFileName);
+            if (File.Exists(assetsLayout))
+                return Path.GetFullPath(assetsLayout);
+        }
+
+        return null;
     }
 
     private static string? NormalizeDirectoryPath(string? rawPath)
