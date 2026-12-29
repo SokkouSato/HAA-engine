@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      require_tiny_ocr:
+        description: "Require verified TinyOCR bundle (haa_ocr_tiny.dll, rec_v6_tiny.f16.bin, keys_v6_tiny.txt) in release zip and eager-load doctor gate"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -97,15 +102,20 @@ jobs:
           dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -p:Version=${{ steps.ver.outputs.assembly_version }} -warnaserror -o release/bin
 
       - name: Package zip archive and SHA256SUMS.txt
+        id: package
         shell: pwsh
         env:
           HAA_ASSETS_DIR_VAR: ${{ vars.HAA_ASSETS_DIR }}
           HAA_LEGACY_REPO_DIR_VAR: ${{ vars.HAA_LEGACY_REPO_DIR }}
           HAA_MAA_DIR_VAR: ${{ vars.HAA_MAA_DIR }}
+          HAA_TINY_OCR_DIR_VAR: ${{ vars.HAA_TINY_OCR_DIR }}
+          HAA_TINY_OCR_SHA256_MANIFEST_VAR: ${{ vars.HAA_TINY_OCR_SHA256_MANIFEST }}
+          REQUIRE_TINY_OCR_INPUT: ${{ github.event.inputs.require_tiny_ocr }}
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $stage = "release/stage"
           $outDir = "release/out"
+          $requireTinyOcr = ($env:REQUIRE_TINY_OCR_INPUT -eq "true")
           if (Test-Path $stage) {
             Remove-Item -Path $stage -Recurse -Force
           }
@@ -147,27 +157,124 @@ jobs:
                 Copy-Item $srcDir $dstDir -Recurse -Force
               }
             }
-            $srcTinyDir = Join-Path $assetSource "model/ocr_tiny"
-            if (Test-Path $srcTinyDir -PathType Container) {
-              $dstTinyDir = Join-Path $stageAssets "model/ocr_tiny"
-              $tinyWhitelist = @("haa_ocr_tiny.dll", "rec_v6_tiny.f16.bin", "keys_v6_tiny.txt")
-              $copiedTiny = 0
-              foreach ($tinyFile in $tinyWhitelist) {
-                $srcTiny = Join-Path $srcTinyDir $tinyFile
-                if (Test-Path $srcTiny -PathType Leaf) {
-                  New-Item -ItemType Directory -Force -Path $dstTinyDir | Out-Null
-                  Copy-Item $srcTiny (Join-Path $dstTinyDir $tinyFile) -Force
-                  $copiedTiny++
-                }
-              }
-              if ($copiedTiny -gt 0) {
-                Write-Host "Staged $copiedTiny whitelisted TinyOCR file(s) from $srcTinyDir"
-              }
-            }
             Write-Host "Staged vision/runtime assets from $assetSource"
           } else {
             Write-Host "No optional assets directory found; staging core CLI bundle only."
           }
+
+          # Safe optional TinyOCR staging & optional SHA-256 checksum manifest verification
+          $tinyWhitelist = @("haa_ocr_tiny.dll", "rec_v6_tiny.f16.bin", "keys_v6_tiny.txt")
+          $tinyCandidates = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:HAA_TINY_OCR_DIR_VAR)) {
+            $tinyCandidates += $env:HAA_TINY_OCR_DIR_VAR
+          }
+          $tinyCandidates += "assets/model/ocr_tiny"
+          if (-not [string]::IsNullOrWhiteSpace($env:HAA_ASSETS_DIR_VAR)) {
+            $tinyCandidates += (Join-Path $env:HAA_ASSETS_DIR_VAR "model/ocr_tiny")
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:HAA_LEGACY_REPO_DIR_VAR)) {
+            $tinyCandidates += (Join-Path $env:HAA_LEGACY_REPO_DIR_VAR "assets/model/ocr_tiny")
+          }
+          if ($assetSource) {
+            $tinyCandidates += (Join-Path $assetSource "model/ocr_tiny")
+          }
+
+          $srcTinyDir = $null
+          $firstExistingTinyDir = $null
+          foreach ($cand in $tinyCandidates) {
+            if ($cand -and (Test-Path $cand -PathType Container)) {
+              if (-not $firstExistingTinyDir) {
+                $firstExistingTinyDir = $cand
+              }
+              $allPresent = $true
+              foreach ($tf in $tinyWhitelist) {
+                if (-not (Test-Path (Join-Path $cand $tf) -PathType Leaf)) {
+                  $allPresent = $false
+                  break
+                }
+              }
+              if ($allPresent) {
+                $srcTinyDir = $cand
+                break
+              }
+            }
+          }
+          if (-not $srcTinyDir) {
+            $srcTinyDir = $firstExistingTinyDir
+          }
+
+          $dstTinyDir = Join-Path $stage "assets/model/ocr_tiny"
+          $copiedTiny = 0
+          $missingTiny = @()
+          if ($srcTinyDir) {
+            foreach ($tinyFile in $tinyWhitelist) {
+              $srcTiny = Join-Path $srcTinyDir $tinyFile
+              if (Test-Path $srcTiny -PathType Leaf) {
+                New-Item -ItemType Directory -Force -Path $dstTinyDir | Out-Null
+                Copy-Item $srcTiny (Join-Path $dstTinyDir $tinyFile) -Force
+                $copiedTiny++
+              } else {
+                $missingTiny += $tinyFile
+              }
+            }
+            if ($copiedTiny -gt 0) {
+              Write-Host "Staged $copiedTiny whitelisted TinyOCR file(s) from $srcTinyDir"
+            }
+          } else {
+            $missingTiny = $tinyWhitelist
+          }
+
+          $tinyOcrStaged = ($copiedTiny -eq $tinyWhitelist.Count)
+          if ($requireTinyOcr -and -not $tinyOcrStaged) {
+            Write-Error "require_tiny_ocr=true but TinyOCR staging is incomplete. Missing: $($missingTiny -join ', ')"
+            exit 1
+          }
+
+          $enforceTinyOcrGate = ($tinyOcrStaged -or $requireTinyOcr)
+          if ($enforceTinyOcrGate) {
+            $manifestPath = $null
+            if (-not [string]::IsNullOrWhiteSpace($env:HAA_TINY_OCR_SHA256_MANIFEST_VAR)) {
+              $manifestPath = $env:HAA_TINY_OCR_SHA256_MANIFEST_VAR.Trim()
+              if (-not (Test-Path $manifestPath -PathType Leaf)) {
+                Write-Error "Configured HAA_TINY_OCR_SHA256_MANIFEST not found: $manifestPath"
+                exit 1
+              }
+            } elseif ($srcTinyDir -and (Test-Path (Join-Path $srcTinyDir "SHA256SUMS.txt") -PathType Leaf)) {
+              $manifestPath = Join-Path $srcTinyDir "SHA256SUMS.txt"
+            }
+
+            if ($manifestPath) {
+              $expectedDigests = @{}
+              foreach ($rawLine in (Get-Content -Path $manifestPath)) {
+                $line = $rawLine.Trim()
+                if (-not $line -or $line.StartsWith("#")) { continue }
+                if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                  $digest = $Matches[1].ToLowerInvariant()
+                  $entryName = Split-Path -Leaf $Matches[2].Trim()
+                  $expectedDigests[$entryName] = $digest
+                } else {
+                  Write-Error "Malformed SHA-256 manifest line in ${manifestPath}: $rawLine"
+                  exit 1
+                }
+              }
+              foreach ($tinyFile in $tinyWhitelist) {
+                if (-not $expectedDigests.ContainsKey($tinyFile)) {
+                  Write-Error "TinyOCR SHA-256 manifest '$manifestPath' missing entry for '$tinyFile'"
+                  exit 1
+                }
+                $stagedPath = Join-Path $dstTinyDir $tinyFile
+                $actualHash = (Get-FileHash -Path $stagedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne $expectedDigests[$tinyFile]) {
+                  Write-Error "TinyOCR SHA-256 mismatch for '$tinyFile': actual=$actualHash expected=$($expectedDigests[$tinyFile])"
+                  exit 1
+                }
+              }
+              Write-Host "Verified SHA-256 digests for all 3 TinyOCR files using $manifestPath"
+            }
+          }
+
+          "tiny_ocr_staged=$($tinyOcrStaged.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "require_tiny_ocr=$($enforceTinyOcrGate.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           $maaDirs = @("release/bin", "assets/runtime", "runtimes/win-x64/native")
           if (-not [string]::IsNullOrWhiteSpace($env:HAA_MAA_DIR_VAR)) {
@@ -221,6 +328,12 @@ jobs:
           if (Test-Path "release/stage/assets/interface.json" -PathType Leaf) {
             $verifyArgs += @("--assets", "release/stage/assets")
           }
+          if ("${{ steps.package.outputs.tiny_ocr_staged }}" -eq "true") {
+            $env:HAA_OCR_TINY_DIR = (Resolve-Path "release/stage/assets/model/ocr_tiny").Path
+          }
+          if ("${{ steps.package.outputs.require_tiny_ocr }}" -eq "true") {
+            $verifyArgs += "--require-tiny-ocr"
+          }
           $json = python @verifyArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $json
@@ -230,7 +343,7 @@ jobs:
           "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Peak RSS: $($metrics.peakRssMb) MiB (eager doctor: $($metrics.rssEagerDoctorPeakMb) MiB, limit <= $($metrics.maxRssMb) MiB, within budget: $($metrics.rssWithinBudget))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- Eager-loaded assets verified: $($metrics.eagerLoadVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- Eager-loaded assets verified: $($metrics.eagerLoadVerified) (tinyOcrRequired=$($metrics.tinyOcrRequired), tinyOcrVerified=$($metrics.tinyOcrVerified))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Zero Python/OpenBLAS bloat check: $($metrics.bloatCheckPassed)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- SHA256 verified: $($metrics.sha256Verified), Zip verified: $($metrics.zipVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Zero-Python verified (--backend maa --agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified) (maaBackendVerified=$($metrics.maaBackendVerified))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

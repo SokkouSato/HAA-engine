@@ -371,7 +371,29 @@ public sealed class NativeAgentCatalog
         string? assetsDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
-        return BuildDiagnosticCheckCore(
+        return BuildDiagnosticChecksCore(
+            names: registry.AllRegisteredNames,
+            actions: registry.RegisteredActionNames,
+            recognizers: registry.RegisteredRecognitionNames,
+            skipEnv: registry.BuildSkipHandlersEnvValue(),
+            requestedMode: requestedMode,
+            workspaceRoot: workspaceRoot,
+            tinyOcrDirectory: tinyOcrDirectory,
+            assetsDirectory: assetsDirectory).HandlersCheck;
+    }
+
+    /// <summary>
+    /// Builds both native_agent.handlers and native_agent.tiny_ocr diagnostic checks in a single pass.
+    /// </summary>
+    public IReadOnlyList<DiagnosticCheck> BuildDiagnosticChecks(
+        MaaCustomHandlerRegistry registry,
+        string requestedMode,
+        string workspaceRoot,
+        string? tinyOcrDirectory = null,
+        string? assetsDirectory = null)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        var (handlersCheck, tinyOcrCheck) = BuildDiagnosticChecksCore(
             names: registry.AllRegisteredNames,
             actions: registry.RegisteredActionNames,
             recognizers: registry.RegisteredRecognitionNames,
@@ -380,6 +402,7 @@ public sealed class NativeAgentCatalog
             workspaceRoot: workspaceRoot,
             tinyOcrDirectory: tinyOcrDirectory,
             assetsDirectory: assetsDirectory);
+        return [handlersCheck, tinyOcrCheck];
     }
 
     /// <summary>
@@ -387,6 +410,19 @@ public sealed class NativeAgentCatalog
     /// diagnostics without instantiating any handlers or loading TinyOcrBridge / haa_ocr_tiny.dll.
     /// </summary>
     public DiagnosticCheck BuildDiagnosticCheck(
+        string? requestedMode,
+        string workspaceRoot,
+        string? tinyOcrDirectory = null,
+        string? assetsDirectory = null)
+    {
+        return BuildDiagnosticChecks(requestedMode, workspaceRoot, tinyOcrDirectory, assetsDirectory)[0];
+    }
+
+    /// <summary>
+    /// Metadata-only diagnostic checks for dry-run mode returning both native_agent.handlers
+    /// and native_agent.tiny_ocr without instantiating any handlers.
+    /// </summary>
+    public IReadOnlyList<DiagnosticCheck> BuildDiagnosticChecks(
         string? requestedMode,
         string workspaceRoot,
         string? tinyOcrDirectory = null,
@@ -407,7 +443,7 @@ public sealed class NativeAgentCatalog
         }
 
         var skipEnv = selected.Count == 0 ? "" : string.Join(",", selected);
-        return BuildDiagnosticCheckCore(
+        var (handlersCheck, tinyOcrCheck) = BuildDiagnosticChecksCore(
             names: selected,
             actions: actions,
             recognizers: recognizers,
@@ -416,9 +452,163 @@ public sealed class NativeAgentCatalog
             workspaceRoot: workspaceRoot,
             tinyOcrDirectory: tinyOcrDirectory,
             assetsDirectory: assetsDirectory);
+        return [handlersCheck, tinyOcrCheck];
     }
 
-    private DiagnosticCheck BuildDiagnosticCheckCore(
+    /// <summary>
+    /// Builds a dedicated native_agent.tiny_ocr diagnostic check reporting ok when TinyOCR is
+    /// available/loaded, warn on Windows when falling back to pipeline OCR (with missing file details),
+    /// and info on non-Windows platforms.
+    /// </summary>
+    public DiagnosticCheck BuildTinyOcrDiagnosticCheck(
+        string workspaceRoot,
+        string? tinyOcrDirectory = null,
+        string? assetsDirectory = null,
+        bool? eagerLoadOverride = null,
+        bool? isWindowsOverride = null,
+        ITinyOcrEngine? eagerTinyOcrOverride = null)
+    {
+        var locator = new NativeAssetLocator(workspaceRoot, assetsDirectory);
+        var tinyPaths = locator.ResolveTinyOcrAssets(tinyOcrDirectory);
+        var eagerLoadEnabled = eagerLoadOverride ?? IsEagerLoadAssetsEnabled();
+        var isWindows = isWindowsOverride ?? OperatingSystem.IsWindows();
+
+        if (eagerLoadEnabled && eagerTinyOcrOverride is null)
+        {
+            using var eagerTinyOcr = new TinyOcrBridge(
+                workspaceRoot,
+                tinyOcrDirectory,
+                assetsDirectory: locator.AssetsDirectory);
+            var check = BuildTinyOcrDiagnosticCheckCore(
+                tinyPaths,
+                locator.AssetsDirectory,
+                eagerLoadEnabled: true,
+                isWindows: isWindows,
+                eagerTinyOcr: eagerTinyOcr);
+            GC.KeepAlive(eagerTinyOcr);
+            return check;
+        }
+
+        return BuildTinyOcrDiagnosticCheckCore(
+            tinyPaths,
+            locator.AssetsDirectory,
+            eagerLoadEnabled: eagerLoadEnabled,
+            isWindows: isWindows,
+            eagerTinyOcr: eagerTinyOcrOverride);
+    }
+
+    private static DiagnosticCheck BuildTinyOcrDiagnosticCheckCore(
+        TinyOcrAssetPaths tinyPaths,
+        string? resolvedAssetsDirectory,
+        bool eagerLoadEnabled,
+        bool isWindows,
+        ITinyOcrEngine? eagerTinyOcr)
+    {
+        var missingFiles = FindMissingTinyOcrFiles(tinyPaths);
+        var missingCsv = missingFiles.Count > 0 ? string.Join(",", missingFiles) : "none";
+        var assetsPart = resolvedAssetsDirectory is not null ? $"; assets_dir={resolvedAssetsDirectory}" : "";
+        var eagerPart = eagerLoadEnabled ? "; eager_load=true" : "";
+
+        if (!isWindows)
+        {
+            var nonWinTinyStatus = eagerLoadEnabled && eagerTinyOcr is not null
+                ? $"fallback ({eagerTinyOcr.StatusDetail})"
+                : tinyPaths.Found
+                    ? $"fallback (Windows-only DLL at {tinyPaths.DllPath})"
+                    : $"fallback (Windows-only; missing: {missingCsv})";
+
+            return new DiagnosticCheck(
+                Id: "native_agent.tiny_ocr",
+                Category: "native_agent",
+                Status: "info",
+                Message: "TinyOCR native acceleration is Windows-only; using pipeline OCR fallback on this platform.",
+                Detail: $"tiny_ocr={nonWinTinyStatus}; platform=non-windows; missing_files={missingCsv}{assetsPart}{eagerPart}");
+        }
+
+        if (eagerLoadEnabled && eagerTinyOcr is not null)
+        {
+            if (eagerTinyOcr.IsAvailable)
+            {
+                return new DiagnosticCheck(
+                    Id: "native_agent.tiny_ocr",
+                    Category: "native_agent",
+                    Status: "ok",
+                    Message: "TinyOCR native acceleration loaded and ready.",
+                    Detail: $"tiny_ocr=loaded ({eagerTinyOcr.StatusDetail}); missing_files=none{assetsPart}; eager_load=true");
+            }
+
+            var eagerWarnMessage = missingFiles.Count > 0
+                ? $"TinyOCR unavailable; falling back to pipeline OCR (missing: {missingCsv})."
+                : $"TinyOCR failed to load; falling back to pipeline OCR ({eagerTinyOcr.StatusDetail}).";
+
+            return new DiagnosticCheck(
+                Id: "native_agent.tiny_ocr",
+                Category: "native_agent",
+                Status: "warn",
+                Message: eagerWarnMessage,
+                Detail: $"tiny_ocr=fallback ({eagerTinyOcr.StatusDetail}); missing_files={missingCsv}{assetsPart}; eager_load=true");
+        }
+
+        if (tinyPaths.Found)
+        {
+            return new DiagnosticCheck(
+                Id: "native_agent.tiny_ocr",
+                Category: "native_agent",
+                Status: "ok",
+                Message: "TinyOCR assets resolved and available for native acceleration.",
+                Detail: $"tiny_ocr=available ({tinyPaths.DllPath}); weights={tinyPaths.WeightsPath}; keys={tinyPaths.KeysPath}; missing_files=none{assetsPart}");
+        }
+
+        return new DiagnosticCheck(
+            Id: "native_agent.tiny_ocr",
+            Category: "native_agent",
+            Status: "warn",
+            Message: $"TinyOCR assets missing ({missingCsv}); falling back to pipeline OCR.",
+            Detail: $"tiny_ocr=fallback (missing: {missingCsv}); missing_files={missingCsv}{assetsPart}");
+    }
+
+    private static IReadOnlyList<string> FindMissingTinyOcrFiles(TinyOcrAssetPaths tinyPaths)
+    {
+        if (tinyPaths.Found)
+            return [];
+
+        string[] allRequired =
+        [
+            TinyOcrBridge.DllFileName,
+            TinyOcrBridge.WeightsFileName,
+            TinyOcrBridge.KeysFileName
+        ];
+
+        List<string>? bestMissing = null;
+        foreach (var dir in tinyPaths.SearchedDirectories)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                continue;
+
+            var missing = new List<string>(3);
+            if (!File.Exists(Path.Combine(dir, TinyOcrBridge.DllFileName)))
+                missing.Add(TinyOcrBridge.DllFileName);
+            if (!File.Exists(Path.Combine(dir, TinyOcrBridge.WeightsFileName)))
+                missing.Add(TinyOcrBridge.WeightsFileName);
+
+            var keysPresent = File.Exists(Path.Combine(dir, TinyOcrBridge.KeysFileName));
+            if (!keysPresent)
+            {
+                var parent = Directory.GetParent(dir)?.FullName;
+                if (!string.IsNullOrWhiteSpace(parent))
+                    keysPresent = File.Exists(Path.Combine(parent, TinyOcrBridge.KeysFileName));
+            }
+            if (!keysPresent)
+                missing.Add(TinyOcrBridge.KeysFileName);
+
+            if (bestMissing is null || missing.Count < bestMissing.Count)
+                bestMissing = missing;
+        }
+
+        return bestMissing is not null ? bestMissing : allRequired;
+    }
+
+    private (DiagnosticCheck HandlersCheck, DiagnosticCheck TinyOcrCheck) BuildDiagnosticChecksCore(
         IReadOnlyList<string> names,
         IReadOnlyList<string> actions,
         IReadOnlyList<string> recognizers,
@@ -455,16 +645,24 @@ public sealed class NativeAgentCatalog
 
         if (names.Count == 0)
         {
-            return new DiagnosticCheck(
+            var disabledCheck = new DiagnosticCheck(
                 Id: "native_agent.handlers",
                 Category: "native_agent",
                 Status: "info",
                 Message: $"Native in-process handlers disabled (mode={requestedMode}); Python fallback handles all custom handlers.",
                 Detail: $"mode={requestedMode}; count=0; actions=none; recognizers=none; modules=none; {assetDetail}");
+            var disabledTinyCheck = BuildTinyOcrDiagnosticCheckCore(
+                tinyPaths,
+                locator.AssetsDirectory,
+                eagerLoadEnabled: false,
+                isWindows: OperatingSystem.IsWindows(),
+                eagerTinyOcr: null);
+            return (disabledCheck, disabledTinyCheck);
         }
 
         var eagerLoadEnabled = IsEagerLoadAssetsEnabled();
         var avatarLoadFailed = false;
+        DiagnosticCheck tinyOcrCheck;
         if (eagerLoadEnabled)
         {
             AvatarIndexV2? loadedAvatarIndex = null;
@@ -497,6 +695,12 @@ public sealed class NativeAgentCatalog
             tinyStatus = eagerTinyOcr.IsAvailable
                 ? $"loaded ({eagerTinyOcr.StatusDetail})"
                 : $"fallback ({eagerTinyOcr.StatusDetail})";
+            tinyOcrCheck = BuildTinyOcrDiagnosticCheckCore(
+                tinyPaths,
+                locator.AssetsDirectory,
+                eagerLoadEnabled: true,
+                isWindows: OperatingSystem.IsWindows(),
+                eagerTinyOcr: eagerTinyOcr);
 
             // Keep materialized vision/metadata assets resident alongside TinyOcrBridge
             // so process peak RSS reflects active loaded-asset memory footprint.
@@ -506,6 +710,15 @@ public sealed class NativeAgentCatalog
 
             assetDetail =
                 $"tiny_ocr={tinyStatus}; avatar_index={avatarStatus}; traverse_metadata={traverseMetaStatus}; traverse_images={traverseImagesStatus}{assetsPart}; eager_load=true";
+        }
+        else
+        {
+            tinyOcrCheck = BuildTinyOcrDiagnosticCheckCore(
+                tinyPaths,
+                locator.AssetsDirectory,
+                eagerLoadEnabled: false,
+                isWindows: OperatingSystem.IsWindows(),
+                eagerTinyOcr: null);
         }
 
         var missingAssets = new List<string>();
@@ -533,11 +746,12 @@ public sealed class NativeAgentCatalog
             ? $"Registered {names.Count} native handler(s) (mode={requestedMode}; actions={actions.Count}, recognizers={recognizers.Count}, modules={modulesCsv}) with missing required native assets ({missingCsv}): {string.Join(", ", names)}."
             : $"Registered {names.Count} native handler(s) (mode={requestedMode}; actions={actions.Count}, recognizers={recognizers.Count}, modules={modulesCsv}): {string.Join(", ", names)}.";
 
-        return new DiagnosticCheck(
+        var handlersCheck = new DiagnosticCheck(
             Id: "native_agent.handlers",
             Category: "native_agent",
             Status: hasMissingRequired ? "warn" : "ok",
             Message: message,
             Detail: $"mode={requestedMode}; skip_env={skipEnv}; actions={actionsCsv}; recognizers={recognizersCsv}; modules={modulesCsv}; missing_assets={missingCsv}; {assetDetail}");
+        return (handlersCheck, tinyOcrCheck);
     }
 }

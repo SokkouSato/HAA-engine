@@ -76,6 +76,11 @@ REQUIRED_MAA_DOCTOR_CHECKS = (
     "maa.devices",
     "native_agent.handlers",
 )
+REQUIRED_TINY_OCR_ZIP_ENTRIES = (
+    "assets/model/ocr_tiny/haa_ocr_tiny.dll",
+    "assets/model/ocr_tiny/rec_v6_tiny.f16.bin",
+    "assets/model/ocr_tiny/keys_v6_tiny.txt",
+)
 FORBIDDEN_BLOAT_PATTERNS = (
     "python*.dll",
     "python*.exe",
@@ -620,15 +625,19 @@ def validate_maa_doctor_checks(
     strict_native_assets: bool = False,
     require_maa_runtime: bool = False,
     require_eager_load_detail: bool = False,
+    require_tiny_ocr: bool = False,
 ) -> dict[str, str]:
     """Validate `haa doctor --backend maa` checks array.
 
     Requires `maa.runtime`, `maa.adb`, `maa.devices`, and `native_agent.handlers` to be
     present, requires zero checks to have status `error`. By default accepts `ok` or `warn`
-    on `native_agent.handlers`; when `strict_native_assets=True`, requires `native_agent.handlers`
-    to report `ok`. When `require_maa_runtime=True`, requires `maa.runtime` to report `ok`.
+    on `native_agent.handlers` and `ok`, `warn`, or `info` on `native_agent.tiny_ocr` (if
+    present); when `strict_native_assets=True`, requires `native_agent.handlers` to report
+    `ok`. When `require_maa_runtime=True`, requires `maa.runtime` to report `ok`.
     When `require_eager_load_detail=True`, requires `native_agent.handlers` detail to contain
-    `eager_load=true`.
+    `eager_load=true`. When `require_tiny_ocr=True`, requires `tiny_ocr=loaded` in
+    `native_agent.handlers` detail and `native_agent.tiny_ocr` (if present) to report `ok`
+    without fallback.
     """
     checks = doc_report.get("checks")
     if not isinstance(checks, list):
@@ -676,13 +685,38 @@ def validate_maa_doctor_checks(
             f"got {native_status!r}"
         )
 
+    native_detail = detail_by_id.get("native_agent.handlers", "")
     if require_eager_load_detail:
-        native_detail = detail_by_id.get("native_agent.handlers", "")
         if "eager_load=true" not in native_detail:
             raise RuntimeError(
                 "haa doctor eager-load pass expected 'native_agent.handlers' detail to contain "
                 f"'eager_load=true', got {native_detail!r}"
             )
+
+    tiny_ocr_status = status_by_id.get("native_agent.tiny_ocr")
+    tiny_ocr_detail = detail_by_id.get("native_agent.tiny_ocr", "")
+    if require_tiny_ocr:
+        if "tiny_ocr=loaded" not in native_detail or "tiny_ocr=fallback" in native_detail:
+            raise RuntimeError(
+                "haa doctor --require-tiny-ocr expected 'native_agent.handlers' detail to contain "
+                f"'tiny_ocr=loaded' (not fallback), got {native_detail!r}"
+            )
+        if tiny_ocr_status is not None:
+            if tiny_ocr_status != "ok":
+                raise RuntimeError(
+                    "haa doctor --require-tiny-ocr expected 'native_agent.tiny_ocr' status 'ok', "
+                    f"got {tiny_ocr_status!r}"
+                )
+            if "tiny_ocr=fallback" in tiny_ocr_detail:
+                raise RuntimeError(
+                    "haa doctor --require-tiny-ocr rejected 'native_agent.tiny_ocr' fallback detail: "
+                    f"{tiny_ocr_detail!r}"
+                )
+    elif tiny_ocr_status is not None and tiny_ocr_status not in {"ok", "warn", "info"}:
+        raise RuntimeError(
+            "haa doctor --backend maa expected 'native_agent.tiny_ocr' status in "
+            f"{{'ok', 'warn', 'info'}}, got {tiny_ocr_status!r}"
+        )
 
     if require_maa_runtime:
         runtime_status = status_by_id["maa.runtime"]
@@ -692,7 +726,10 @@ def validate_maa_doctor_checks(
                 f"got {runtime_status!r}"
             )
 
-    return {cid: status_by_id[cid] for cid in REQUIRED_MAA_DOCTOR_CHECKS}
+    result = {cid: status_by_id[cid] for cid in REQUIRED_MAA_DOCTOR_CHECKS}
+    if tiny_ocr_status is not None:
+        result["native_agent.tiny_ocr"] = tiny_ocr_status
+    return result
 
 
 def find_forbidden_bloat_artifacts(names: Iterable[str]) -> list[str]:
@@ -720,6 +757,7 @@ def verify_aot_release(
     zero_python: bool = True,
     strict_native_assets: bool = False,
     require_maa_runtime: bool = False,
+    require_tiny_ocr: bool = False,
     required_zip_entries: Iterable[str] | None = None,
 ) -> dict:
     haa_exe = haa_exe.resolve()
@@ -858,6 +896,7 @@ def verify_aot_release(
                 strict_native_assets=eager_strict,
                 require_maa_runtime=require_maa_runtime,
                 require_eager_load_detail=True,
+                require_tiny_ocr=require_tiny_ocr,
             )
             eager_load_verified = True
 
@@ -904,14 +943,24 @@ def verify_aot_release(
                 raise RuntimeError(
                     f"Release zip contains forbidden Python/OpenBLAS artifact(s): {zip_bloat}"
                 )
-            if required_zip_entries:
+            effective_required_zip_entries = list(required_zip_entries or [])
+            if require_tiny_ocr:
+                existing_lower = {
+                    entry.replace("\\", "/").lstrip("./").lower()
+                    for entry in effective_required_zip_entries
+                }
+                for tiny_entry in REQUIRED_TINY_OCR_ZIP_ENTRIES:
+                    if tiny_entry.lower() not in existing_lower:
+                        effective_required_zip_entries.append(tiny_entry)
+                        existing_lower.add(tiny_entry.lower())
+            if effective_required_zip_entries:
                 normalized_entries = {
                     entry.replace("\\", "/").lstrip("./").lower()
                     for entry in zip_entries
                 }
                 missing_bundle = [
                     req
-                    for req in required_zip_entries
+                    for req in effective_required_zip_entries
                     if req.replace("\\", "/").lstrip("./").lower() not in normalized_entries
                 ]
                 if missing_bundle:
@@ -974,6 +1023,8 @@ def verify_aot_release(
         "rssWithinBudget": peak_rss_mb <= max_rss_mb,
         "eagerLoadVerified": eager_load_verified,
         "eagerDoctorChecks": eager_doctor_checks,
+        "tinyOcrRequired": require_tiny_ocr,
+        "tinyOcrVerified": bool(require_tiny_ocr and eager_load_verified),
         "bloatCheckPassed": True,
         "forbiddenArtifactsFound": [],
         "publishDirFileCount": len(publish_rel_files),
@@ -1029,6 +1080,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Require maa.runtime check to report status 'ok' (reject 'warn')",
     )
     parser.add_argument(
+        "--require-tiny-ocr",
+        action="store_true",
+        help="Require all three TinyOCR sidecar entries in --zip and tiny_ocr=loaded during eager-load doctor pass",
+    )
+    parser.add_argument(
         "--require-zip-entry",
         action="append",
         default=[],
@@ -1048,6 +1104,7 @@ def main(argv: list[str] | None = None) -> int:
         zero_python=not args.no_zero_python,
         strict_native_assets=args.strict_native_assets,
         require_maa_runtime=args.require_maa_runtime,
+        require_tiny_ocr=args.require_tiny_ocr,
         required_zip_entries=args.require_zip_entry or None,
     )
     print(json.dumps(result, indent=2))

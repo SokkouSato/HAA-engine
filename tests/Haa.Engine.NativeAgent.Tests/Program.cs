@@ -251,6 +251,7 @@ public static class Program
             ("RuntimeHardening: TinyOcrBridge 64-bit crop bounds, InitializedMaxWidth, and SafeHandle disposal/finalization", TestTinyOcrBridgeSafetyAndSafeHandleAsync),
             ("RuntimeHardening: NativeAgentCatalog lazy TinyOcrBridge disposal via EngineRuntime and dry-run zero-instantiation", TestLazyTinyOcrDisposalAndDryRunDiagnosticsAsync),
             ("NativeAssetLocator: external --assets resolution across all 5 categories, local overrides, and haa doctor warn/ok diagnostics", TestNativeAssetLocatorAndExternalAssetsDoctorAsync),
+            ("Diagnostics: native_agent.tiny_ocr reports ok/warn/info across Windows, missing files, eager-load, and non-Windows", TestTinyOcrDiagnosticCheckAsync),
             ("Wave3B: negated structured & custom character filters in SupportRuleEngine and SelectSupportAction", Wave3ActionTests.TestNegatedCharacterFiltersEndToEndAsync)
         };
 
@@ -1676,5 +1677,126 @@ public static class Program
         {
             Console.SetOut(prevOut);
         }
+    }
+
+    private static Task TestTinyOcrDiagnosticCheckAsync()
+    {
+        var prevLegacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+        var prevOcrTiny = Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR");
+        var prevEager = Environment.GetEnvironmentVariable(NativeAgentCatalog.EagerLoadAssetsEnvVar);
+        Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", null);
+        Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", null);
+        Environment.SetEnvironmentVariable(NativeAgentCatalog.EagerLoadAssetsEnvVar, null);
+        try
+        {
+            using var tmp = new TempDir();
+            var assetsDir = Path.Combine(tmp.Root, "assets");
+            var ocrDir = Path.Combine(assetsDir, "model", "ocr_tiny");
+            Directory.CreateDirectory(ocrDir);
+
+            // 1. Windows with all 3 files missing -> status "warn" listing all 3 missing files
+            var winMissingAll = NativeAgentCatalog.Default.BuildTinyOcrDiagnosticCheck(
+                tmp.Root,
+                assetsDirectory: assetsDir,
+                eagerLoadOverride: false,
+                isWindowsOverride: true);
+            Assert.Equal("native_agent.tiny_ocr", winMissingAll.Id);
+            Assert.Equal("native_agent", winMissingAll.Category);
+            Assert.Equal("warn", winMissingAll.Status);
+            Assert.Contains(TinyOcrBridge.DllFileName, winMissingAll.Detail ?? "");
+            Assert.Contains(TinyOcrBridge.WeightsFileName, winMissingAll.Detail ?? "");
+            Assert.Contains(TinyOcrBridge.KeysFileName, winMissingAll.Detail ?? "");
+            Assert.Contains("tiny_ocr=fallback", winMissingAll.Detail ?? "");
+
+            // 2. Windows with partial files (only keys_v6_tiny.txt missing) -> status "warn" listing only missing file
+            File.WriteAllText(Path.Combine(ocrDir, TinyOcrBridge.DllFileName), "stub-dll");
+            File.WriteAllText(Path.Combine(ocrDir, TinyOcrBridge.WeightsFileName), "stub-weights");
+            var winMissingKeys = NativeAgentCatalog.Default.BuildTinyOcrDiagnosticCheck(
+                tmp.Root,
+                assetsDirectory: assetsDir,
+                eagerLoadOverride: false,
+                isWindowsOverride: true);
+            Assert.Equal("warn", winMissingKeys.Status);
+            Assert.Contains($"missing_files={TinyOcrBridge.KeysFileName}", winMissingKeys.Detail ?? "");
+            Assert.False((winMissingKeys.Detail ?? "").Contains(TinyOcrBridge.DllFileName, StringComparison.Ordinal),
+                "Present DLL should not be listed in missing_files.");
+
+            // 3. Windows with all 3 files present (non-eager) -> status "ok" with available detail
+            File.WriteAllText(Path.Combine(ocrDir, TinyOcrBridge.KeysFileName), "0\n1\n");
+            var winAvailable = NativeAgentCatalog.Default.BuildTinyOcrDiagnosticCheck(
+                tmp.Root,
+                assetsDirectory: assetsDir,
+                eagerLoadOverride: false,
+                isWindowsOverride: true);
+            Assert.Equal("native_agent.tiny_ocr", winAvailable.Id);
+            Assert.Equal("ok", winAvailable.Status);
+            Assert.Contains("tiny_ocr=available", winAvailable.Detail ?? "");
+            Assert.Contains("missing_files=none", winAvailable.Detail ?? "");
+
+            // 4. Windows eager-load: available engine -> status "ok" with tiny_ocr=loaded; unavailable engine -> status "warn"
+            using var fakeLoaded = new FakeTinyOcrEngine(available: true, results: []);
+            var winEagerOk = NativeAgentCatalog.Default.BuildTinyOcrDiagnosticCheck(
+                tmp.Root,
+                assetsDirectory: assetsDir,
+                eagerLoadOverride: true,
+                isWindowsOverride: true,
+                eagerTinyOcrOverride: fakeLoaded);
+            Assert.Equal("ok", winEagerOk.Status);
+            Assert.Contains("tiny_ocr=loaded", winEagerOk.Detail ?? "");
+            Assert.Contains("eager_load=true", winEagerOk.Detail ?? "");
+
+            using var fakeFailed = new FakeTinyOcrEngine(available: false, results: []);
+            var winEagerWarn = NativeAgentCatalog.Default.BuildTinyOcrDiagnosticCheck(
+                tmp.Root,
+                assetsDirectory: assetsDir,
+                eagerLoadOverride: true,
+                isWindowsOverride: true,
+                eagerTinyOcrOverride: fakeFailed);
+            Assert.Equal("warn", winEagerWarn.Status);
+            Assert.Contains("tiny_ocr=fallback", winEagerWarn.Detail ?? "");
+            Assert.Contains("eager_load=true", winEagerWarn.Detail ?? "");
+
+            // 5. Non-Windows platform -> always status "info" (whether files are present or missing)
+            var nonWinPresent = NativeAgentCatalog.Default.BuildTinyOcrDiagnosticCheck(
+                tmp.Root,
+                assetsDirectory: assetsDir,
+                eagerLoadOverride: false,
+                isWindowsOverride: false);
+            Assert.Equal("native_agent.tiny_ocr", nonWinPresent.Id);
+            Assert.Equal("info", nonWinPresent.Status);
+            Assert.Contains("platform=non-windows", nonWinPresent.Detail ?? "");
+
+            File.Delete(Path.Combine(ocrDir, TinyOcrBridge.DllFileName));
+            var nonWinMissing = NativeAgentCatalog.Default.BuildTinyOcrDiagnosticCheck(
+                tmp.Root,
+                assetsDirectory: assetsDir,
+                eagerLoadOverride: false,
+                isWindowsOverride: false);
+            Assert.Equal("info", nonWinMissing.Status);
+            Assert.Contains(TinyOcrBridge.DllFileName, nonWinMissing.Detail ?? "");
+
+            // 6. BuildDiagnosticChecks emits both native_agent.handlers (preserving existing behavior) and native_agent.tiny_ocr
+            using var reg = NativeAgentCatalog.Default.CreateRegistry(tmp.Root, "auto", new NativeAgentOptions(AssetsDirectory: assetsDir));
+            var checks = NativeAgentCatalog.Default.BuildDiagnosticChecks(reg, "auto", tmp.Root, assetsDirectory: assetsDir);
+            Assert.Equal(2, checks.Count);
+            Assert.Equal("native_agent.handlers", checks[0].Id);
+            Assert.Equal("native_agent.tiny_ocr", checks[1].Id);
+            var singleCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(reg, "auto", tmp.Root, assetsDirectory: assetsDir);
+            Assert.Equal(singleCheck, checks[0]);
+
+            var dryChecks = NativeAgentCatalog.Default.BuildDiagnosticChecks("auto", tmp.Root, assetsDirectory: assetsDir);
+            Assert.Equal(2, dryChecks.Count);
+            Assert.Equal("native_agent.handlers", dryChecks[0].Id);
+            Assert.Equal("native_agent.tiny_ocr", dryChecks[1].Id);
+            Assert.Equal(checks[1].Status, dryChecks[1].Status);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", prevLegacyRepo);
+            Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", prevOcrTiny);
+            Environment.SetEnvironmentVariable(NativeAgentCatalog.EagerLoadAssetsEnvVar, prevEager);
+        }
+
+        return Task.CompletedTask;
     }
 }
