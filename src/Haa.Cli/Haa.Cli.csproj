@@ -46,6 +46,7 @@
     <StackTraceSupport>false</StackTraceSupport>
     <UseSystemZlib Condition="$(RuntimeIdentifier.StartsWith('linux-'))">true</UseSystemZlib>
     <UseLld Condition="'$(UseLld)' == '' and $(RuntimeIdentifier.StartsWith('linux-')) and (Exists('/usr/bin/ld.lld') or Exists('/usr/local/bin/ld.lld'))">true</UseLld>
+    <LinkerFlavor Condition="'$(LinkerFlavor)' == '' and '$(UseLld)' == 'true'">lld</LinkerFlavor>
   </PropertyGroup>
   <ItemGroup Condition="'$(PublishAot)' == 'true'">
     <IlcArg Include="--noinlinetls" />
@@ -53,8 +54,7 @@
     <IlcArg Include="--codegenopt:JitInlineMethodsWithEH=0" />
     <IlcArg Include="--codegenopt:JitCloneLoopsSizeLimit=0" />
     <IlcArg Include="--codegenopt:JitLoopInversionSizeLimit=0" />
-    <LinkerArg Include="-fuse-ld=lld" Condition="'$(UseLld)' == 'true'" />
-    <LinkerArg Include="-Wl,--icf=all" Condition="'$(UseLld)' == 'true'" />
+    <LinkerArg Include="-Wl,--icf=all" Condition="'$(LinkerFlavor)' == 'lld'" />
     <LinkerArg Include="-Wl,--as-needed" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
     <LinkerArg Include="-Wl,--gc-sections" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
     <LinkerArg Include="-Wl,-O2" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
