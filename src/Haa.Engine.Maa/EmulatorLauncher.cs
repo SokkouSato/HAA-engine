@@ -27,6 +27,7 @@ public interface IEmulatorLauncher
 public sealed class DefaultEmulatorLauncher : IEmulatorLauncher
 {
     private static readonly TimeSpan DefaultLaunchCommandTimeout = TimeSpan.FromSeconds(10);
+    private const int MaxCapturedStdErrChars = 16 * 1024;
     private readonly IAdbEnvironment _adbEnv;
     private readonly Func<ProcessStartInfo, TimeSpan, CancellationToken, Task<(bool Started, int? ExitCode, string StdErr)>> _processStarter;
 
@@ -209,22 +210,38 @@ public sealed class DefaultEmulatorLauncher : IEmulatorLauncher
         return null;
     }
 
-    private static async Task<(bool Started, int? ExitCode, string StdErr)> StartAllowlistedProcessAsync(
+    private static Task<(bool Started, int? ExitCode, string StdErr)> StartAllowlistedProcessAsync(
         ProcessStartInfo psi,
         TimeSpan waitTimeout,
         CancellationToken ct)
+        => StartAllowlistedProcessAsync(psi, waitTimeout, ct, onProcessStarted: null);
+
+    internal static async Task<(bool Started, int? ExitCode, string StdErr)> StartAllowlistedProcessAsync(
+        ProcessStartInfo psi,
+        TimeSpan waitTimeout,
+        CancellationToken ct,
+        Action<int>? onProcessStarted)
     {
         using var proc = Process.Start(psi);
         if (proc is null)
             return (false, null, "");
 
-        var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        onProcessStarted?.Invoke(proc.Id);
+
+        var stdoutDrainTask = psi.RedirectStandardOutput
+            ? DrainReaderSafeAsync(proc.StandardOutput)
+            : Task.CompletedTask;
+        var stderrTask = psi.RedirectStandardError
+            ? ReadBoundedSafeAsync(proc.StandardError, MaxCapturedStdErrChars)
+            : Task.FromResult("");
+
         using var timeoutCts = new CancellationTokenSource(waitTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
 
         try
         {
             await proc.WaitForExitAsync(linked.Token).ConfigureAwait(false);
+            try { await stdoutDrainTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
             var stderr = "";
             try { stderr = await stderrTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
             return (true, proc.ExitCode, stderr);
@@ -233,6 +250,62 @@ public sealed class DefaultEmulatorLauncher : IEmulatorLauncher
         {
             // Launcher CLI may stay open while emulator starts; treat as started without killing emulator.
             return (true, null, "");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Kill only the launcher CLI process (no Job Object KILL_ON_JOB_CLOSE) so detached emulator VMs are spared.
+            TryKillLauncherProcess(proc);
+            throw;
+        }
+    }
+
+    private static async Task DrainReaderSafeAsync(StreamReader reader)
+    {
+        var buffer = new char[4096];
+        try
+        {
+            while (await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false) > 0)
+            {
+            }
+        }
+        catch
+        {
+            // Ignore stream closure / disposal when launcher outlives waitTimeout or is cancelled.
+        }
+    }
+
+    private static async Task<string> ReadBoundedSafeAsync(StreamReader reader, int maxChars)
+    {
+        var sb = new StringBuilder(Math.Min(maxChars, 1024));
+        var buffer = new char[1024];
+        try
+        {
+            int read;
+            while ((read = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+            {
+                var remaining = maxChars - sb.Length;
+                if (remaining > 0)
+                    sb.Append(buffer, 0, Math.Min(read, remaining));
+            }
+        }
+        catch
+        {
+            // Ignore stream closure / disposal when launcher outlives waitTimeout or is cancelled.
+        }
+
+        return sb.ToString();
+    }
+
+    private static void TryKillLauncherProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+                proc.Kill(entireProcessTree: false);
+        }
+        catch
+        {
+            // Ignore race if process already exited.
         }
     }
 }
@@ -318,16 +391,17 @@ public sealed class AndroidBootReadinessProbe
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var remaining = timeout - sw.Elapsed;
-            if (remaining <= TimeSpan.Zero)
+            if (ComputeRemainingCommandTimeout(sw, timeout, cmdTimeout) is null)
                 break;
-
-            var effectiveCmdTimeout = remaining < cmdTimeout ? remaining : cmdTimeout;
 
             if (string.IsNullOrWhiteSpace(onlineDeviceId))
             {
                 if (!string.IsNullOrWhiteSpace(connectTarget))
                 {
+                    var connectCmdTimeout = ComputeRemainingCommandTimeout(sw, timeout, cmdTimeout);
+                    if (connectCmdTimeout is null)
+                        break;
+
                     connectAttempts++;
                     options.OnProgress?.Invoke(
                         "maa.adb_connect_retry",
@@ -337,14 +411,18 @@ public sealed class AndroidBootReadinessProbe
                     await _adbRunner.RunTextAsync(
                         options.AdbPath,
                         ["connect", connectTarget],
-                        effectiveCmdTimeout,
+                        connectCmdTimeout.Value,
                         cancellationToken).ConfigureAwait(false);
                 }
+
+                var devicesCmdTimeout = ComputeRemainingCommandTimeout(sw, timeout, cmdTimeout);
+                if (devicesCmdTimeout is null)
+                    break;
 
                 var devRes = await _adbRunner.RunTextAsync(
                     options.AdbPath,
                     ["devices", "-l"],
-                    effectiveCmdTimeout,
+                    devicesCmdTimeout.Value,
                     cancellationToken).ConfigureAwait(false);
 
                 if (!devRes.TimedOut && devRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(devRes.StdOut))
@@ -358,6 +436,9 @@ public sealed class AndroidBootReadinessProbe
 
             if (!string.IsNullOrWhiteSpace(onlineDeviceId))
             {
+                if (ComputeRemainingCommandTimeout(sw, timeout, cmdTimeout) is null)
+                    break;
+
                 pollAttempts++;
                 options.OnProgress?.Invoke(
                     "maa.boot_poll",
@@ -367,7 +448,9 @@ public sealed class AndroidBootReadinessProbe
                 var (ready, deviceLost, detail) = await CheckBootPropertiesAsync(
                     options.AdbPath,
                     onlineDeviceId,
-                    effectiveCmdTimeout,
+                    sw,
+                    timeout,
+                    cmdTimeout,
                     cancellationToken).ConfigureAwait(false);
 
                 lastBootDetail = detail;
@@ -392,7 +475,7 @@ public sealed class AndroidBootReadinessProbe
                     onlineDeviceId = null;
             }
 
-            remaining = timeout - sw.Elapsed;
+            var remaining = timeout - sw.Elapsed;
             if (remaining <= TimeSpan.Zero)
                 break;
 
@@ -413,16 +496,33 @@ public sealed class AndroidBootReadinessProbe
             PollAttempts: pollAttempts);
     }
 
+    private static TimeSpan? ComputeRemainingCommandTimeout(
+        Stopwatch sw,
+        TimeSpan totalTimeout,
+        TimeSpan maxCommandTimeout)
+    {
+        var remaining = totalTimeout - sw.Elapsed;
+        if (remaining <= TimeSpan.Zero)
+            return null;
+        return remaining < maxCommandTimeout ? remaining : maxCommandTimeout;
+    }
+
     private async Task<(bool Ready, bool DeviceLost, string Detail)> CheckBootPropertiesAsync(
         string adbPath,
         string deviceId,
-        TimeSpan cmdTimeout,
+        Stopwatch sw,
+        TimeSpan totalTimeout,
+        TimeSpan maxCommandTimeout,
         CancellationToken ct)
     {
+        var bootCompletedTimeout = ComputeRemainingCommandTimeout(sw, totalTimeout, maxCommandTimeout);
+        if (bootCompletedTimeout is null)
+            return (false, false, "boot readiness timeout budget exhausted before sys.boot_completed");
+
         var bootCompleted = await _adbRunner.RunTextAsync(
             adbPath,
             ["-s", deviceId, "shell", "getprop", "sys.boot_completed"],
-            cmdTimeout,
+            bootCompletedTimeout.Value,
             ct).ConfigureAwait(false);
 
         if (IsDeviceLost(bootCompleted))
@@ -433,10 +533,14 @@ public sealed class AndroidBootReadinessProbe
             return (false, false, $"sys.boot_completed='{bootCompleted.StdOut.Trim()}'");
         }
 
+        var bootAnimTimeout = ComputeRemainingCommandTimeout(sw, totalTimeout, maxCommandTimeout);
+        if (bootAnimTimeout is null)
+            return (false, false, "boot readiness timeout budget exhausted before init.svc.bootanim");
+
         var bootAnim = await _adbRunner.RunTextAsync(
             adbPath,
             ["-s", deviceId, "shell", "getprop", "init.svc.bootanim"],
-            cmdTimeout,
+            bootAnimTimeout.Value,
             ct).ConfigureAwait(false);
 
         if (IsDeviceLost(bootAnim))
@@ -447,10 +551,14 @@ public sealed class AndroidBootReadinessProbe
             return (false, false, $"init.svc.bootanim='{bootAnim.StdOut.Trim()}'");
         }
 
+        var pmPathTimeout = ComputeRemainingCommandTimeout(sw, totalTimeout, maxCommandTimeout);
+        if (pmPathTimeout is null)
+            return (false, false, "boot readiness timeout budget exhausted before pm path android");
+
         var pmPath = await _adbRunner.RunTextAsync(
             adbPath,
             ["-s", deviceId, "shell", "pm", "path", "android"],
-            cmdTimeout,
+            pmPathTimeout.Value,
             ct).ConfigureAwait(false);
 
         if (IsDeviceLost(pmPath))

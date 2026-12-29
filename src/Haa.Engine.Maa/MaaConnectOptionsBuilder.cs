@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -12,7 +13,8 @@ public sealed record MaaConnectOptions(
     bool EmulatorExtrasActive = false,
     EmulatorKind EmulatorKind = EmulatorKind.Unknown,
     string? EmulatorPath = null,
-    int? EmulatorIndex = null);
+    int? EmulatorIndex = null,
+    int? EmulatorPid = null);
 
 public sealed record MaaConnectOptionsRequest(
     string? ScreencapMethods = null,
@@ -24,7 +26,8 @@ public sealed record MaaConnectOptionsRequest(
     bool NoEmulatorExtras = false,
     string? DeviceAddress = null,
     string? AdbPath = null,
-    IReadOnlyList<DiscoveredEmulatorInfo>? DiscoveredEmulators = null);
+    IReadOnlyList<DiscoveredEmulatorInfo>? DiscoveredEmulators = null,
+    Func<string, int, int?>? LdPlayerPidResolver = null);
 
 /// <summary>
 /// Builds NativeAOT-safe MaaAdbControllerCreate connection options from CLI/backend overrides
@@ -105,16 +108,36 @@ public static class MaaConnectOptionsBuilder
         }
 
         var resolvedIndex = request.EmulatorIndex ?? InferEmulatorIndex(resolvedKind, request.DeviceAddress) ?? 0;
-        var configJson = BuildEmulatorExtrasJson(resolvedKind, resolvedPath, resolvedIndex);
+        int? resolvedPid = null;
+        if (resolvedKind == EmulatorKind.LDPlayer)
+        {
+            var pidResolver = request.LdPlayerPidResolver ?? TryResolveLiveLdPlayerPid;
+            resolvedPid = pidResolver(resolvedPath, resolvedIndex);
+            if (resolvedPid is not > 0)
+            {
+                return new MaaConnectOptions(
+                    ScreencapMethods: screencapMethods,
+                    InputMethods: inputMethods,
+                    ControllerConfigJson: "{}",
+                    EmulatorExtrasActive: false,
+                    EmulatorKind: resolvedKind,
+                    EmulatorPath: resolvedPath,
+                    EmulatorIndex: resolvedIndex,
+                    EmulatorPid: null);
+            }
+        }
+
+        var configJson = BuildEmulatorExtrasJson(resolvedKind, resolvedPath, resolvedIndex, resolvedPid);
 
         return new MaaConnectOptions(
             ScreencapMethods: screencapMethods,
             InputMethods: inputMethods,
             ControllerConfigJson: configJson,
-            EmulatorExtrasActive: true,
+            EmulatorExtrasActive: !string.Equals(configJson, "{}", StringComparison.Ordinal),
             EmulatorKind: resolvedKind,
             EmulatorPath: resolvedPath,
-            EmulatorIndex: resolvedIndex);
+            EmulatorIndex: resolvedIndex,
+            EmulatorPid: resolvedPid);
     }
 
     public static ulong ParseScreencapMethods(string? raw)
@@ -257,9 +280,12 @@ public static class MaaConnectOptionsBuilder
         return EmulatorKind.Unknown;
     }
 
-    public static string BuildEmulatorExtrasJson(EmulatorKind kind, string emulatorPath, int index)
+    public static string BuildEmulatorExtrasJson(EmulatorKind kind, string emulatorPath, int index, int? pid = null)
     {
-        if (kind == EmulatorKind.Unknown)
+        if (kind == EmulatorKind.Unknown || string.IsNullOrWhiteSpace(emulatorPath))
+            return "{}";
+
+        if (kind == EmulatorKind.LDPlayer && pid is not > 0)
             return "{}";
 
         var sectionName = kind switch
@@ -269,7 +295,7 @@ public static class MaaConnectOptionsBuilder
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported emulator kind.")
         };
 
-        var buffer = new ArrayBufferWriter<byte>(192);
+        var buffer = new ArrayBufferWriter<byte>(224);
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
@@ -278,12 +304,162 @@ public static class MaaConnectOptionsBuilder
             writer.WriteBoolean("enable", true);
             writer.WriteNumber("index", index);
             writer.WriteString("path", emulatorPath);
+            if (kind == EmulatorKind.LDPlayer)
+                writer.WriteNumber("pid", pid!.Value);
             writer.WriteEndObject();
             writer.WriteEndObject();
             writer.WriteEndObject();
         }
 
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    public static int? ParseLdConsoleList2Pid(string? output, int targetIndex)
+    {
+        if (string.IsNullOrWhiteSpace(output) || targetIndex < 0)
+            return null;
+
+        // Format per line: index,title,topHwnd,bindHwnd,inAndroid,pid,vboxPid,...
+        foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var cols = rawLine.Split(',');
+            if (cols.Length < 6)
+                continue;
+            if (!int.TryParse(cols[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx))
+                continue;
+            if (!int.TryParse(cols[4].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var inAndroid) || inAndroid == 0)
+                continue;
+            if (!int.TryParse(cols[5].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid) || pid <= 0)
+                continue;
+
+            if (idx == targetIndex)
+                return pid;
+        }
+
+        return null;
+    }
+
+    public static int? TryResolveLiveLdPlayerPid(string? emulatorRootPath, int targetIndex)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(emulatorRootPath) || targetIndex < 0)
+            return null;
+
+        string fullRoot;
+        try
+        {
+            fullRoot = Path.GetFullPath(emulatorRootPath.Trim())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return null;
+        }
+
+        foreach (var consoleName in new[] { "ldconsole.exe", "dnconsole.exe" })
+        {
+            var consolePath = Path.Combine(fullRoot, consoleName);
+            if (!File.Exists(consolePath))
+                continue;
+
+            var list2Output = TryRunConsoleList2(consolePath, fullRoot, timeoutMs: 2000);
+            if (!string.IsNullOrWhiteSpace(list2Output))
+            {
+                var parsedPid = ParseLdConsoleList2Pid(list2Output, targetIndex);
+                if (parsedPid is > 0)
+                    return parsedPid;
+            }
+        }
+
+        // Fallback: unique running dnplayer.exe under this LDPlayer root directory.
+        var rootWithSep = fullRoot + Path.DirectorySeparatorChar;
+        Process[] procs;
+        try
+        {
+            procs = Process.GetProcessesByName("dnplayer");
+        }
+        catch
+        {
+            return null;
+        }
+
+        var matchingPids = new List<int>();
+        foreach (var proc in procs)
+        {
+            try
+            {
+                var exePath = proc.MainModule?.FileName;
+                if (!string.IsNullOrWhiteSpace(exePath))
+                {
+                    var fullExe = Path.GetFullPath(exePath);
+                    if (fullExe.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+                        matchingPids.Add(proc.Id);
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible or already-exited processes.
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+
+        return matchingPids.Count == 1 ? matchingPids[0] : null;
+    }
+
+    private static string? TryRunConsoleList2(string consolePath, string workingDir, int timeoutMs)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = consolePath,
+                WorkingDirectory = workingDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            psi.ArgumentList.Add("list2");
+
+            using var proc = Process.Start(psi);
+            if (proc is null)
+                return null;
+
+            var stdoutTask = ReadAllSafeAsync(proc.StandardOutput);
+            var stderrTask = ReadAllSafeAsync(proc.StandardError);
+
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: false); } catch { }
+                return null;
+            }
+
+            if (proc.ExitCode != 0)
+                return null;
+
+            _ = stderrTask.Wait(250);
+            return stdoutTask.Wait(500) ? stdoutTask.Result : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string> ReadAllSafeAsync(StreamReader reader)
+    {
+        try
+        {
+            return await reader.ReadToEndAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     private static (EmulatorKind Kind, string? RootPath) ResolveEmulatorIdentity(

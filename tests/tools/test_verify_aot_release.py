@@ -125,6 +125,7 @@ def _sample_maa_checks(
     *,
     native_status: str = "ok",
     maa_runtime_status: str = "warn",
+    tiny_ocr_status: str = "warn",
     eager_load: bool = False,
 ) -> list[dict[str, str]]:
     detail = "mode=auto; modules=wave1,wave2,wave2b,wave3"
@@ -141,6 +142,13 @@ def _sample_maa_checks(
             "status": native_status,
             "message": "Registered 17 native handler(s).",
             "detail": detail,
+        },
+        {
+            "id": "native_agent.tiny_ocr",
+            "category": "native_agent",
+            "status": tiny_ocr_status,
+            "message": "TinyOCR assets missing; falling back to pipeline OCR.",
+            "detail": "tiny_ocr=fallback (missing: haa_ocr_tiny.dll); missing_files=haa_ocr_tiny.dll",
         },
     ]
 
@@ -220,12 +228,14 @@ def test_verify_aot_release_reports_zero_python_verified(monkeypatch: pytest.Mon
         "maa.adb": "warn",
         "maa.devices": "info",
         "native_agent.handlers": "ok",
+        "native_agent.tiny_ocr": "warn",
     }
     assert result["eagerDoctorChecks"] == {
         "maa.runtime": "warn",
         "maa.adb": "warn",
         "maa.devices": "info",
         "native_agent.handlers": "ok",
+        "native_agent.tiny_ocr": "warn",
     }
     assert result["maxColdStartMs"] == 1500.0
     assert result["maxRssMb"] == 46.0
@@ -298,6 +308,11 @@ def test_validate_maa_doctor_checks_accepts_warn_and_rejects_missing_or_error() 
     missing_handlers = [c for c in _sample_maa_checks() if c["id"] != "native_agent.handlers"]
     with pytest.raises(RuntimeError, match="missing required diagnostic check"):
         aot_gate.validate_maa_doctor_checks({"checks": missing_handlers})
+
+    # Missing native_agent.tiny_ocr must fail
+    missing_tiny_ocr = [c for c in _sample_maa_checks() if c["id"] != "native_agent.tiny_ocr"]
+    with pytest.raises(RuntimeError, match="missing required diagnostic check"):
+        aot_gate.validate_maa_doctor_checks({"checks": missing_tiny_ocr})
 
     # Error on native_agent.handlers must fail
     with pytest.raises(RuntimeError, match="status 'error'"):
@@ -805,18 +820,18 @@ def _sample_maa_checks_with_tiny_ocr(
     tiny_ocr_loaded: bool = True,
     eager_load: bool = True,
 ) -> list[dict[str, str]]:
-    checks = _sample_maa_checks(native_status=native_status, eager_load=eager_load)
-    tiny_detail_token = "tiny_ocr=loaded (Loaded haa_ocr_tiny.dll)" if tiny_ocr_loaded else "tiny_ocr=fallback (haa_ocr_tiny.dll not found)"
-    checks[-1]["detail"] = f"{checks[-1]['detail']}; {tiny_detail_token}"
-    checks.append(
-        {
-            "id": "native_agent.tiny_ocr",
-            "category": "native_agent",
-            "status": tiny_ocr_status,
-            "message": "TinyOCR diagnostic check.",
-            "detail": f"{tiny_detail_token}; missing_files={'none' if tiny_ocr_loaded else 'haa_ocr_tiny.dll'}",
-        }
+    checks = _sample_maa_checks(
+        native_status=native_status,
+        tiny_ocr_status=tiny_ocr_status,
+        eager_load=eager_load,
     )
+    tiny_detail_token = "tiny_ocr=loaded (Loaded haa_ocr_tiny.dll)" if tiny_ocr_loaded else "tiny_ocr=fallback (haa_ocr_tiny.dll not found)"
+    for chk in checks:
+        if chk["id"] == "native_agent.handlers":
+            chk["detail"] = f"{chk['detail']}; {tiny_detail_token}"
+        elif chk["id"] == "native_agent.tiny_ocr":
+            chk["message"] = "TinyOCR diagnostic check."
+            chk["detail"] = f"{tiny_detail_token}; missing_files={'none' if tiny_ocr_loaded else 'haa_ocr_tiny.dll'}"
     return checks
 
 
@@ -888,6 +903,22 @@ def test_validate_maa_doctor_checks_tiny_ocr_default_and_strict_modes() -> None:
                     eager_load=True,
                 )
             },
+            require_tiny_ocr=True,
+        )
+
+    # --require-tiny-ocr rejects missing native_agent.tiny_ocr even if handlers detail claims loaded
+    missing_tiny_strict = [
+        c
+        for c in _sample_maa_checks_with_tiny_ocr(
+            tiny_ocr_status="ok",
+            tiny_ocr_loaded=True,
+            eager_load=True,
+        )
+        if c["id"] != "native_agent.tiny_ocr"
+    ]
+    with pytest.raises(RuntimeError, match="missing required diagnostic check"):
+        aot_gate.validate_maa_doctor_checks(
+            {"checks": missing_tiny_strict},
             require_tiny_ocr=True,
         )
 
@@ -984,6 +1015,20 @@ def test_verify_aot_release_require_tiny_ocr_zip_and_doctor_gates(
         assert non_strict["tinyOcrRequired"] is False
         assert non_strict["tinyOcrVerified"] is False
         assert non_strict["eagerDoctorChecks"]["native_agent.tiny_ocr"] == "warn"
+
+
+def test_verify_aot_release_require_tiny_ocr_with_no_zero_python_fails_closed() -> None:
+    with tempfile.TemporaryDirectory(prefix="haa_aot_tiny_no_zp_") as tmp:
+        exe = Path(tmp) / "haa.exe"
+        exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 1024)
+
+        with pytest.raises(RuntimeError, match="--require-tiny-ocr"):
+            aot_gate.verify_aot_release(
+                exe,
+                skip_mcp=True,
+                zero_python=False,
+                require_tiny_ocr=True,
+            )
 
 
 

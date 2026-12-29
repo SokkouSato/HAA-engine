@@ -22,6 +22,9 @@
     <EnableUnsafeUTF7Encoding>false</EnableUnsafeUTF7Encoding>
     <AutoreleasePoolSupport>false</AutoreleasePoolSupport>
     <XmlResolverIsNetworkingEnabledByDefault>false</XmlResolverIsNetworkingEnabledByDefault>
+    <NullabilityInfoContextSupport>false</NullabilityInfoContextSupport>
+    <CustomResourceTypesSupport>false</CustomResourceTypesSupport>
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
     <RootNamespace>Haa.Cli</RootNamespace>
     <AssemblyName>haa</AssemblyName>
     <Version>0.1.0</Version>
@@ -45,6 +48,8 @@
     <IlcArg Include="--codegenopt:JitInlineMethodsWithEH=0" />
     <IlcArg Include="--codegenopt:JitCloneLoopsSizeLimit=0" />
     <IlcArg Include="--codegenopt:JitLoopInversionSizeLimit=0" />
+    <LinkerArg Include="-Wl,--as-needed" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
+    <LinkerArg Include="-Wl,-O2" Condition="$(RuntimeIdentifier.StartsWith('linux-'))" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Haa.Engine.Abstractions\Haa.Engine.Abstractions.csproj" />

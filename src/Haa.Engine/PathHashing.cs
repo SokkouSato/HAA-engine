@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -31,6 +32,14 @@ public static class PathHashing
 
     public static string BuildScheduleTaskName(string? workspaceRoot)
         => $"HAA_Schedule_{ComputeInstallPathHash(workspaceRoot)}";
+
+    public static string BuildScheduleTaskName(string? workspaceRoot, int slotNumber)
+    {
+        if (slotNumber < 1)
+            throw new ArgumentOutOfRangeException(nameof(slotNumber), slotNumber, "Schedule slot number must be >= 1.");
+
+        return $"HAA_Schedule_{ComputeInstallPathHash(workspaceRoot)}_{slotNumber.ToString(CultureInfo.InvariantCulture)}";
+    }
 }
 
 public static class AtomicFileWriter

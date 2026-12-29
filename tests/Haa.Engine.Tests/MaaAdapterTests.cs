@@ -2459,21 +2459,52 @@ os.replace(tmp, p)
                 Assert.Equal(Path.GetFullPath(mumuRoot), mumuNode.GetProperty("path").GetString());
             }
 
-            // 3. LDPlayer auto-detection from discovered metadata + serial-to-index inference
+            // 3. LDPlayer auto-detection with resolved dnplayer PID emits extras.ld including pid;
+            //    missing PID omits extras.ld cleanly (never emits broken extras.ld without pid).
             var ldOpts = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
                 DeviceAddress: "emulator-5556",
                 AdbPath: ldAdb,
-                DiscoveredEmulators: [inferredLd]));
+                DiscoveredEmulators: [inferredLd],
+                LdPlayerPidResolver: (root, idx) =>
+                    string.Equals(root, Path.GetFullPath(ldRoot), StringComparison.OrdinalIgnoreCase) && idx == 1
+                        ? 4242
+                        : null));
             Assert.True(ldOpts.EmulatorExtrasActive);
             Assert.Equal(EmulatorKind.LDPlayer, ldOpts.EmulatorKind);
             Assert.Equal(1, ldOpts.EmulatorIndex);
+            Assert.Equal(4242, ldOpts.EmulatorPid);
             using (var doc = JsonDocument.Parse(ldOpts.ControllerConfigJson))
             {
                 var ldNode = doc.RootElement.GetProperty("extras").GetProperty("ld");
                 Assert.True(ldNode.GetProperty("enable").GetBoolean());
                 Assert.Equal(1, ldNode.GetProperty("index").GetInt32());
                 Assert.Equal(Path.GetFullPath(ldRoot), ldNode.GetProperty("path").GetString());
+                Assert.Equal(4242, ldNode.GetProperty("pid").GetInt32());
             }
+
+            var ldWithoutPid = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
+                DeviceAddress: "emulator-5556",
+                AdbPath: ldAdb,
+                DiscoveredEmulators: [inferredLd],
+                LdPlayerPidResolver: (_, _) => null));
+            Assert.False(ldWithoutPid.EmulatorExtrasActive);
+            Assert.Equal("{}", ldWithoutPid.ControllerConfigJson);
+            Assert.Equal(EmulatorKind.LDPlayer, ldWithoutPid.EmulatorKind);
+            Assert.Equal(1, ldWithoutPid.EmulatorIndex);
+            Assert.Null(ldWithoutPid.EmulatorPid);
+
+            Assert.Equal("{}", MaaConnectOptionsBuilder.BuildEmulatorExtrasJson(EmulatorKind.LDPlayer, ldRoot, 1));
+            Assert.Equal("{}", MaaConnectOptionsBuilder.BuildEmulatorExtrasJson(EmulatorKind.LDPlayer, ldRoot, 1, pid: 0));
+
+            const string list2Sample = """
+            0,LDPlayer,100,200,1,3333,4444
+            1,LDPlayer-1,101,201,1,5555,6666
+            2,LDPlayer-2,0,0,0,7777,8888
+            """;
+            Assert.Equal(3333, MaaConnectOptionsBuilder.ParseLdConsoleList2Pid(list2Sample, 0));
+            Assert.Equal(5555, MaaConnectOptionsBuilder.ParseLdConsoleList2Pid(list2Sample, 1));
+            Assert.Null(MaaConnectOptionsBuilder.ParseLdConsoleList2Pid(list2Sample, 2));
+            Assert.Null(MaaConnectOptionsBuilder.ParseLdConsoleList2Pid(list2Sample, 3));
 
             // 4. Explicit named and numeric bitmasks + EmulatorExtras input opt-in + unknown name fail-fast
             var customMasks = MaaConnectOptionsBuilder.Build(new MaaConnectOptionsRequest(
@@ -2870,7 +2901,8 @@ os.replace(tmp, p)
                 runnerMock,
                 env,
                 new FakeEmulatorLauncher(),
-                bootPollInterval: TimeSpan.FromMilliseconds(5));
+                bootPollInterval: TimeSpan.FromMilliseconds(5),
+                ldPlayerPidResolver: (_, _) => 4242);
 
             var probeRes = await probeSvc.ProbeAsync(new MaaLiveProbeOptions(
                 WorkspaceRoot: ws.Root,
@@ -2891,6 +2923,27 @@ os.replace(tmp, p)
             Assert.Equal(MaaAdbInputMethods.Maatouch, probeRes.EffectiveInputMethods);
             Assert.NotNull(session.LastConnectOptions);
             Assert.Contains("\"ld\"", session.LastConnectOptions!.ControllerConfigJson);
+            Assert.Contains("\"pid\":4242", session.LastConnectOptions.ControllerConfigJson);
+
+            // Without a resolvable dnplayer.exe PID, MaaLiveProbeService omits extras.ld cleanly.
+            var noPidSession = new FakeMaaSession();
+            var noPidProbeSvc = new MaaLiveProbeService(
+                new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), noPidSession),
+                runnerMock,
+                env,
+                new FakeEmulatorLauncher(),
+                bootPollInterval: TimeSpan.FromMilliseconds(5),
+                ldPlayerPidResolver: (_, _) => null);
+            var noPidProbeRes = await noPidProbeSvc.ProbeAsync(new MaaLiveProbeOptions(
+                WorkspaceRoot: ws.Root,
+                MaaRuntimeDirectory: ws.Root,
+                AssetsDirectory: assets,
+                AdbPath: ldAdb,
+                DeviceId: "emulator-5554"));
+            Assert.True(noPidProbeRes.Ok, noPidProbeRes.Message);
+            Assert.False(noPidProbeRes.EmulatorExtrasActive);
+            Assert.Equal("LDPlayer", noPidProbeRes.EmulatorKind);
+            Assert.Equal("{}", noPidSession.LastConnectOptions!.ControllerConfigJson);
 
             // Verify NativeAOT source-gen roundtrip retains new fields
             var json = JsonSerializer.Serialize(probeRes, MaaProbeJsonContext.Default.MaaLiveProbeResult);
@@ -2902,6 +2955,184 @@ os.replace(tmp, p)
             Assert.Equal(probeRes.EffectiveScreencapMethods, roundtrip.EffectiveScreencapMethods);
             Assert.Equal(probeRes.EffectiveInputMethods, roundtrip.EffectiveInputMethods);
         });
+
+        runner.AddAsync("Haa.Engine.Maa: DefaultEmulatorLauncher drains large stdout without deadlock and kills launcher CLI on external cancellation", async () =>
+        {
+            // 1. High-volume stdout (> 16 KB) must drain cleanly without pipe deadlock.
+            var noisyPsi = new ProcessStartInfo
+            {
+                FileName = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            if (OperatingSystem.IsWindows())
+            {
+                noisyPsi.ArgumentList.Add("/c");
+                noisyPsi.ArgumentList.Add("for /L %i in (1,1,200) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            }
+            else
+            {
+                noisyPsi.ArgumentList.Add("-c");
+                noisyPsi.ArgumentList.Add("i=0; while [ $i -lt 200 ]; do echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; i=$((i+1)); done");
+            }
+
+            var (noisyStarted, noisyExit, _) = await DefaultEmulatorLauncher.StartAllowlistedProcessAsync(
+                noisyPsi,
+                TimeSpan.FromSeconds(5),
+                CancellationToken.None,
+                onProcessStarted: null);
+            Assert.True(noisyStarted);
+            Assert.Equal(0, noisyExit);
+
+            // 2. External CancellationToken kills the launcher CLI process and propagates OperationCanceledException.
+            var sleepPsi = new ProcessStartInfo
+            {
+                FileName = OperatingSystem.IsWindows() ? "ping.exe" : "sleep",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            if (OperatingSystem.IsWindows())
+            {
+                sleepPsi.ArgumentList.Add("-n");
+                sleepPsi.ArgumentList.Add("30");
+                sleepPsi.ArgumentList.Add("127.0.0.1");
+            }
+            else
+            {
+                sleepPsi.ArgumentList.Add("30");
+            }
+
+            using var cts = new CancellationTokenSource();
+            var startedPidTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var launchTask = DefaultEmulatorLauncher.StartAllowlistedProcessAsync(
+                sleepPsi,
+                TimeSpan.FromSeconds(15),
+                cts.Token,
+                onProcessStarted: pid => startedPidTcs.TrySetResult(pid));
+
+            var startedPid = await startedPidTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(startedPid > 0);
+            cts.Cancel();
+
+            var cancelled = false;
+            try
+            {
+                await launchTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            Assert.True(cancelled, "Expected OperationCanceledException on external cancellation.");
+
+            var processExited = false;
+            try
+            {
+                using var proc = Process.GetProcessById(startedPid);
+                processExited = proc.WaitForExit(3000);
+            }
+            catch (ArgumentException)
+            {
+                processExited = true;
+            }
+            Assert.True(processExited, $"Expected cancelled launcher process pid={startedPid} to be terminated.");
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: AndroidBootReadinessProbe recomputes remaining timeout before each sequential adb shell check", async () =>
+        {
+            // 1. Each sequential CheckBootPropertiesAsync adb shell call receives strictly shrinking remaining timeout.
+            var recordedShellTimeouts = new List<(string Command, TimeSpan Timeout)>();
+            var slowPassingRunner = new DelayedTimeoutRecordingAdbRunner(async (args, timeout, ct) =>
+            {
+                var cmd = string.Join(" ", args);
+                if (cmd == "devices -l")
+                    return new AdbTextCommandResult(0, "List of devices attached\nemulator-5554 device\n", "", false);
+
+                recordedShellTimeouts.Add((cmd, timeout));
+                await Task.Delay(35, ct);
+
+                if (cmd.Contains("sys.boot_completed", StringComparison.Ordinal))
+                    return new AdbTextCommandResult(0, "1\n", "", false);
+                if (cmd.Contains("init.svc.bootanim", StringComparison.Ordinal))
+                    return new AdbTextCommandResult(0, "stopped\n", "", false);
+                if (cmd.Contains("pm path android", StringComparison.Ordinal))
+                    return new AdbTextCommandResult(0, "package:/system/framework/framework-res.apk\n", "", false);
+                return new AdbTextCommandResult(0, "", "", false);
+            });
+
+            var resOk = await new AndroidBootReadinessProbe(slowPassingRunner).WaitUntilReadyAsync(
+                new AndroidBootReadinessOptions(
+                    AdbPath: "adb.exe",
+                    RequestedDeviceId: "emulator-5554",
+                    Timeout: TimeSpan.FromMilliseconds(500),
+                    PollInterval: TimeSpan.FromMilliseconds(10),
+                    CommandTimeout: TimeSpan.FromSeconds(5)));
+
+            Assert.True(resOk.Ready, resOk.Message);
+            Assert.Equal(3, recordedShellTimeouts.Count);
+            Assert.True(recordedShellTimeouts[0].Timeout <= TimeSpan.FromMilliseconds(500));
+            Assert.True(recordedShellTimeouts[1].Timeout < recordedShellTimeouts[0].Timeout,
+                $"Expected second boot check timeout ({recordedShellTimeouts[1].Timeout.TotalMilliseconds:F1}ms) < first ({recordedShellTimeouts[0].Timeout.TotalMilliseconds:F1}ms).");
+            Assert.True(recordedShellTimeouts[2].Timeout < recordedShellTimeouts[1].Timeout,
+                $"Expected third boot check timeout ({recordedShellTimeouts[2].Timeout.TotalMilliseconds:F1}ms) < second ({recordedShellTimeouts[1].Timeout.TotalMilliseconds:F1}ms).");
+
+            // 2. When the first adb shell check consumes the entire total timeout budget, subsequent checks are NOT invoked.
+            var exhaustedCalls = new List<string>();
+            var exhaustingRunner = new DelayedTimeoutRecordingAdbRunner(async (args, _, ct) =>
+            {
+                var cmd = string.Join(" ", args);
+                if (cmd == "devices -l")
+                    return new AdbTextCommandResult(0, "List of devices attached\nemulator-5554 device\n", "", false);
+
+                exhaustedCalls.Add(cmd);
+                if (cmd.Contains("sys.boot_completed", StringComparison.Ordinal))
+                {
+                    await Task.Delay(120, ct);
+                    return new AdbTextCommandResult(0, "1\n", "", false);
+                }
+
+                return new AdbTextCommandResult(0, "stopped\n", "", false);
+            });
+
+            var resTimeout = await new AndroidBootReadinessProbe(exhaustingRunner).WaitUntilReadyAsync(
+                new AndroidBootReadinessOptions(
+                    AdbPath: "adb.exe",
+                    RequestedDeviceId: "emulator-5554",
+                    Timeout: TimeSpan.FromMilliseconds(80),
+                    PollInterval: TimeSpan.FromMilliseconds(10),
+                    CommandTimeout: TimeSpan.FromSeconds(5)));
+
+            Assert.False(resTimeout.Ready);
+            Assert.Equal("ANDROID_BOOT_TIMEOUT", resTimeout.FailureReasonCode);
+            Assert.Equal(1, exhaustedCalls.Count);
+            Assert.Contains("sys.boot_completed", exhaustedCalls[0]);
+        });
+    }
+
+    private sealed class DelayedTimeoutRecordingAdbRunner(
+        Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<AdbTextCommandResult>> onText) : IAdbCommandRunner
+    {
+        public Task<AdbTextCommandResult> RunTextAsync(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            CancellationToken cancellationToken = default)
+            => onText(arguments, timeout, cancellationToken);
+
+        public Task<AdbBinaryCommandResult> RunBinaryAsync(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new AdbBinaryCommandResult(0, [], "", false));
     }
 
     private static void AssertThrows<TException>(Action action) where TException : Exception

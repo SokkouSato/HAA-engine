@@ -80,7 +80,7 @@ public sealed class CliEngineClient : IAsyncDisposable
                 fullRoot,
                 normalizedNativeMode,
                 new NativeAgentOptions(SessionStore: sessionStore, AssetsDirectory: effectiveAssets));
-            var nativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(
+            var nativeDiagChecks = NativeAgentCatalog.Default.BuildDiagnosticChecks(
                 nativeRegistry,
                 normalizedNativeMode,
                 fullRoot,
@@ -109,14 +109,14 @@ public sealed class CliEngineClient : IAsyncDisposable
                 diagnosticProbeAsync: async ct =>
                 {
                     var maaChecks = await MaaDiagnosticsProvider.ProbeChecksAsync(resolvedMaaOptions, fullRoot, cancellationToken: ct).ConfigureAwait(false);
-                    var all = new List<DiagnosticCheck>(maaChecks.Count + 1);
+                    var all = new List<DiagnosticCheck>(maaChecks.Count + nativeDiagChecks.Count);
                     all.AddRange(maaChecks);
-                    all.Add(nativeDiagCheck);
+                    all.AddRange(nativeDiagChecks);
                     return all;
                 });
         }
 
-        var dryRunNativeDiagCheck = NativeAgentCatalog.Default.BuildDiagnosticCheck(
+        var dryRunNativeDiagChecks = NativeAgentCatalog.Default.BuildDiagnosticChecks(
             normalizedNativeMode,
             fullRoot,
             assetsDirectory: effectiveAssets);
@@ -138,7 +138,7 @@ public sealed class CliEngineClient : IAsyncDisposable
             deviceProvider: effectiveDevices,
             diagnosticProbeAsync: async ct =>
             {
-                var checks = new List<DiagnosticCheck>(2);
+                var checks = new List<DiagnosticCheck>(1 + dryRunNativeDiagChecks.Count);
                 var discovered = await effectiveDevices.DiscoverAsync(ct).ConfigureAwait(false);
                 var onlineCount = discovered.Devices.Count(d => d.Online);
                 checks.Add(new DiagnosticCheck(
@@ -151,7 +151,7 @@ public sealed class CliEngineClient : IAsyncDisposable
                     Detail: onlineCount > 0
                         ? string.Join(", ", discovered.Devices.Where(d => d.Online).Select(d => d.DeviceId))
                         : null));
-                checks.Add(dryRunNativeDiagCheck);
+                checks.AddRange(dryRunNativeDiagChecks);
                 return checks;
             });
     }

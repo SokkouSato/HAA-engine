@@ -75,6 +75,7 @@ REQUIRED_MAA_DOCTOR_CHECKS = (
     "maa.adb",
     "maa.devices",
     "native_agent.handlers",
+    "native_agent.tiny_ocr",
 )
 REQUIRED_TINY_OCR_ZIP_ENTRIES = (
     "assets/model/ocr_tiny/haa_ocr_tiny.dll",
@@ -629,15 +630,15 @@ def validate_maa_doctor_checks(
 ) -> dict[str, str]:
     """Validate `haa doctor --backend maa` checks array.
 
-    Requires `maa.runtime`, `maa.adb`, `maa.devices`, and `native_agent.handlers` to be
-    present, requires zero checks to have status `error`. By default accepts `ok` or `warn`
-    on `native_agent.handlers` and `ok`, `warn`, or `info` on `native_agent.tiny_ocr` (if
-    present); when `strict_native_assets=True`, requires `native_agent.handlers` to report
-    `ok`. When `require_maa_runtime=True`, requires `maa.runtime` to report `ok`.
-    When `require_eager_load_detail=True`, requires `native_agent.handlers` detail to contain
-    `eager_load=true`. When `require_tiny_ocr=True`, requires `tiny_ocr=loaded` in
-    `native_agent.handlers` detail and `native_agent.tiny_ocr` (if present) to report `ok`
-    without fallback.
+    Requires `maa.runtime`, `maa.adb`, `maa.devices`, `native_agent.handlers`, and
+    `native_agent.tiny_ocr` to be present, and requires zero checks to have status `error`.
+    By default accepts `ok` or `warn` on `native_agent.handlers` and `ok`, `warn`, or `info`
+    on `native_agent.tiny_ocr`; when `strict_native_assets=True`, requires
+    `native_agent.handlers` to report `ok`. When `require_maa_runtime=True`, requires
+    `maa.runtime` to report `ok`. When `require_eager_load_detail=True`, requires
+    `native_agent.handlers` detail to contain `eager_load=true`. When `require_tiny_ocr=True`,
+    requires `tiny_ocr=loaded` in `native_agent.handlers` detail and `native_agent.tiny_ocr`
+    to report `ok` without fallback.
     """
     checks = doc_report.get("checks")
     if not isinstance(checks, list):
@@ -693,7 +694,7 @@ def validate_maa_doctor_checks(
                 f"'eager_load=true', got {native_detail!r}"
             )
 
-    tiny_ocr_status = status_by_id.get("native_agent.tiny_ocr")
+    tiny_ocr_status = status_by_id["native_agent.tiny_ocr"]
     tiny_ocr_detail = detail_by_id.get("native_agent.tiny_ocr", "")
     if require_tiny_ocr:
         if "tiny_ocr=loaded" not in native_detail or "tiny_ocr=fallback" in native_detail:
@@ -701,18 +702,17 @@ def validate_maa_doctor_checks(
                 "haa doctor --require-tiny-ocr expected 'native_agent.handlers' detail to contain "
                 f"'tiny_ocr=loaded' (not fallback), got {native_detail!r}"
             )
-        if tiny_ocr_status is not None:
-            if tiny_ocr_status != "ok":
-                raise RuntimeError(
-                    "haa doctor --require-tiny-ocr expected 'native_agent.tiny_ocr' status 'ok', "
-                    f"got {tiny_ocr_status!r}"
-                )
-            if "tiny_ocr=fallback" in tiny_ocr_detail:
-                raise RuntimeError(
-                    "haa doctor --require-tiny-ocr rejected 'native_agent.tiny_ocr' fallback detail: "
-                    f"{tiny_ocr_detail!r}"
-                )
-    elif tiny_ocr_status is not None and tiny_ocr_status not in {"ok", "warn", "info"}:
+        if tiny_ocr_status != "ok":
+            raise RuntimeError(
+                "haa doctor --require-tiny-ocr expected 'native_agent.tiny_ocr' status 'ok', "
+                f"got {tiny_ocr_status!r}"
+            )
+        if "tiny_ocr=fallback" in tiny_ocr_detail:
+            raise RuntimeError(
+                "haa doctor --require-tiny-ocr rejected 'native_agent.tiny_ocr' fallback detail: "
+                f"{tiny_ocr_detail!r}"
+            )
+    elif tiny_ocr_status not in {"ok", "warn", "info"}:
         raise RuntimeError(
             "haa doctor --backend maa expected 'native_agent.tiny_ocr' status in "
             f"{{'ok', 'warn', 'info'}}, got {tiny_ocr_status!r}"
@@ -726,10 +726,7 @@ def validate_maa_doctor_checks(
                 f"got {runtime_status!r}"
             )
 
-    result = {cid: status_by_id[cid] for cid in REQUIRED_MAA_DOCTOR_CHECKS}
-    if tiny_ocr_status is not None:
-        result["native_agent.tiny_ocr"] = tiny_ocr_status
-    return result
+    return {cid: status_by_id[cid] for cid in REQUIRED_MAA_DOCTOR_CHECKS}
 
 
 def find_forbidden_bloat_artifacts(names: Iterable[str]) -> list[str]:
@@ -763,6 +760,12 @@ def verify_aot_release(
     haa_exe = haa_exe.resolve()
     if not haa_exe.is_file():
         raise FileNotFoundError(f"NativeAOT binary not found: {haa_exe}")
+
+    if require_tiny_ocr and not zero_python:
+        raise RuntimeError(
+            "--require-tiny-ocr requires zero-Python eager-load doctor verification "
+            "(cannot be combined with --no-zero-python)."
+        )
 
     # 1. Verify true NativeAOT PE or ELF single-file (no managed companion files)
     binary_format = detect_binary_format(haa_exe)
@@ -899,6 +902,12 @@ def verify_aot_release(
                 require_tiny_ocr=require_tiny_ocr,
             )
             eager_load_verified = True
+
+    if require_tiny_ocr and not eager_load_verified:
+        raise RuntimeError(
+            "--require-tiny-ocr requires verified eager-loaded TinyOCR doctor checks, "
+            "but eager-load verification did not complete."
+        )
 
     if help_median_ms > max_cold_start_ms:
         raise RuntimeError(

@@ -179,7 +179,7 @@ jobs:
             $tinyCandidates += (Join-Path $assetSource "model/ocr_tiny")
           }
 
-          $srcTinyDir = $null
+          $completeTinyDir = $null
           $firstExistingTinyDir = $null
           foreach ($cand in $tinyCandidates) {
             if ($cand -and (Test-Path $cand -PathType Container)) {
@@ -194,34 +194,35 @@ jobs:
                 }
               }
               if ($allPresent) {
-                $srcTinyDir = $cand
+                $completeTinyDir = $cand
                 break
               }
             }
           }
-          if (-not $srcTinyDir) {
-            $srcTinyDir = $firstExistingTinyDir
-          }
 
+          $srcTinyDir = $completeTinyDir
           $dstTinyDir = Join-Path $stage "assets/model/ocr_tiny"
           $copiedTiny = 0
           $missingTiny = @()
-          if ($srcTinyDir) {
+          if ($completeTinyDir) {
+            New-Item -ItemType Directory -Force -Path $dstTinyDir | Out-Null
             foreach ($tinyFile in $tinyWhitelist) {
-              $srcTiny = Join-Path $srcTinyDir $tinyFile
-              if (Test-Path $srcTiny -PathType Leaf) {
-                New-Item -ItemType Directory -Force -Path $dstTinyDir | Out-Null
-                Copy-Item $srcTiny (Join-Path $dstTinyDir $tinyFile) -Force
-                $copiedTiny++
-              } else {
-                $missingTiny += $tinyFile
-              }
+              $srcTiny = Join-Path $completeTinyDir $tinyFile
+              Copy-Item $srcTiny (Join-Path $dstTinyDir $tinyFile) -Force
+              $copiedTiny++
             }
-            if ($copiedTiny -gt 0) {
-              Write-Host "Staged $copiedTiny whitelisted TinyOCR file(s) from $srcTinyDir"
-            }
+            Write-Host "Staged all $copiedTiny whitelisted TinyOCR files from $completeTinyDir"
           } else {
-            $missingTiny = $tinyWhitelist
+            if ($firstExistingTinyDir) {
+              foreach ($tinyFile in $tinyWhitelist) {
+                if (-not (Test-Path (Join-Path $firstExistingTinyDir $tinyFile) -PathType Leaf)) {
+                  $missingTiny += $tinyFile
+                }
+              }
+              Write-Host "Skipping incomplete TinyOCR directory '$firstExistingTinyDir' (missing: $($missingTiny -join ', ')); no partial files staged."
+            } else {
+              $missingTiny = $tinyWhitelist
+            }
           }
 
           $tinyOcrStaged = ($copiedTiny -eq $tinyWhitelist.Count)

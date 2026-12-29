@@ -79,19 +79,22 @@ public sealed class MaaLiveProbeService
     private readonly IAdbEnvironment _adbEnv;
     private readonly IEmulatorLauncher _emulatorLauncher;
     private readonly TimeSpan? _bootPollInterval;
+    private readonly Func<string, int, int?>? _ldPlayerPidResolver;
 
     public MaaLiveProbeService(
         IMaaNativeSessionFactory? sessionFactory = null,
         IAdbCommandRunner? adbRunner = null,
         IAdbEnvironment? adbEnv = null,
         IEmulatorLauncher? emulatorLauncher = null,
-        TimeSpan? bootPollInterval = null)
+        TimeSpan? bootPollInterval = null,
+        Func<string, int, int?>? ldPlayerPidResolver = null)
     {
         _sessionFactory = sessionFactory ?? new NativeMaaSessionFactory();
         _adbRunner = adbRunner ?? new DefaultAdbCommandRunner();
         _adbEnv = adbEnv ?? new DefaultAdbEnvironment();
         _emulatorLauncher = emulatorLauncher ?? new DefaultEmulatorLauncher(_adbEnv);
         _bootPollInterval = bootPollInterval;
+        _ldPlayerPidResolver = ldPlayerPidResolver;
     }
 
     public async Task<MaaLiveProbeResult> ProbeAsync(
@@ -304,7 +307,8 @@ public sealed class MaaLiveProbeService
                 NoEmulatorExtras: options.NoEmulatorExtras,
                 DeviceAddress: deviceId,
                 AdbPath: adbPath,
-                DiscoveredEmulators: discoveredEmulators));
+                DiscoveredEmulators: discoveredEmulators,
+                LdPlayerPidResolver: _ldPlayerPidResolver));
         }
         catch (Exception ex) when (ex is ArgumentException or FileNotFoundException)
         {

@@ -190,7 +190,7 @@ public sealed class HaaConfigStore
         var json = File.ReadAllText(_configPath, Encoding.UTF8);
         var parsed = JsonSerializer.Deserialize(json, EngineJsonContext.Default.HaaConfig);
         if (parsed is null)
-            return CreateEmptyConfig();
+            throw new InvalidDataException("Config JSON root must be an object, not null.");
 
         return ValidateAndNormalize(parsed, forLoad: true);
     }

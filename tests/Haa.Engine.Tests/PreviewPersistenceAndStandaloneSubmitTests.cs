@@ -539,6 +539,26 @@ public static class PreviewPersistenceAndStandaloneSubmitTests
             // Distinct workspace roots must produce distinct schedule task names.
             var otherScheduleName = PathHashing.BuildScheduleTaskName(wsB.Root);
             Assert.NotEqual(scheduleName, otherScheduleName);
+
+            // Slot-numbered overload returns HAA_Schedule_<hash>_<slotNumber> and rejects slotNumber <= 0.
+            Assert.Equal($"{scheduleName}_1", PathHashing.BuildScheduleTaskName(wsA.Root, 1));
+            Assert.Equal($"{scheduleName}_3", PathHashing.BuildScheduleTaskName(wsA.Root, 3));
+            Assert.Equal($"{scheduleName}_2", PathHashing.BuildScheduleTaskName(withTrailingSep, 2));
+            Assert.NotEqual(PathHashing.BuildScheduleTaskName(wsA.Root, 1), PathHashing.BuildScheduleTaskName(wsB.Root, 1));
+
+            foreach (var invalidSlot in new[] { 0, -1, int.MinValue })
+            {
+                var threw = false;
+                try
+                {
+                    PathHashing.BuildScheduleTaskName(wsA.Root, invalidSlot);
+                }
+                catch (ArgumentOutOfRangeException)
+                {
+                    threw = true;
+                }
+                Assert.True(threw, $"Expected ArgumentOutOfRangeException for slotNumber={invalidSlot}.");
+            }
         });
 
         runner.Add("HaaConfigStore: missing-file handling, atomic save/load round-trip, and invalid profile name rejection", () =>
@@ -660,6 +680,23 @@ public static class PreviewPersistenceAndStandaloneSubmitTests
                 danglingThrew = true;
             }
             Assert.True(danglingThrew, "Expected ArgumentException for dangling defaultProfile.");
+
+            // Fail-closed when data/config.json contains literal JSON null.
+            foreach (var nullContent in new[] { "null", "  null \n" })
+            {
+                File.WriteAllText(reloadedStore.ConfigPath, nullContent, new UTF8Encoding(false));
+                var nullThrew = false;
+                try
+                {
+                    reloadedStore.Load();
+                }
+                catch (InvalidDataException ex)
+                {
+                    Assert.Contains("must be an object, not null", ex.Message);
+                    nullThrew = true;
+                }
+                Assert.True(nullThrew, $"Expected InvalidDataException when config.json contains '{nullContent.Trim()}'.");
+            }
         });
 
         runner.Add("ProfileDraftBridge: compiles saved profiles into RunDraft and preserves RunPreviewService safety guards", () =>

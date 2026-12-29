@@ -201,7 +201,7 @@ public static class DiagnosticsTests
             Assert.True(result["structuredContent"]!["ok"]!.GetValue<bool>());
             Assert.Equal(runtime.InstallHash, result["structuredContent"]!["installHash"]!.GetValue<string>());
 
-            // 3. CLI `haa doctor`
+            // 3. CLI `haa doctor` (both dry-run and --backend maa emit native_agent.handlers + native_agent.tiny_ocr)
             var prevOut = Console.Out;
             try
             {
@@ -213,6 +213,19 @@ public static class DiagnosticsTests
                 Assert.NotNull(parsed);
                 Assert.True(parsed!.Ok);
                 Assert.True(parsed.CatalogLoaded);
+                Assert.True(parsed.Checks.Any(c => c.Id == "native_agent.handlers"), "dry-run doctor must emit native_agent.handlers.");
+                Assert.True(parsed.Checks.Any(c => c.Id == "native_agent.tiny_ocr"), "dry-run doctor must emit native_agent.tiny_ocr.");
+
+                using var swMaa = new StringWriter();
+                Console.SetOut(swMaa);
+                var maaExitCode = await Haa.Cli.Program.Main(["doctor", "--root", ws.Root, "--assets", assets, "--standalone", "--backend", "maa"]);
+                Assert.Equal(0, maaExitCode);
+                var parsedMaa = JsonSerializer.Deserialize(swMaa.ToString(), EngineJsonContext.Default.DiagnosticReport);
+                Assert.NotNull(parsedMaa);
+                Assert.True(parsedMaa!.Ok);
+                Assert.True(parsedMaa.Checks.Any(c => c.Id == "maa.runtime"), "maa doctor must emit maa.runtime.");
+                Assert.True(parsedMaa.Checks.Any(c => c.Id == "native_agent.handlers"), "maa doctor must emit native_agent.handlers.");
+                Assert.True(parsedMaa.Checks.Any(c => c.Id == "native_agent.tiny_ocr"), "maa doctor must emit native_agent.tiny_ocr.");
             }
             finally
             {

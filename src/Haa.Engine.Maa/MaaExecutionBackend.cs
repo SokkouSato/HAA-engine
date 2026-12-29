@@ -1132,6 +1132,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
     private readonly IAdbEnvironment _adbEnvironment;
     private readonly IEmulatorLauncher _emulatorLauncher;
     private readonly TimeSpan? _bootPollInterval;
+    private readonly Func<string, int, int?>? _ldPlayerPidResolver;
     private readonly ConcurrentDictionary<string, ActiveRunHandle> _activeRuns = new(StringComparer.Ordinal);
     private int _disposed;
 
@@ -1149,13 +1150,15 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
         IAdbCommandRunner? adbCommandRunner = null,
         IAdbEnvironment? adbEnvironment = null,
         IEmulatorLauncher? emulatorLauncher = null,
-        TimeSpan? bootPollInterval = null)
+        TimeSpan? bootPollInterval = null,
+        Func<string, int, int?>? ldPlayerPidResolver = null)
     {
         _options = options ?? new MaaBackendOptions();
         _adbEnvironment = adbEnvironment ?? new DefaultAdbEnvironment();
         _adbCommandRunner = adbCommandRunner ?? new DefaultAdbCommandRunner();
         _emulatorLauncher = emulatorLauncher ?? new DefaultEmulatorLauncher(_adbEnvironment);
         _bootPollInterval = bootPollInterval;
+        _ldPlayerPidResolver = ldPlayerPidResolver;
 
         var defaultAdbProvider = deviceProvider as AdbDeviceProvider
             ?? (deviceProvider is null ? new AdbDeviceProvider(new AdbDeviceProviderOptions(ConfiguredAdbPath: _options.AdbPath), _adbCommandRunner, _adbEnvironment) : null);
@@ -1344,7 +1347,8 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                 NoEmulatorExtras: _options.NoEmulatorExtras,
                 DeviceAddress: targetDevice!.DeviceId,
                 AdbPath: adbPath,
-                DiscoveredEmulators: discoveredEmulators));
+                DiscoveredEmulators: discoveredEmulators,
+                LdPlayerPidResolver: _ldPlayerPidResolver));
         }
         catch (Exception ex) when (ex is ArgumentException or FileNotFoundException)
         {
