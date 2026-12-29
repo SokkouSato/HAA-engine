@@ -331,7 +331,12 @@ public sealed class McpServer
         var lang = args["languageCode"]?.GetValueKind() == JsonValueKind.String
             ? args["languageCode"]!.GetValue<string>()
             : "zh_cn";
-        var res = await _engine.DescribeCatalogAsync(lang, ct).ConfigureAwait(false);
+        var taskEntry = args["taskEntry"]?.GetValueKind() == JsonValueKind.String
+            ? args["taskEntry"]!.GetValue<string>()
+            : null;
+        var res = CatalogSubsetFilter.FilterByTask(
+            await _engine.DescribeCatalogAsync(lang, ct).ConfigureAwait(false),
+            taskEntry);
         var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.CatalogDescribeResult)!.AsObject();
         node["ok"] = true;
         return BuildResultResponse(idNode, BuildToolResult(false, node));
@@ -494,6 +499,11 @@ public sealed class McpServer
                         {
                             ["type"] = "string",
                             ["description"] = compactSchemas ? "zh_cn|en_us|ja_jp|zh_tw" : "Locale code such as zh_cn, en_us, ja_jp, or zh_tw."
+                        },
+                        ["taskEntry"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["description"] = compactSchemas ? "Filter by task entry/stableId/name." : "Optional task entry, stableId, or name to return only that task and its reachable options."
                         }
                     },
                     ["additionalProperties"] = false
@@ -786,6 +796,11 @@ public sealed class McpServer
 
     private static JsonObject BuildToolResult(bool isError, JsonObject structured)
     {
+        if (isError)
+        {
+            AgentErrorAdvisor.EnrichToolErrorPayload(structured);
+        }
+
         var text = structured.ToJsonString(WireJsonOptions);
         return new JsonObject
         {

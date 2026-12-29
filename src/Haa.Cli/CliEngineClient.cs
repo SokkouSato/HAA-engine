@@ -132,13 +132,24 @@ public sealed class CliEngineClient : IAsyncDisposable
         }
 
         var effectiveDevices = (IDeviceProvider?)deviceService ?? new DeviceService();
+        var isSim = string.Equals(normalizedBackend, "sim", StringComparison.Ordinal);
+        IExecutionBackend? nonMaaBackend = isSim ? new DeterministicSimBackend() : null;
         return new EngineRuntime(
             fullRoot,
             assetsDirectory,
+            backend: nonMaaBackend,
             deviceProvider: effectiveDevices,
             diagnosticProbeAsync: async ct =>
             {
-                var checks = new List<DiagnosticCheck>(1 + dryRunNativeDiagChecks.Count);
+                var checks = new List<DiagnosticCheck>(2 + dryRunNativeDiagChecks.Count);
+                if (isSim)
+                {
+                    checks.Add(new DiagnosticCheck(
+                        Id: "sim.backend",
+                        Category: "backend",
+                        Status: "ok",
+                        Message: "Deterministic simulation backend active (no MaaFramework or ADB required)."));
+                }
                 var discovered = await effectiveDevices.DiscoverAsync(ct).ConfigureAwait(false);
                 var onlineCount = discovered.Devices.Count(d => d.Online);
                 checks.Add(new DiagnosticCheck(
@@ -159,9 +170,9 @@ public sealed class CliEngineClient : IAsyncDisposable
     public static string NormalizeBackendMode(string? raw)
     {
         var mode = string.IsNullOrWhiteSpace(raw) ? "dry-run" : raw.Trim().ToLowerInvariant();
-        if (mode is "dry-run" or "maa")
+        if (mode is "dry-run" or "sim" or "maa")
             return mode;
-        throw new ArgumentException($"Unsupported --backend '{raw}'. Expected 'dry-run' or 'maa'.", nameof(raw));
+        throw new ArgumentException($"Unsupported --backend '{raw}'. Expected 'dry-run', 'sim', or 'maa'.", nameof(raw));
     }
 
     public Task<CatalogDescribeResult> DescribeCatalogAsync(string languageCode = "zh_cn", CancellationToken ct = default)
@@ -369,3 +380,66 @@ public sealed record SubmitWaitOutcome(
     RunIntentSummary? Intent,
     bool TimedOut,
     bool Interrupted);
+
+/// <summary>
+/// Pure filter for targeted catalog inspection: returns a single matched task
+/// and the transitive closure of its reachable options and case child options.
+/// </summary>
+public static class CatalogSubsetFilter
+{
+    public static CatalogDescribeResult FilterByTask(CatalogDescribeResult full, string? taskEntry)
+    {
+        ArgumentNullException.ThrowIfNull(full);
+        if (string.IsNullOrWhiteSpace(taskEntry))
+            return full;
+
+        var key = taskEntry.Trim();
+        var matched =
+            full.Tasks.FirstOrDefault(t => string.Equals(t.Entry, key, StringComparison.Ordinal))
+            ?? full.Tasks.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.StableId) && string.Equals(t.StableId, key, StringComparison.Ordinal))
+            ?? full.Tasks.FirstOrDefault(t => string.Equals(t.Name, key, StringComparison.Ordinal));
+
+        if (matched is null)
+        {
+            return full with
+            {
+                Tasks = [],
+                Options = new Dictionary<string, CatalogOptionSummary>(StringComparer.Ordinal)
+            };
+        }
+
+        var filteredOptions = new Dictionary<string, CatalogOptionSummary>(StringComparer.Ordinal);
+        var queue = new Queue<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var optName in matched.Options)
+        {
+            if (!string.IsNullOrWhiteSpace(optName) && visited.Add(optName))
+                queue.Enqueue(optName);
+        }
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            if (!full.Options.TryGetValue(current, out var optSummary))
+                continue;
+
+            filteredOptions[current] = optSummary;
+
+            foreach (var c in optSummary.Cases)
+            {
+                foreach (var childOpt in c.ChildOptions)
+                {
+                    if (!string.IsNullOrWhiteSpace(childOpt) && visited.Add(childOpt))
+                        queue.Enqueue(childOpt);
+                }
+            }
+        }
+
+        return full with
+        {
+            Tasks = [matched],
+            Options = filteredOptions
+        };
+    }
+}
