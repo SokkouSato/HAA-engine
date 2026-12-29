@@ -37,4 +37,5 @@ namespace Haa.Engine.Abstractions;
 [JsonSerializable(typeof(DiagnosticCheck))]
 [JsonSerializable(typeof(LedgerDiagnosticSummary))]
 [JsonSerializable(typeof(DiagnosticReport))]
+[JsonSerializable(typeof(HaaConfig))]
 public sealed partial class EngineJsonContext : JsonSerializerContext;

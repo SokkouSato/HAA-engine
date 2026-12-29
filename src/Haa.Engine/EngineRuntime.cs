@@ -20,6 +20,8 @@ public sealed class EngineRuntime : IAsyncDisposable
     public InventoryStore Inventory { get; }
     public IDeviceProvider Devices { get; }
     public DiagnosticsService Diagnostics { get; }
+    public HaaConfigStore ConfigStore { get; }
+    public ProfileDraftBridge ProfileBridge { get; }
 
     public EngineRuntime(
         string rootDirectory,
@@ -52,6 +54,8 @@ public sealed class EngineRuntime : IAsyncDisposable
             Ledger,
             Devices,
             diagnosticProbeAsync);
+        ConfigStore = new HaaConfigStore(RootDirectory);
+        ProfileBridge = new ProfileDraftBridge(ConfigStore, PreviewService);
     }
 
     public Task<DiagnosticReport> InspectDiagnosticsAsync(
