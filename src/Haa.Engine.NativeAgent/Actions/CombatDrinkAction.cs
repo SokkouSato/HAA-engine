@@ -1,7 +1,7 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.NativeAgent.Actions;
@@ -126,29 +126,15 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         "スタミナドリンク", "stamina drink", "stamina potion", "full"
     ];
 
-    [GeneratedRegex(@"\bstone\b", RegexOptions.IgnoreCase)]
-    private static partial Regex StoneWordRegex();
+    private static readonly string[] RestoreLabelPrefixes =
+    [
+        "体力", "體力", "スタミナ", "stamina", "ap"
+    ];
 
-    [GeneratedRegex(@"\+\s*(\d+)")]
-    private static partial Regex RestorePlusRegex();
-
-    [GeneratedRegex(@"(?:体力|體力|スタミナ|stamina|ap)\s*(?:を|[:：])?\s*\+?\s*(\d+)", RegexOptions.IgnoreCase)]
-    private static partial Regex RestoreLabelRegex();
-
-    [GeneratedRegex(@"\brecover\s*\+?\s*(\d+)", RegexOptions.IgnoreCase)]
-    private static partial Regex RestoreRecoverRegex();
-
-    [GeneratedRegex(@"(?:剩余|剩餘|残り|残|余)\s*[:：]?\s*(\d+)")]
-    private static partial Regex RemainingCjkRegex();
-
-    [GeneratedRegex(@"(\d+)\s*(?:left|remaining)\b", RegexOptions.IgnoreCase)]
-    private static partial Regex RemainingEnSuffixRegex();
-
-    [GeneratedRegex(@"\b(?:left|remaining)\s*[:：]?\s*(\d+)", RegexOptions.IgnoreCase)]
-    private static partial Regex RemainingEnPrefixRegex();
-
-    [GeneratedRegex(@"\(\s*[xX\u00d7]?\s*(\d+)\s*(?:个|個|本)?\s*\)")]
-    private static partial Regex RemainingParenRegex();
+    private static readonly string[] RemainingCjkPrefixes =
+    [
+        "剩余", "剩餘", "残り", "残", "余"
+    ];
 
     private readonly NativeSessionStore _sessions;
     private readonly Func<ITinyOcrEngine?>? _tinyOcrProvider;
@@ -186,7 +172,7 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
             if (norm.Contains(marker, StringComparison.Ordinal))
                 return true;
         }
-        return StoneWordRegex().IsMatch(norm);
+        return ContainsWordIgnoreCase(norm.AsSpan(), "stone");
     }
 
     public static string? ClassifyPotionRow(string? text)
@@ -220,31 +206,240 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
     public static int? ParseRestoreAp(string? text)
     {
         var norm = (text ?? "").Normalize(NormalizationForm.FormKC);
-        foreach (var rx in new[] { RestorePlusRegex(), RestoreLabelRegex(), RestoreRecoverRegex() })
-        {
-            var m = rx.Match(norm);
-            if (m.Success && int.TryParse(m.Groups[1].Value, out var val) && val > 0)
-                return val;
-        }
+        var span = norm.AsSpan();
+        if (TryMatchPlusNumber(span, out var val) && val > 0)
+            return val;
+        if (TryMatchPrefixedRestore(span, out val) && val > 0)
+            return val;
+        if (TryMatchRecoverWord(span, out val) && val > 0)
+            return val;
         return null;
     }
 
     public static int? ParseRemainingCount(string? text)
     {
         var norm = (text ?? "").Normalize(NormalizationForm.FormKC);
-        foreach (var rx in new[]
-                 {
-                     RemainingCjkRegex(),
-                     RemainingEnSuffixRegex(),
-                     RemainingEnPrefixRegex(),
-                     RemainingParenRegex()
-                 })
-        {
-            var m = rx.Match(norm);
-            if (m.Success && int.TryParse(m.Groups[1].Value, out var val))
-                return Math.Max(0, val);
-        }
+        var span = norm.AsSpan();
+        if (TryMatchCjkRemaining(span, out var val))
+            return Math.Max(0, val);
+        if (TryMatchEnRemainingSuffix(span, out val))
+            return Math.Max(0, val);
+        if (TryMatchEnRemainingPrefix(span, out val))
+            return Math.Max(0, val);
+        if (TryMatchParenRemaining(span, out val))
+            return Math.Max(0, val);
         return null;
+    }
+
+    private static bool IsRegexWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+
+    private static bool ContainsWordIgnoreCase(ReadOnlySpan<char> text, ReadOnlySpan<char> word)
+    {
+        var offset = 0;
+        while (offset <= text.Length - word.Length)
+        {
+            var rel = text[offset..].IndexOf(word, StringComparison.OrdinalIgnoreCase);
+            if (rel < 0)
+                return false;
+            var idx = offset + rel;
+            var end = idx + word.Length;
+            var leftOk = idx == 0 || !IsRegexWordChar(text[idx - 1]);
+            var rightOk = end == text.Length || !IsRegexWordChar(text[end]);
+            if (leftOk && rightOk)
+                return true;
+            offset = idx + 1;
+        }
+        return false;
+    }
+
+    private static bool TryParseDigits(ReadOnlySpan<char> span, ref int pos, out int value)
+    {
+        var start = pos;
+        while (pos < span.Length && char.IsDigit(span[pos]))
+            pos++;
+        if (pos == start)
+        {
+            value = 0;
+            return false;
+        }
+        return int.TryParse(span[start..pos], NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static void SkipWhitespace(ReadOnlySpan<char> span, ref int pos)
+    {
+        while (pos < span.Length && char.IsWhiteSpace(span[pos]))
+            pos++;
+    }
+
+    private static bool TryMatchPlusNumber(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            if (span[i] != '+')
+                continue;
+            var pos = i + 1;
+            SkipWhitespace(span, ref pos);
+            if (TryParseDigits(span, ref pos, out value))
+                return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryMatchPrefixedRestore(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            foreach (var prefix in RestoreLabelPrefixes)
+            {
+                if (i + prefix.Length > span.Length ||
+                    !span.Slice(i, prefix.Length).Equals(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var pos = i + prefix.Length;
+                SkipWhitespace(span, ref pos);
+                if (pos < span.Length && span[pos] is 'を' or ':' or '：')
+                    pos++;
+                SkipWhitespace(span, ref pos);
+                if (pos < span.Length && span[pos] == '+')
+                    pos++;
+                SkipWhitespace(span, ref pos);
+                if (TryParseDigits(span, ref pos, out value))
+                    return true;
+            }
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryMatchRecoverWord(ReadOnlySpan<char> span, out int value)
+    {
+        const string word = "recover";
+        for (var i = 0; i <= span.Length - word.Length; i++)
+        {
+            if ((i > 0 && IsRegexWordChar(span[i - 1])) ||
+                !span.Slice(i, word.Length).Equals(word, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            var pos = i + word.Length;
+            SkipWhitespace(span, ref pos);
+            if (pos < span.Length && span[pos] == '+')
+                pos++;
+            SkipWhitespace(span, ref pos);
+            if (TryParseDigits(span, ref pos, out value))
+                return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryMatchCjkRemaining(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            foreach (var prefix in RemainingCjkPrefixes)
+            {
+                if (i + prefix.Length > span.Length ||
+                    !span.Slice(i, prefix.Length).Equals(prefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                var pos = i + prefix.Length;
+                SkipWhitespace(span, ref pos);
+                if (pos < span.Length && span[pos] is ':' or '：')
+                    pos++;
+                SkipWhitespace(span, ref pos);
+                if (TryParseDigits(span, ref pos, out value))
+                    return true;
+            }
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryMatchEnRemainingSuffix(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            if (!char.IsDigit(span[i]))
+                continue;
+            var pos = i;
+            if (!TryParseDigits(span, ref pos, out var candidate))
+                continue;
+            var afterDigits = pos;
+            SkipWhitespace(span, ref pos);
+            foreach (var word in new[] { "left", "remaining" })
+            {
+                if (pos + word.Length <= span.Length &&
+                    span.Slice(pos, word.Length).Equals(word, StringComparison.OrdinalIgnoreCase))
+                {
+                    var end = pos + word.Length;
+                    if (end == span.Length || !IsRegexWordChar(span[end]))
+                    {
+                        value = candidate;
+                        return true;
+                    }
+                }
+            }
+            i = afterDigits - 1;
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryMatchEnRemainingPrefix(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            if (i > 0 && IsRegexWordChar(span[i - 1]))
+                continue;
+            foreach (var word in new[] { "left", "remaining" })
+            {
+                if (i + word.Length > span.Length ||
+                    !span.Slice(i, word.Length).Equals(word, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var pos = i + word.Length;
+                SkipWhitespace(span, ref pos);
+                if (pos < span.Length && span[pos] is ':' or '：')
+                    pos++;
+                SkipWhitespace(span, ref pos);
+                if (TryParseDigits(span, ref pos, out value))
+                    return true;
+            }
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryMatchParenRemaining(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            if (span[i] != '(')
+                continue;
+            var pos = i + 1;
+            SkipWhitespace(span, ref pos);
+            if (pos < span.Length && span[pos] is 'x' or 'X' or '\u00d7')
+                pos++;
+            SkipWhitespace(span, ref pos);
+            if (!TryParseDigits(span, ref pos, out var candidate))
+                continue;
+            SkipWhitespace(span, ref pos);
+            if (pos < span.Length && span[pos] is '个' or '個' or '本')
+                pos++;
+            SkipWhitespace(span, ref pos);
+            if (pos < span.Length && span[pos] == ')')
+            {
+                value = candidate;
+                return true;
+            }
+        }
+        value = 0;
+        return false;
     }
 
     public static List<MergedOcrRow> GroupOcrRows(IReadOnlyList<MaaOcrItem>? results)

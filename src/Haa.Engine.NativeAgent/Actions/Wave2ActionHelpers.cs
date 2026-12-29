@@ -1,7 +1,7 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.NativeAgent.Actions;
@@ -46,29 +46,10 @@ internal static partial class Wave2ActionHelpers
 
     private const int MaxPlausibleStageApCost = 200;
 
-    [GeneratedRegex(@"[xX\u00d7]?\s*[\d,]+(?:\.\d+)?\s*[xX\u00d7]?$")]
-    private static partial Regex QuantityOnlyRegex();
-
-    [GeneratedRegex(@"[\u3040-\u309f\u30a0-\u30ff]")]
-    private static partial Regex JapaneseKanaRegex();
-
-    [GeneratedRegex(@"[\u3400-\u9fff]")]
-    private static partial Regex CjkHanRegex();
-
-    [GeneratedRegex(@"[a-zA-Z]")]
-    private static partial Regex LatinLetterRegex();
-
-    [GeneratedRegex(@"\+\s*(\d+)")]
-    private static partial Regex RestorePlusRegex();
-
-    [GeneratedRegex(@"(?:消耗体力|体力消耗|消耗體力|體力消耗|消費スタミナ|スタミナ消費)\s*[:：]?\s*(\d+)")]
-    private static partial Regex CjkStageApCostRegex();
-
-    [GeneratedRegex(@"(?:stamina|ap)\s*(?:cost)?\s*[:：]\s*(\d+)\b", RegexOptions.IgnoreCase)]
-    private static partial Regex EnStageApCostRegex1();
-
-    [GeneratedRegex(@"(?:cost)\s*[:：]?\s*(\d+)\s*(?:ap|stamina)\b", RegexOptions.IgnoreCase)]
-    private static partial Regex EnStageApCostRegex2();
+    private static readonly string[] CjkStageApPrefixes =
+    [
+        "消耗体力", "体力消耗", "消耗體力", "體力消耗", "消費スタミナ", "スタミナ消費"
+    ];
 
     public static int ProbeDelayMs(int attempt, int[]? scheduleMs = null)
     {
@@ -294,18 +275,19 @@ internal static partial class Wave2ActionHelpers
             var text = (raw ?? "").Normalize(NormalizationForm.FormKC).Trim();
             if (string.IsNullOrEmpty(text))
                 continue;
-            if (QuantityOnlyRegex().IsMatch(text) && !LatinLetterRegex().IsMatch(text.Replace("x", "", StringComparison.OrdinalIgnoreCase)))
+            var textSpan = text.AsSpan();
+            if (MatchesQuantityTail(textSpan) && !HasLatinLetterIgnoringX(textSpan))
                 continue;
             if (ignore is not null && IsIgnoredText(text, ignore))
                 continue;
 
-            if (JapaneseKanaRegex().IsMatch(text))
+            if (HasJapaneseKana(textSpan))
             {
                 jp++;
                 continue;
             }
 
-            if (CjkHanRegex().IsMatch(text))
+            if (HasCjkHan(textSpan))
             {
                 var simpHits = 0;
                 var tradHits = 0;
@@ -322,7 +304,7 @@ internal static partial class Wave2ActionHelpers
                 continue;
             }
 
-            if (LatinLetterRegex().IsMatch(text))
+            if (HasLatinLetter(textSpan))
                 en++;
         }
 
@@ -427,19 +409,227 @@ internal static partial class Wave2ActionHelpers
         var norm = (text ?? "").Normalize(NormalizationForm.FormKC).Trim();
         if (string.IsNullOrEmpty(norm))
             return null;
-        if (RestorePlusRegex().IsMatch(norm) || norm.Contains('/'))
+        var span = norm.AsSpan();
+        if (HasPlusDigits(span) || norm.Contains('/'))
             return null;
 
-        foreach (var regex in new[] { CjkStageApCostRegex(), EnStageApCostRegex1(), EnStageApCostRegex2() })
+        if (TryParseCjkStageApCost(span, out var cjkVal))
+            return cjkVal;
+        if (TryParseEnStageApCost1(span, out var enVal1))
+            return enVal1;
+        if (TryParseEnStageApCost2(span, out var enVal2))
+            return enVal2;
+        return null;
+    }
+
+    private static bool IsRegexWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+
+    private static bool MatchesQuantityTail(ReadOnlySpan<char> s)
+    {
+        var end = s.Length;
+        if (end > 0 && s[end - 1] is 'x' or 'X' or '\u00d7')
+            end--;
+        while (end > 0 && char.IsWhiteSpace(s[end - 1]))
+            end--;
+
+        var fracEnd = end;
+        var fracCursor = end;
+        while (fracCursor > 0 && char.IsDigit(s[fracCursor - 1]))
+            fracCursor--;
+        if (fracCursor < fracEnd &&
+            fracCursor > 1 &&
+            s[fracCursor - 1] == '.' &&
+            (char.IsDigit(s[fracCursor - 2]) || s[fracCursor - 2] == ','))
         {
-            var match = regex.Match(norm);
-            if (match.Success && int.TryParse(match.Groups[1].Value, out var val) &&
-                val is >= 1 and <= MaxPlausibleStageApCost)
+            end = fracCursor - 1;
+        }
+
+        var count = 0;
+        while (end > 0 && (char.IsDigit(s[end - 1]) || s[end - 1] == ','))
+        {
+            count++;
+            end--;
+        }
+        return count > 0;
+    }
+
+    private static bool HasLatinLetterIgnoringX(ReadOnlySpan<char> s)
+    {
+        foreach (var c in s)
+        {
+            if (((c is >= 'a' and <= 'z') || (c is >= 'A' and <= 'Z')) && c != 'x' && c != 'X')
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasJapaneseKana(ReadOnlySpan<char> s)
+    {
+        foreach (var c in s)
+        {
+            if (c is >= '\u3040' and <= '\u30ff')
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasCjkHan(ReadOnlySpan<char> s)
+    {
+        foreach (var c in s)
+        {
+            if (c is >= '\u3400' and <= '\u9fff')
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasLatinLetter(ReadOnlySpan<char> s)
+    {
+        foreach (var c in s)
+        {
+            if (c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z'))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasPlusDigits(ReadOnlySpan<char> s)
+    {
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (s[i] != '+')
+                continue;
+            var pos = i + 1;
+            while (pos < s.Length && char.IsWhiteSpace(s[pos]))
+                pos++;
+            if (pos < s.Length && char.IsDigit(s[pos]))
+                return true;
+        }
+        return false;
+    }
+
+    private static void SkipWhitespace(ReadOnlySpan<char> span, ref int pos)
+    {
+        while (pos < span.Length && char.IsWhiteSpace(span[pos]))
+            pos++;
+    }
+
+    private static bool TryParseStageCostDigits(ReadOnlySpan<char> span, ref int pos, out int value)
+    {
+        var start = pos;
+        while (pos < span.Length && char.IsDigit(span[pos]))
+            pos++;
+        if (pos > start &&
+            int.TryParse(span[start..pos], NumberStyles.None, CultureInfo.InvariantCulture, out value) &&
+            value is >= 1 and <= MaxPlausibleStageApCost)
+        {
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryParseCjkStageApCost(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            foreach (var prefix in CjkStageApPrefixes)
             {
-                return val;
+                if (i + prefix.Length > span.Length ||
+                    !span.Slice(i, prefix.Length).Equals(prefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                var pos = i + prefix.Length;
+                SkipWhitespace(span, ref pos);
+                if (pos < span.Length && span[pos] is ':' or '：')
+                    pos++;
+                SkipWhitespace(span, ref pos);
+                if (TryParseStageCostDigits(span, ref pos, out value))
+                    return true;
             }
         }
-        return null;
+        value = 0;
+        return false;
+    }
+
+    private static bool TryParseEnStageApCost1(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i < span.Length; i++)
+        {
+            foreach (var prefix in new[] { "stamina", "ap" })
+            {
+                if (i + prefix.Length > span.Length ||
+                    !span.Slice(i, prefix.Length).Equals(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var pos = i + prefix.Length;
+                SkipWhitespace(span, ref pos);
+                if (pos + 4 <= span.Length &&
+                    span.Slice(pos, 4).Equals("cost", StringComparison.OrdinalIgnoreCase))
+                {
+                    pos += 4;
+                    SkipWhitespace(span, ref pos);
+                }
+                if (pos >= span.Length || span[pos] is not (':' or '：'))
+                    continue;
+                pos++;
+                SkipWhitespace(span, ref pos);
+                var digitStart = pos;
+                while (pos < span.Length && char.IsDigit(span[pos]))
+                    pos++;
+                if (pos > digitStart &&
+                    (pos == span.Length || !IsRegexWordChar(span[pos])) &&
+                    int.TryParse(span[digitStart..pos], NumberStyles.None, CultureInfo.InvariantCulture, out value) &&
+                    value is >= 1 and <= MaxPlausibleStageApCost)
+                {
+                    return true;
+                }
+            }
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryParseEnStageApCost2(ReadOnlySpan<char> span, out int value)
+    {
+        for (var i = 0; i <= span.Length - 4; i++)
+        {
+            if (!span.Slice(i, 4).Equals("cost", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var pos = i + 4;
+            SkipWhitespace(span, ref pos);
+            if (pos < span.Length && span[pos] is ':' or '：')
+                pos++;
+            SkipWhitespace(span, ref pos);
+            var digitStart = pos;
+            while (pos < span.Length && char.IsDigit(span[pos]))
+                pos++;
+            if (pos == digitStart)
+                continue;
+            if (!int.TryParse(span[digitStart..pos], NumberStyles.None, CultureInfo.InvariantCulture, out var candidate) ||
+                candidate is < 1 or > MaxPlausibleStageApCost)
+            {
+                continue;
+            }
+            SkipWhitespace(span, ref pos);
+            foreach (var suffix in new[] { "ap", "stamina" })
+            {
+                if (pos + suffix.Length <= span.Length &&
+                    span.Slice(pos, suffix.Length).Equals(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    var end = pos + suffix.Length;
+                    if (end == span.Length || !IsRegexWordChar(span[end]))
+                    {
+                        value = candidate;
+                        return true;
+                    }
+                }
+            }
+        }
+        value = 0;
+        return false;
     }
 
     public static (string Mode, int Value) ResolveChallengeGoal(

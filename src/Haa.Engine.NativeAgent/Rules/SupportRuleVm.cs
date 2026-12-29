@@ -1227,7 +1227,7 @@ public static class SupportRuleVm
         ValidateRegexPattern(pattern);
         try
         {
-            return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, RegexTimeout);
+            return new Regex(pattern, RegexOptions.IgnoreCase, RegexTimeout);
         }
         catch (ArgumentException ex)
         {

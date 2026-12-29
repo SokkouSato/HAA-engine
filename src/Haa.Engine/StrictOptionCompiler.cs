@@ -595,8 +595,20 @@ public static class StrictOptionCompiler
             @"^[1-9]\d*$" => IsPositiveCanonicalInt(raw),
             @"^([1-9]|1[0-5])$" => IsOneToFifteen(raw),
             @"^(?!\d+$).+$" => raw.Length > 0 && !IsAllAsciiDigits(raw),
-            _ => Regex.IsMatch(raw, field.Verify)
+            _ => SafeVerifyRegex(raw, field.Verify)
         };
+    }
+
+    private static bool SafeVerifyRegex(string raw, string pattern)
+    {
+        try
+        {
+            return Regex.IsMatch(raw, pattern, RegexOptions.None, TimeSpan.FromMilliseconds(200));
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
     }
 
     private static bool IsAllAsciiDigits(ReadOnlySpan<char> s)

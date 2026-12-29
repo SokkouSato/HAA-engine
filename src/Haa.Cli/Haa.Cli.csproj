@@ -39,6 +39,8 @@
     <IlcScanReflection>false</IlcScanReflection>
     <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
     <IlcTrimMetadata>true</IlcTrimMetadata>
+    <IlcOptimizationPreference>Size</IlcOptimizationPreference>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <StackTraceSupport>false</StackTraceSupport>
     <UseSystemZlib Condition="$(RuntimeIdentifier.StartsWith('linux-'))">true</UseSystemZlib>
@@ -61,4 +63,7 @@
     <ProjectReference Include="..\Haa.Engine.NativeAgent\Haa.Engine.NativeAgent.csproj" />
     <ProjectReference Include="..\Haa.Engine.Planner\Haa.Engine.Planner.csproj" />
   </ItemGroup>
+  <Target Name="StripLinuxSymtab" AfterTargets="Publish" Condition="'$(PublishAot)' == 'true' and $(RuntimeIdentifier.StartsWith('linux-'))">
+    <Exec Command="strip --strip-unneeded &quot;$(PublishDir)$(TargetName)&quot;" />
+  </Target>
 </Project>

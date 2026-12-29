@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Haa.Engine.Maa;
 using Haa.Engine.NativeAgent.Vision;
 
@@ -429,12 +428,6 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
     private readonly ConcurrentDictionary<string, string[]> _templateDirCache = new(StringComparer.OrdinalIgnoreCase);
     private string? _resolvedImageBaseDir;
 
-    [GeneratedRegex(@"(skin\d+|default)$", RegexOptions.IgnoreCase)]
-    private static partial Regex TrailingSkinRegex();
-
-    [GeneratedRegex(@"^(skin\d+|default)$", RegexOptions.IgnoreCase)]
-    private static partial Regex ExactSkinTokenRegex();
-
     public TraverseMatchRecognizer(
         string workspaceRoot,
         TraverseMetadataCatalog? metadata = null,
@@ -695,17 +688,53 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
         if (string.IsNullOrEmpty(stem))
             return "";
 
-        var trailing = TrailingSkinRegex().Match(stem);
-        if (trailing.Success)
-            return trailing.Groups[1].Value.ToLowerInvariant();
+        if (TryExtractTrailingSkinToken(stem.AsSpan(), out var trailingToken))
+            return trailingToken.ToString().ToLowerInvariant();
 
         var parts = stem.Split('_');
         for (var i = parts.Length - 1; i >= 0; i--)
         {
-            if (ExactSkinTokenRegex().IsMatch(parts[i]))
+            if (IsExactSkinToken(parts[i].AsSpan()))
                 return parts[i].ToLowerInvariant();
         }
         return stem;
+    }
+
+    private static bool TryExtractTrailingSkinToken(ReadOnlySpan<char> stem, out ReadOnlySpan<char> token)
+    {
+        if (stem.EndsWith("default", StringComparison.OrdinalIgnoreCase))
+        {
+            token = stem[^"default".Length..];
+            return true;
+        }
+
+        var digitStart = stem.Length;
+        while (digitStart > 0 && char.IsDigit(stem[digitStart - 1]))
+            digitStart--;
+
+        if (digitStart < stem.Length && digitStart >= 4 &&
+            stem.Slice(digitStart - 4, 4).Equals("skin", StringComparison.OrdinalIgnoreCase))
+        {
+            token = stem[(digitStart - 4)..];
+            return true;
+        }
+
+        token = default;
+        return false;
+    }
+
+    private static bool IsExactSkinToken(ReadOnlySpan<char> part)
+    {
+        if (part.Equals("default", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (part.Length <= 4 || !part[..4].Equals("skin", StringComparison.OrdinalIgnoreCase))
+            return false;
+        for (var i = 4; i < part.Length; i++)
+        {
+            if (!char.IsDigit(part[i]))
+                return false;
+        }
+        return true;
     }
 
     public static bool BoxesSimilar(MaaRect a, MaaRect b, double threshold = 10.0)
