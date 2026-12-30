@@ -28,7 +28,7 @@
     <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
     <RootNamespace>Haa.Cli</RootNamespace>
     <AssemblyName>haa</AssemblyName>
-    <Version>0.3.2</Version>
+    <Version>0.3.3</Version>
     <Description>HAA-engine CLI and stdio MCP server</Description>
   </PropertyGroup>
   <PropertyGroup Condition="'$(PublishAot)' == 'true'">

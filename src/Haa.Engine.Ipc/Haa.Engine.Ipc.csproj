@@ -6,7 +6,7 @@
     <IsAotCompatible>true</IsAotCompatible>
     <RootNamespace>Haa.Engine.Ipc</RootNamespace>
     <AssemblyName>Haa.Engine.Ipc</AssemblyName>
-    <Version>0.3.2</Version>
+    <Version>0.3.3</Version>
     <Description>HAA-engine Named Pipe JSON-RPC 2.0 transport (length-prefixed, CurrentUserOnly)</Description>
   </PropertyGroup>
   <ItemGroup>

@@ -7,7 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Haa.Engine.Maa</RootNamespace>
     <AssemblyName>Haa.Engine.Maa</AssemblyName>
-    <Version>0.3.2</Version>
+    <Version>0.3.3</Version>
     <Description>HAA-engine MaaFramework and ADB execution/device adapter (zero external NuGet dependencies)</Description>
   </PropertyGroup>
   <ItemGroup>

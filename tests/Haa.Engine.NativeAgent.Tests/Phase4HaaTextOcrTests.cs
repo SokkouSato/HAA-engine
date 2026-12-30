@@ -128,7 +128,7 @@ internal static class Phase4HaaTextOcrTests
     {
         tests.Add(("Phase4: NativeAssetLocator prefers haa32_multi over legacy_tiny at equal tier and preserves external --assets precedence", TestAssetLocatorMultiPrecedenceAsync));
         tests.Add(("Phase4: Wave4TextOcrModule keeps auto=17 while all=18 and supports literal, regex, and UtilsOCR fallback", TestWave4ModuleAndRecognizerAsync));
-        tests.Add(("Phase4: HAA32-multi two-stage multi-line OCR, single-line detector retry, and OutOfVocab fallback", TestTwoStageMultiLineAndFallbackAsync));
+        tests.Add(("Phase4: HAA32-multi two-stage multi-line OCR, detector retry, and open-text OutOfVocab retry with no MaaFramework OCR fallback", TestTwoStageMultiLineAndFallbackAsync));
         tests.Add(("Phase4: Formation, CombatDrink, QuestSelect, and SelectSupport route multi-lang & Digits head via IHaaTextOcrEngine", TestMultiLanguageAndDigitsActionRoutingAsync));
         tests.Add(("Phase4: HaaTextOcrBridge live C-ABI smoke, 5-head output, geometry guard, and SafeHandle cleanup", TestLiveHaaTextOcrBridgeAsync));
     }
@@ -260,7 +260,8 @@ internal static class Phase4HaaTextOcrTests
         Assert.True(rxRes.Matched);
         Assert.Equal(0, ctx.UtilsOcrCallCount);
 
-        // 3. Full-screen ROI (Height > MaxSingleLineHeight) delegates directly to UtilsOCR fallback
+        // 3. Full-screen ROI (Height > MaxSingleLineHeight) uses the UtilsOCR detector pass and then
+        //    recognizes each detected line with the multi-head model
         var fullScreen = reco.Analyze(ctx, new MaaRecognitionParam(3, "Full.Scan", HaaTextOcrRecognizer.HandlerName, """{"expected":"戻る"}""", frame, new MaaRect(0, 0, 1280, 720)));
         Assert.True(fullScreen.Matched);
         Assert.Equal(1, ctx.UtilsOcrCallCount);
@@ -273,14 +274,14 @@ internal static class Phase4HaaTextOcrTests
         Assert.False(missRes.Matched);
         Assert.Equal(1, ctx.UtilsOcrCallCount);
 
-        // 5. OutOfVocab falls back to UtilsOCR automatically
+        // 5. OutOfVocab no longer falls back to the MaaFramework recognizer
         using var multiOov = new FakeMultiHeadOcrEngine(true, (_, _, mode, _) =>
             new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.OutOfVocab, 1));
         var oovRes = new HaaTextOcrRecognizer(sessions, () => multiOov).Analyze(
             ctx,
             new MaaRecognitionParam(5, "Oov.Btn", HaaTextOcrRecognizer.HandlerName, """{"expected":"rare_glyph"}""", frame, roi));
-        Assert.True(oovRes.Matched);
-        Assert.Equal(2, ctx.UtilsOcrCallCount);
+        Assert.False(oovRes.Matched);
+        Assert.Equal(1, ctx.UtilsOcrCallCount);
 
         return Task.CompletedTask;
     }
@@ -364,7 +365,7 @@ internal static class Phase4HaaTextOcrTests
         Assert.Equal(bottomBox, retry.Box);
         Assert.Equal(1, ctxRetry.UtilsOcrCallCount);
 
-        // 4. Out-of-vocabulary readings fall back to UtilsOCR after the detector pass.
+        // 4. Out-of-vocabulary readings never fall back to the MaaFramework recognizer.
         var ctxOov = new StubUtilsOcrContext("rare-gem", bottomBox)
         {
             CachedFrame = frame,
@@ -375,12 +376,11 @@ internal static class Phase4HaaTextOcrTests
         var oov = new HaaTextOcrRecognizer(sessions, () => engineOov).Analyze(
             ctxOov,
             new MaaRecognitionParam(13, "TwoStage.Oov", HaaTextOcrRecognizer.HandlerName, """{"expected":"rare_glyph"}""", frame, roi));
-        Assert.True(oov.Matched);
-        Assert.Equal(2, ctxOov.UtilsOcrCallCount);
-        var oovDetail = JsonNode.Parse(oov.DetailJson)!.AsObject();
-        Assert.Equal("UtilsOCR", oovDetail["fallback"]!.GetValue<string>());
+        Assert.False(oov.Matched);
+        Assert.Equal(1, ctxOov.UtilsOcrCallCount);
 
-        // 5. Paid-for detector texts still resolve expected literals with zero extra recognizer calls.
+        // 5. Detector texts are never used as recognition output; fallback=false disables the
+        //    detector pass entirely so MaaFramework is not consulted at all.
         var ctxText = new StubUtilsOcrContext("fallback-text", bottomBox)
         {
             CachedFrame = frame,
@@ -391,9 +391,8 @@ internal static class Phase4HaaTextOcrTests
         var textHit = new HaaTextOcrRecognizer(sessions, () => engineText).Analyze(
             ctxText,
             new MaaRecognitionParam(14, "TwoStage.Text", HaaTextOcrRecognizer.HandlerName, """{"expected":"CONFIRM","fallback":false}""", frame, roi));
-        Assert.True(textHit.Matched);
-        Assert.Equal(bottomBox, textHit.Box);
-        Assert.Equal(1, ctxText.UtilsOcrCallCount);
+        Assert.False(textHit.Matched);
+        Assert.Equal(0, ctxText.UtilsOcrCallCount);
 
         // 6. Out-of-vocabulary readings retry the open-text head before any UtilsOCR fallback.
         var ctxOpen = new StubUtilsOcrContext("fallback-text", bottomBox)
