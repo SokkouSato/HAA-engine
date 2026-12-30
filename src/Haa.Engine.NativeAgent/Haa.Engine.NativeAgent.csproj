@@ -9,7 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Haa.Engine.NativeAgent</RootNamespace>
     <AssemblyName>Haa.Engine.NativeAgent</AssemblyName>
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Description>HAA-engine Wave 1 native in-process custom handlers, rule_bc.v1 SupportRuleVm, and TinyOCR bridge (zero external NuGet dependencies)</Description>
   </PropertyGroup>
   <ItemGroup>

@@ -83,6 +83,7 @@ internal sealed class StubUtilsOcrContext(string fallbackText, MaaRect fallbackB
     public MaaBgrFrame? CachedFrame { get; set; }
     public int UtilsOcrCallCount { get; private set; }
     public List<string> Actions { get; } = [];
+    public IReadOnlyList<MaaOcrItem>? DetectedItems { get; set; }
 
     public bool RunTask(string entry, string pipelineOverrideJson = "{}") => true;
 
@@ -99,7 +100,7 @@ internal sealed class StubUtilsOcrContext(string fallbackText, MaaRect fallbackB
                 Box: fallbackBox,
                 RawDetailJson: "{}",
                 FilteredResults: [new MaaOcrItem(fallbackText, fallbackBox, 0.99)],
-                AllResults: [new MaaOcrItem(fallbackText, fallbackBox, 0.99)]);
+                AllResults: DetectedItems ?? [new MaaOcrItem(fallbackText, fallbackBox, 0.99)]);
         }
         return null;
     }
@@ -127,6 +128,7 @@ internal static class Phase4HaaTextOcrTests
     {
         tests.Add(("Phase4: NativeAssetLocator prefers haa32_multi over legacy_tiny at equal tier and preserves external --assets precedence", TestAssetLocatorMultiPrecedenceAsync));
         tests.Add(("Phase4: Wave4TextOcrModule keeps auto=17 while all=18 and supports literal, regex, and UtilsOCR fallback", TestWave4ModuleAndRecognizerAsync));
+        tests.Add(("Phase4: HAA32-multi two-stage multi-line OCR, single-line detector retry, and OutOfVocab fallback", TestTwoStageMultiLineAndFallbackAsync));
         tests.Add(("Phase4: Formation, CombatDrink, QuestSelect, and SelectSupport route multi-lang & Digits head via IHaaTextOcrEngine", TestMultiLanguageAndDigitsActionRoutingAsync));
         tests.Add(("Phase4: HaaTextOcrBridge live C-ABI smoke, 5-head output, geometry guard, and SafeHandle cleanup", TestLiveHaaTextOcrBridgeAsync));
     }
@@ -279,6 +281,119 @@ internal static class Phase4HaaTextOcrTests
             new MaaRecognitionParam(5, "Oov.Btn", HaaTextOcrRecognizer.HandlerName, """{"expected":"rare_glyph"}""", frame, roi));
         Assert.True(oovRes.Matched);
         Assert.Equal(2, ctx.UtilsOcrCallCount);
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestTwoStageMultiLineAndFallbackAsync()
+    {
+        const int width = 1280;
+        const int height = 720;
+        var frame = new MaaBgrFrame(new byte[width * height * 3], width, height, 3);
+        var sessions = new NativeSessionStore();
+        var roi = new MaaRect(100, 100, 400, 300);
+        var topBox = new MaaRect(120, 112, 200, 40);
+        var bottomBox = new MaaRect(120, 208, 200, 40);
+        var topOffset = (topBox.Y - 4) * frame.Stride + ((topBox.X - 5) * 3);
+        var bottomOffset = (bottomBox.Y - 4) * frame.Stride + ((bottomBox.X - 5) * 3);
+
+        // 1. Two-stage: detector supplies stacked line boxes, the post-trained model reads only the
+        //    padded crop that carries the expected literal, and the tighter detected box is returned.
+        var ctx = new StubUtilsOcrContext("fallback-text", bottomBox)
+        {
+            CachedFrame = frame,
+            DetectedItems =
+            [
+                new MaaOcrItem("btn_menu", topBox, 0.98),
+                new MaaOcrItem("btn_ok", bottomBox, 0.97)
+            ]
+        };
+        using var engine = new FakeMultiHeadOcrEngine(true, (crop, _, mode, expected) =>
+            expected == "OK" && crop.OffsetBytes == bottomOffset
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "OK", 0.94f, 0.90f, mode, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1));
+        var reco = new HaaTextOcrRecognizer(sessions, () => engine);
+
+        var staged = reco.Analyze(ctx, new MaaRecognitionParam(
+            10, "TwoStage.Expected", HaaTextOcrRecognizer.HandlerName, """{"expected":"OK"}""", frame, roi));
+        Assert.True(staged.Matched);
+        Assert.Equal(bottomBox, staged.Box);
+        Assert.Equal(1, ctx.UtilsOcrCallCount);
+
+        // 2. Two-stage without expected returns the highest-confidence detected line.
+        var ctxBest = new StubUtilsOcrContext("fallback-text", bottomBox)
+        {
+            CachedFrame = frame,
+            DetectedItems =
+            [
+                new MaaOcrItem("btn_menu", topBox, 0.98),
+                new MaaOcrItem("btn_ok", bottomBox, 0.97)
+            ]
+        };
+        using var engineBest = new FakeMultiHeadOcrEngine(true, (crop, _, mode, _) =>
+        {
+            if (crop.OffsetBytes == topOffset)
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "AP 40/120", 0.91f, 0.80f, mode, HaaTextReasons.None, 1);
+            if (crop.OffsetBytes == bottomOffset)
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "AP 92/120", 0.96f, 0.90f, mode, HaaTextReasons.None, 1);
+            return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
+        });
+        var recoBest = new HaaTextOcrRecognizer(sessions, () => engineBest);
+        var best = recoBest.Analyze(ctxBest, new MaaRecognitionParam(
+            11, "TwoStage.Best", HaaTextOcrRecognizer.HandlerName, "{}", frame, roi));
+        Assert.True(best.Matched);
+        Assert.Equal(bottomBox, best.Box);
+        var bestDetail = JsonNode.Parse(best.DetailJson)!.AsObject();
+        Assert.Equal("AP 92/120", bestDetail["text"]!.GetValue<string>());
+
+        // 3. Single-line ROIs between 64 and 130 px retry through the detector before giving up.
+        var stackedRoi = new MaaRect(100, 100, 400, 100);
+        var ctxRetry = new StubUtilsOcrContext("fallback-text", bottomBox)
+        {
+            CachedFrame = frame,
+            DetectedItems = [new MaaOcrItem("btn_ok", bottomBox, 0.97)]
+        };
+        using var engineRetry = new FakeMultiHeadOcrEngine(true, (crop, _, mode, expected) =>
+            expected == "OK" && crop.OffsetBytes == bottomOffset
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "OK", 0.95f, 0.91f, mode, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1));
+        var retry = new HaaTextOcrRecognizer(sessions, () => engineRetry).Analyze(
+            ctxRetry,
+            new MaaRecognitionParam(12, "Retry.Expected", HaaTextOcrRecognizer.HandlerName, """{"expected":"OK"}""", frame, stackedRoi));
+        Assert.True(retry.Matched);
+        Assert.Equal(bottomBox, retry.Box);
+        Assert.Equal(1, ctxRetry.UtilsOcrCallCount);
+
+        // 4. Out-of-vocabulary readings fall back to UtilsOCR after the detector pass.
+        var ctxOov = new StubUtilsOcrContext("rare-gem", bottomBox)
+        {
+            CachedFrame = frame,
+            DetectedItems = [new MaaOcrItem("彩蛋", bottomBox, 0.90)]
+        };
+        using var engineOov = new FakeMultiHeadOcrEngine(true, (_, _, mode, _) =>
+            new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.OutOfVocab, 1));
+        var oov = new HaaTextOcrRecognizer(sessions, () => engineOov).Analyze(
+            ctxOov,
+            new MaaRecognitionParam(13, "TwoStage.Oov", HaaTextOcrRecognizer.HandlerName, """{"expected":"rare_glyph"}""", frame, roi));
+        Assert.True(oov.Matched);
+        Assert.Equal(2, ctxOov.UtilsOcrCallCount);
+        var oovDetail = JsonNode.Parse(oov.DetailJson)!.AsObject();
+        Assert.Equal("UtilsOCR", oovDetail["fallback"]!.GetValue<string>());
+
+        // 5. Paid-for detector texts still resolve expected literals with zero extra recognizer calls.
+        var ctxText = new StubUtilsOcrContext("fallback-text", bottomBox)
+        {
+            CachedFrame = frame,
+            DetectedItems = [new MaaOcrItem("CONFIRM", bottomBox, 0.93)]
+        };
+        using var engineText = new FakeMultiHeadOcrEngine(true, (_, _, mode, _) =>
+            new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1));
+        var textHit = new HaaTextOcrRecognizer(sessions, () => engineText).Analyze(
+            ctxText,
+            new MaaRecognitionParam(14, "TwoStage.Text", HaaTextOcrRecognizer.HandlerName, """{"expected":"CONFIRM","fallback":false}""", frame, roi));
+        Assert.True(textHit.Matched);
+        Assert.Equal(bottomBox, textHit.Box);
+        Assert.Equal(1, ctxText.UtilsOcrCallCount);
 
         return Task.CompletedTask;
     }

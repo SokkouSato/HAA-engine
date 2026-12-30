@@ -6,7 +6,7 @@
     <IsAotCompatible>true</IsAotCompatible>
     <RootNamespace>Haa.Engine.Planner</RootNamespace>
     <AssemblyName>Haa.Engine.Planner</AssemblyName>
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Description>HAA-engine deterministic AP regen, fragmented knapsack DP, potion budgeting, and material-gap planner (depends only on Abstractions)</Description>
   </PropertyGroup>
   <ItemGroup>

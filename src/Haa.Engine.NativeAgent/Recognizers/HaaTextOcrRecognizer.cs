@@ -9,7 +9,7 @@ namespace Haa.Engine.NativeAgent.Recognizers;
 /// <summary>
 /// Wave 4 NativeAOT-safe custom recognizer exposing HAA32-multi (5-head single-pass OCR)
 /// for pipeline custom recognition nodes while preserving fast fail-closed UtilsOCR fallback
-/// for full-screen multi-line OCR or unavailable native runtime.
+/// for unavailable native runtime.
 /// </summary>
 public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
 {
@@ -17,6 +17,21 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
     public string Name => HandlerName;
 
     public const int MaxSingleLineHeight = 240;
+
+    /// <summary>
+    /// ROIs at or below this height are read directly as a single HAA32-multi line without
+    /// paying for a detector pass. Taller ROIs use the two-stage detector-assisted path.
+    /// </summary>
+    public const int DirectSingleLineMaxHeight = 130;
+
+    /// <summary>
+    /// Minimum ROI height that is worth retrying through the detector path after a failed
+    /// direct single-line read (two stacked lines need at least this much vertical room).
+    /// </summary>
+    private const int TwoStageRetryMinHeight = 64;
+
+    private const int DetectorPadX = 5;
+    private const int DetectorPadY = 4;
 
     private readonly NativeSessionStore _sessions;
     private readonly Func<ITinyOcrEngine?> _tinyOcrProvider;
@@ -47,39 +62,114 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
 
         var engine = _tinyOcrProvider();
         var multi = engine as IHaaTextOcrEngine;
+        var frame = param.Frame;
         if (multi is not { IsAvailable: true, IsMultiHead: true } ||
-            param.Frame is null ||
-            param.Frame.Channels != 3 ||
+            frame is null ||
+            frame.Channels != 3 ||
             roi.Width < HaaTextOcrBridge.MinWidth ||
             roi.Height < HaaTextOcrBridge.MinHeight ||
-            roi.Height > MaxSingleLineHeight ||
-            !IsInsideFrame(param.Frame, roi))
+            !IsInsideFrame(frame, roi))
         {
             return allowFallback
-                ? RunUtilsOcrFallback(context, param.Frame, roi, expected)
+                ? RunUtilsOcrFallback(context, frame, roi, expected)
                 : NoMatch();
         }
 
+        if (roi.Height <= DirectSingleLineMaxHeight)
+        {
+            var single = TryReadSingleLine(multi, frame, roi, expected, language, mode, minConf, forceRegex, forceLiteral);
+            if (single.Matched is not null)
+                return single.Matched;
+
+            if (roi.Height >= TwoStageRetryMinHeight)
+            {
+                var stacked = TryReadDetectedLines(
+                    context, multi, frame, roi, expected, language, mode, minConf, forceRegex, forceLiteral);
+                if (stacked.Matched is not null)
+                    return stacked.Matched;
+
+                if (allowFallback && (stacked.OutOfVocab || single.OutOfVocab || fallbackOnUncertain))
+                    return RunUtilsOcrFallback(context, frame, roi, expected);
+            }
+
+            if (allowFallback && (single.OutOfVocab || fallbackOnUncertain))
+                return RunUtilsOcrFallback(context, frame, roi, expected);
+
+            if (single.LastRead.HasValue)
+                return new MaaRecognitionResult(false, roi, BuildDetailJson(single.LastRead.Value, fallbackUsed: false));
+
+            return NoMatch();
+        }
+
+        var lines = TryReadDetectedLines(
+            context, multi, frame, roi, expected, language, mode, minConf, forceRegex, forceLiteral);
+        if (lines.Matched is not null)
+            return lines.Matched;
+
+        return allowFallback
+            ? RunUtilsOcrFallback(context, frame, roi, expected)
+            : NoMatch();
+    }
+
+    private HaaTextLanguage ResolveLanguage(string? rawLang, string sessionKey)
+    {
+        if (string.IsNullOrWhiteSpace(rawLang) || string.Equals(rawLang.Trim(), "session", StringComparison.OrdinalIgnoreCase))
+        {
+            var sessionLang = _sessions.Read(sessionKey, s => Wave2ActionHelpers.NormalizeLanguageCode(s.CurrentLang));
+            return HaaTextOcrBridge.MapLanguage(sessionLang);
+        }
+        return HaaTextOcrBridge.MapLanguage(rawLang);
+    }
+
+    private sealed record SingleLineOutcome(
+        MaaRecognitionResult? Matched,
+        HaaTextReadResult? LastRead,
+        bool OutOfVocab)
+    {
+        public static SingleLineOutcome Empty { get; } = new(null, null, false);
+    }
+
+    private sealed record DetectedOutcome(MaaRecognitionResult? Matched, bool OutOfVocab)
+    {
+        public static DetectedOutcome Empty { get; } = new(null, false);
+    }
+
+    /// <summary>
+    /// Zero-ONNX direct read of the ROI as one HAA32-multi line, including literal and
+    /// safe-regex expected handling.
+    /// </summary>
+    private static SingleLineOutcome TryReadSingleLine(
+        IHaaTextOcrEngine multi,
+        MaaBgrFrame frame,
+        MaaRect roi,
+        IReadOnlyList<string> expected,
+        HaaTextLanguage language,
+        HaaTextMode mode,
+        float minConf,
+        bool forceRegex,
+        bool forceLiteral)
+    {
         TinyOcrCrop crop;
         try
         {
-            crop = TinyOcrBridge.SliceFrameRoi(param.Frame, roi);
+            crop = TinyOcrBridge.SliceFrameRoi(frame, roi);
         }
         catch
         {
-            return allowFallback
-                ? RunUtilsOcrFallback(context, param.Frame, roi, expected)
-                : NoMatch();
+            return SingleLineOutcome.Empty;
         }
 
         if (expected.Count == 0)
         {
             var read = multi.ReadLineBgr(in crop, language, mode, expectedLiteral: null);
-            return EvaluateReadResult(context, param.Frame, roi, read, expected, minConf, allowFallback, fallbackOnUncertain);
+            if (read.Accepted && read.Confidence >= minConf)
+                return new SingleLineOutcome(BuildMatchResult(roi, read, fallbackUsed: false), read, false);
+            return new SingleLineOutcome(null, read, (read.Reasons & HaaTextReasons.OutOfVocab) != 0);
         }
 
         HaaTextReadResult? lastRead = null;
         var outOfVocab = false;
+        var regexMode = mode == HaaTextMode.Auto ? HaaTextMode.Wide : mode;
 
         foreach (var cand in expected)
         {
@@ -94,12 +184,11 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
                 if ((read.Reasons & HaaTextReasons.OutOfVocab) != 0)
                     outOfVocab = true;
                 if (read.Accepted && read.Confidence >= minConf)
-                    return BuildMatchResult(roi, read, fallbackUsed: false);
+                    return new SingleLineOutcome(BuildMatchResult(roi, read, fallbackUsed: false), read, outOfVocab);
                 continue;
             }
 
             // Regex expected patterns are compiled via SupportRuleVm.CompileSafeRegex and evaluated in C#
-            var regexMode = mode == HaaTextMode.Auto ? HaaTextMode.Wide : mode;
             var rawRead = multi.ReadLineBgr(in crop, language, regexMode, expectedLiteral: null);
             lastRead = rawRead;
             if (!rawRead.Accepted || rawRead.Confidence < minConf)
@@ -109,7 +198,7 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
             {
                 var rx = SupportRuleVm.CompileSafeRegex(cand);
                 if (rx.IsMatch(rawRead.Text))
-                    return BuildMatchResult(roi, rawRead, fallbackUsed: false);
+                    return new SingleLineOutcome(BuildMatchResult(roi, rawRead, fallbackUsed: false), rawRead, outOfVocab);
             }
             catch
             {
@@ -118,42 +207,181 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
             }
         }
 
-        if (allowFallback && (outOfVocab || fallbackOnUncertain))
-            return RunUtilsOcrFallback(context, param.Frame, roi, expected);
-
-        if (lastRead.HasValue)
-            return new MaaRecognitionResult(false, roi, BuildDetailJson(lastRead.Value, fallbackUsed: false));
-
-        return NoMatch();
+        return new SingleLineOutcome(null, lastRead, outOfVocab);
     }
 
-    private HaaTextLanguage ResolveLanguage(string? rawLang, string sessionKey)
-    {
-        if (string.IsNullOrWhiteSpace(rawLang) || string.Equals(rawLang.Trim(), "session", StringComparison.OrdinalIgnoreCase))
-        {
-            var sessionLang = _sessions.Read(sessionKey, s => Wave2ActionHelpers.NormalizeLanguageCode(s.CurrentLang));
-            return HaaTextOcrBridge.MapLanguage(sessionLang);
-        }
-        return HaaTextOcrBridge.MapLanguage(rawLang);
-    }
-
-    private MaaRecognitionResult EvaluateReadResult(
+    /// <summary>
+    /// Detector-assisted HAA32-multi path: UtilsOCR supplies candidate line boxes inside the ROI,
+    /// each padded box is cropped and read with the post-trained multi-head model.
+    /// </summary>
+    private static DetectedOutcome TryReadDetectedLines(
         IMaaActionContext context,
+        IHaaTextOcrEngine multi,
         MaaBgrFrame frame,
         MaaRect roi,
-        HaaTextReadResult read,
         IReadOnlyList<string> expected,
+        HaaTextLanguage language,
+        HaaTextMode mode,
         float minConf,
-        bool allowFallback,
-        bool fallbackOnUncertain)
+        bool forceRegex,
+        bool forceLiteral)
     {
-        if (read.Accepted && read.Confidence >= minConf)
-            return BuildMatchResult(roi, read, fallbackUsed: false);
+        var detector = context.RunRecognition(
+            "UtilsOCR",
+            frame,
+            Wave2ActionHelpers.BuildUtilsOcrOverride(roi, [""]));
+        if (detector is null)
+            return DetectedOutcome.Empty;
 
-        if (allowFallback && ((read.Reasons & HaaTextReasons.OutOfVocab) != 0 || fallbackOnUncertain))
-            return RunUtilsOcrFallback(context, frame, roi, expected);
+        var detected = detector.AllResults.Count > 0 ? detector.AllResults : detector.FilteredResults;
+        if (detected.Count == 0)
+            return DetectedOutcome.Empty;
 
-        return new MaaRecognitionResult(false, roi, BuildDetailJson(read, fallbackUsed: false));
+        var regexMode = mode == HaaTextMode.Auto ? HaaTextMode.Wide : mode;
+        var outOfVocab = false;
+        MaaRecognitionResult? bestLine = null;
+        var bestScore = double.NegativeInfinity;
+
+        foreach (var item in detected)
+        {
+            var line = ExpandDetectedBox(frame, item.Box);
+            if (line.Width < HaaTextOcrBridge.MinWidth ||
+                line.Height < HaaTextOcrBridge.MinHeight ||
+                line.Height > MaxSingleLineHeight)
+                continue;
+
+            TinyOcrCrop crop;
+            try
+            {
+                crop = TinyOcrBridge.SliceFrameRoi(frame, line);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (expected.Count == 0)
+            {
+                var read = multi.ReadLineBgr(in crop, language, mode, expectedLiteral: null);
+                if ((read.Reasons & HaaTextReasons.OutOfVocab) != 0)
+                    outOfVocab = true;
+                if (read.Accepted && read.Confidence >= minConf && read.Confidence > bestScore)
+                {
+                    bestScore = read.Confidence;
+                    bestLine = BuildMatchResult(item.Box, read, fallbackUsed: false);
+                }
+                continue;
+            }
+
+            foreach (var cand in expected)
+            {
+                if (string.IsNullOrEmpty(cand))
+                    continue;
+
+                var isRegex = !forceLiteral && (forceRegex || LooksLikeRegexPattern(cand));
+                if (!isRegex)
+                {
+                    var read = multi.ReadLineBgr(in crop, language, mode, cand);
+                    if ((read.Reasons & HaaTextReasons.OutOfVocab) != 0)
+                        outOfVocab = true;
+                    if (read.Accepted && read.Confidence >= minConf)
+                        return new DetectedOutcome(BuildMatchResult(item.Box, read, fallbackUsed: false), outOfVocab);
+                    continue;
+                }
+
+                var rawRead = multi.ReadLineBgr(in crop, language, regexMode, expectedLiteral: null);
+                if (!rawRead.Accepted || rawRead.Confidence < minConf)
+                    continue;
+
+                try
+                {
+                    if (SupportRuleVm.CompileSafeRegex(cand).IsMatch(rawRead.Text))
+                        return new DetectedOutcome(BuildMatchResult(item.Box, rawRead, fallbackUsed: false), outOfVocab);
+                }
+                catch
+                {
+                    outOfVocab = true;
+                }
+            }
+        }
+
+        if (bestLine is not null)
+            return new DetectedOutcome(bestLine, outOfVocab);
+
+        if (TryMatchDetectedText(detected, expected, forceRegex, forceLiteral, minConf) is { } textHit)
+            return new DetectedOutcome(textHit, outOfVocab);
+
+        return new DetectedOutcome(null, outOfVocab);
+    }
+
+    private static MaaRect ExpandDetectedBox(MaaBgrFrame frame, MaaRect box)
+    {
+        var x0 = Math.Max(0, box.X - DetectorPadX);
+        var y0 = Math.Max(0, box.Y - DetectorPadY);
+        var x1 = Math.Min(frame.Width, box.X + box.Width + DetectorPadX);
+        var y1 = Math.Min(frame.Height, box.Y + box.Height + DetectorPadY);
+        if (x1 <= x0 || y1 <= y0)
+            return default;
+        return new MaaRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    /// <summary>
+    /// Reuses the already-fetched detector texts so out-of-vocabulary strings still match
+    /// without running the ONNX recognizer a second time.
+    /// </summary>
+    private static MaaRecognitionResult? TryMatchDetectedText(
+        IReadOnlyList<MaaOcrItem> detected,
+        IReadOnlyList<string> expected,
+        bool forceRegex,
+        bool forceLiteral,
+        float minConf)
+    {
+        if (expected.Count == 0)
+            return null;
+
+        foreach (var item in detected)
+        {
+            if (string.IsNullOrEmpty(item.Text) || item.Score < minConf)
+                continue;
+
+            foreach (var cand in expected)
+            {
+                if (string.IsNullOrEmpty(cand))
+                    continue;
+
+                var isRegex = !forceLiteral && (forceRegex || LooksLikeRegexPattern(cand));
+                if (!isRegex)
+                {
+                    if (string.Equals(item.Text, cand, StringComparison.Ordinal) ||
+                        string.Equals(item.Text.Trim(), cand.Trim(), StringComparison.Ordinal))
+                        return BuildDetectedTextResult(item);
+                    continue;
+                }
+
+                try
+                {
+                    if (SupportRuleVm.CompileSafeRegex(cand).IsMatch(item.Text))
+                        return BuildDetectedTextResult(item);
+                }
+                catch
+                {
+                    // Invalid or timed-out regex: keep scanning the remaining candidates.
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static MaaRecognitionResult BuildDetectedTextResult(MaaOcrItem item)
+    {
+        var detail = new JsonObject
+        {
+            ["fallback"] = "UtilsOCR",
+            ["text"] = item.Text,
+            ["confidence"] = item.Score
+        };
+        return new MaaRecognitionResult(true, item.Box, detail.ToJsonString());
     }
 
     private static MaaRecognitionResult RunUtilsOcrFallback(

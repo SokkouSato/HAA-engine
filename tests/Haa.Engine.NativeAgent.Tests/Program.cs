@@ -229,6 +229,7 @@ public static class Program
             ("Wave2B: AvatarIdentifierV2 zero-LOH steady-state GC allocation regression (720p crops & low-star chroma)", VisionAndRecognizerTests.TestAvatarIdentifierV2AllocationRegressionAsync),
             ("Wave2B: AvatarIdentifierV2 real-index 4,091-char parity and latency benchmark", VisionAndRecognizerTests.TestAvatarIdentifierV2RealIndexAndBenchmarkAsync),
             ("Wave2B: TraverseMatchRecognizer early-stop, dominance, portrait verification, and jpg fallback", VisionAndRecognizerTests.TestTraverseMatchRecognizerUnitAsync),
+            ("Phase4: AvatarIdentifierV2 zero-loose-file locate, CharacterGridRoi scan, and TraverseMatch atlas fallback", VisionAndRecognizerTests.TestZeroLooseFileAtlasFallbackAsync),
             ("Wave2B: GroupAvatarInfoRecognizer AvatarIdentifierV2 fast path, fallback, fuzzy OCR, and seed stats", VisionAndRecognizerTests.TestGroupAvatarInfoRecognizerUnitAsync),
             ("Wave2B: Wave2BRecognizerModule and 17-handler NativeAgentCatalog C-ABI lifecycle", VisionAndRecognizerTests.TestWave2BModuleAnd13HandlerCatalogAsync),
             ("Wave3A: CombatDrink OCR row-merge, ceil(MaxAp/2), BudgetV1Document caps, Ranpoil, and session sync", Wave3ActionTests.TestCombatDrinkActionAsync),

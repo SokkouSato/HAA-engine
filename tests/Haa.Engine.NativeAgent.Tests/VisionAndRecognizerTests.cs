@@ -731,6 +731,99 @@ internal static class VisionAndRecognizerTests
         return Task.CompletedTask;
     }
 
+    public static Task TestZeroLooseFileAtlasFallbackAsync()
+    {
+        var (index, kyoumaFrame, _, _, _, arAlphaFrame) = BuildSyntheticIndexAndFrames();
+
+        // 1. Descriptor key normalization used by the atlas fallback
+        Assert.Equal("icon_kyouma02", AvatarIdentifierV2.TrimImageExtension("character/kyouma/02/default/icon_kyouma02.png"));
+        Assert.Equal("ar_alpha", AvatarIdentifierV2.TrimImageExtension("ar/ar_alpha.png"));
+        Assert.Equal("ar_alpha", AvatarIdentifierV2.TrimImageExtension("ar_alpha"));
+
+        // 2. Fail-closed guards
+        Assert.Equal(0, AvatarIdentifierV2.LocateCharacterInRegion(null, null, index, "kyouma", 2, "fire", true).Count);
+        Assert.Equal(0, AvatarIdentifierV2.LocateCharacterInRegion(kyoumaFrame, null, null, "kyouma", 2, "fire", true).Count);
+        Assert.Equal((MaaRect?)null, AvatarIdentifierV2.LocateArInRegion(kyoumaFrame, null, null, "ar_alpha"));
+
+        // 3. Direct small-ROI locate (no loose image files anywhere)
+        var screen = BlitIntoFrame(1280, 720, kyoumaFrame, 490, 120);
+        var directHits = AvatarIdentifierV2.LocateCharacterInRegion(
+            screen, new MaaRect(490, 120, 96, 96), index, "kyouma", 2, "fire", singleTarget: true);
+        Assert.Equal(1, directHits.Count);
+        Assert.Equal(new MaaRect(490, 120, 96, 96), directHits[0].Box);
+        Assert.True(directHits[0].PseudoCount >= 25);
+        Assert.Equal("default", directHits[0].Skin);
+
+        // 4. CharacterGridRoi coarse scan + refine + verify finds the aligned tile
+        var gridRoi = new MaaRect(20, 110, 1020, 580);
+        var gridScreen = BlitIntoFrame(1280, 720, kyoumaFrame, 500, 126);
+        var gridHits = AvatarIdentifierV2.LocateCharacterInRegion(gridScreen, gridRoi, index, "kyouma", 2, "fire", singleTarget: true);
+        Assert.True(gridHits.Count >= 1, "Expected the grid scan to locate the aligned character tile.");
+        Assert.Equal(500, gridHits[0].Box.X);
+        Assert.Equal(126, gridHits[0].Box.Y);
+
+        // 5. AR locate inside the clamped card ROI
+        var arScreen = BlitIntoFrame(1280, 720, arAlphaFrame, 606, 114);
+        var arBox = AvatarIdentifierV2.LocateArInRegion(arScreen, new MaaRect(606, 114, 96, 96), index, "ar/ar_alpha.png");
+        Assert.True(arBox.HasValue, "Expected the AR descriptor scan to locate ar_alpha.");
+        Assert.Equal(606, arBox!.Value.X);
+
+        // 6. TraverseMatch resolves character, multi-target, and AR hits with zero FeatureMatch calls
+        var meta = new TraverseMetadataCatalog(
+            new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
+            {
+                ["kyouma"] = new Dictionary<string, string>(StringComparer.Ordinal) { ["02"] = "character/kyouma/02/default/icon_kyouma02.png" }
+            },
+            new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal),
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["ar_alpha"] = "ar/ar_alpha.png" });
+
+        var featureCalls = 0;
+        var featureCtx = new ScriptedWave2ActionContext
+        {
+            OnRunRecognition = (entry, _, _) =>
+            {
+                if (entry == "UtilsFeatureMatch")
+                    featureCalls++;
+                return null;
+            }
+        };
+
+        var atlasReco = new TraverseMatchRecognizer(
+            workspaceRoot: "",
+            metadata: meta,
+            avatarIndexProvider: () => index,
+            imageBaseDir: "",
+            pathExistsOverride: _ => false);
+
+        var single = atlasReco.Analyze(featureCtx, new MaaRecognitionParam(
+            1, "TraverseMatch", "TraverseMatch",
+            """{"name":"kyouma","id":2,"single_target":true}""", screen, new MaaRect(490, 120, 96, 96)));
+        Assert.True(single.Matched, "Expected the zero-loose-file character fallback to match.");
+        Assert.Equal(0, featureCalls);
+        var singleDetail = JsonNode.Parse(single.DetailJson)!.AsObject();
+        Assert.Equal("character/kyouma/02/default/icon_kyouma02.png", singleDetail["path"]!.GetValue<string>());
+        Assert.Equal("default", singleDetail["skin"]!.GetValue<string>());
+
+        var multiScreen = BlitIntoFrame(1280, 720, kyoumaFrame, 216, 216);
+        BlitInPlace(multiScreen, kyoumaFrame, 648, 424);
+        var multi = atlasReco.Analyze(featureCtx, new MaaRecognitionParam(
+            2, "TraverseMatch", "TraverseMatch",
+            """{"name":"kyouma","id":2}""", multiScreen, new MaaRect(200, 200, 640, 320)));
+        Assert.True(multi.Matched, "Expected the zero-loose-file multi-target fallback to match.");
+        Assert.Equal(0, featureCalls);
+        var multiDetail = JsonNode.Parse(multi.DetailJson)!.AsObject();
+        Assert.True(multiDetail.ContainsKey("res_0"));
+        Assert.True(multiDetail.ContainsKey("res_1"));
+
+        var arRes = atlasReco.Analyze(featureCtx, new MaaRecognitionParam(
+            3, "TraverseMatch", "TraverseMatch",
+            """{"AR":{"name":"ar_alpha"}}""", arScreen, new MaaRect(606, 114, 96, 96)));
+        Assert.True(arRes.Matched, "Expected the zero-loose-file AR fallback to match.");
+        Assert.Equal(0, featureCalls);
+
+        return Task.CompletedTask;
+    }
+
     public static Task TestGroupAvatarInfoRecognizerUnitAsync()
     {
         // 1. SequenceMatcher fuzzy ratio parity

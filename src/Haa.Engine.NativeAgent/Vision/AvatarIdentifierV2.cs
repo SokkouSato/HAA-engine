@@ -905,6 +905,449 @@ public static class AvatarIdentifierV2
         }
     }
 
+    /// <summary>
+    /// Locate hit returned by <see cref="LocateCharacterInRegion"/> so callers can rebuild the
+    /// legacy TraverseMatch JSON contract with zero loose image files on disk.
+    /// </summary>
+    public sealed record DescriptorLocateHit(
+        MaaRect Box,
+        string Skin,
+        string Template,
+        int PseudoCount,
+        float Score);
+
+    private const float LocateCoarseMinScore = 0.72f;
+    private const int LocateScanStride = 16;
+    private const int LocateMaxClusters = 24;
+    private const int LocateSingleTargetClusters = 12;
+    private const int LocateClusterGap = 44;
+    private const int LocateDedupeGap = 24;
+    private const int LocateMinSide = 28;
+    private const int LocateSmallRoiMax = 160;
+    private const int LocateSmallArRoiMax = 180;
+    private const double LocateMinStdDev = 8.0;
+
+    private readonly record struct PeakCandidate(float Score, MaaRect Box);
+
+    /// <summary>
+    /// Zero-loose-file replacement for template FeatureMatch traversal: finds every tile of the
+    /// requested character inside the ROI by scanning the avatar descriptor bank directly.
+    /// </summary>
+    public static IReadOnlyList<DescriptorLocateHit> LocateCharacterInRegion(
+        MaaBgrFrame? frame,
+        MaaRect? roiOverride,
+        AvatarIndexV2? index,
+        string? expectedName,
+        int expectedId,
+        string? expectedElement,
+        bool singleTarget)
+    {
+        if (frame is null || frame.Channels < 3 || index is null || string.IsNullOrWhiteSpace(expectedName))
+            return [];
+
+        var name = expectedName.Trim();
+        using var _lease = index.EnterReadLease();
+        if (index.CharCount == 0)
+            return [];
+
+        var matchingRows = ResolveCharacterRows(index, name, expectedId, expectedElement);
+        if (matchingRows.Count == 0)
+            return [];
+
+        var searchRoi = ClampToFrame(frame, roiOverride ?? new MaaRect(0, 0, frame.Width, frame.Height));
+        if (searchRoi.Width < LocateMinSide || searchRoi.Height < LocateMinSide)
+            return [];
+
+        if (searchRoi.Width <= LocateSmallRoiMax && searchRoi.Height <= LocateSmallRoiMax)
+        {
+            var direct = VerifyCharacterBox(frame, searchRoi, index, name, expectedId, expectedElement);
+            if (direct is not null)
+                return [direct];
+
+            var centered = BuildCenteredSquare(searchRoi);
+            if (centered.HasValue)
+            {
+                var squared = VerifyCharacterBox(frame, centered.Value, index, name, expectedId, expectedElement);
+                if (squared is not null)
+                    return [squared];
+            }
+
+            return [];
+        }
+
+        var rowCount = matchingRows.Count;
+        var targets = ArrayPool<float>.Shared.Rent(rowCount * AvatarIndexV2.FeatureDim);
+        try
+        {
+            for (var i = 0; i < rowCount; i++)
+            {
+                DecodeY24C8Row(
+                    index.CharY24Span.Slice(matchingRows[i] * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                    index.CharC8Span.Slice(matchingRows[i] * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                    masked: true,
+                    targets.AsSpan(i * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim));
+            }
+
+            var targetSpan = targets.AsSpan(0, rowCount * AvatarIndexV2.FeatureDim);
+            var maxClusters = singleTarget ? LocateSingleTargetClusters : LocateMaxClusters;
+            var peaks = ScanSquarePeaks(frame, searchRoi, targetSpan, rowCount, masked: true, maxClusters);
+
+            var hits = new List<DescriptorLocateHit>(peaks.Count);
+            foreach (var peak in peaks)
+            {
+                var bestBox = RefinePeak(frame, searchRoi, targetSpan, rowCount, peak, masked: true);
+                if (bestBox.Width <= 0 || bestBox.Height <= 0)
+                    continue;
+
+                var verified = VerifyCharacterBox(frame, bestBox, index, name, expectedId, expectedElement);
+                if (verified is null)
+                    continue;
+
+                var duplicate = false;
+                foreach (var existing in hits)
+                {
+                    if (BoxesWithin(existing.Box, verified.Box, LocateDedupeGap))
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate)
+                    continue;
+
+                hits.Add(verified);
+            }
+
+            hits.Sort((a, b) => b.Score.CompareTo(a.Score));
+            return hits;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(targets);
+        }
+    }
+
+    /// <summary>
+    /// Zero-loose-file replacement for AR FeatureMatch: resolves the AR card rectangle directly
+    /// from the descriptor bank when no image/ar files are shipped.
+    /// </summary>
+    public static MaaRect? LocateArInRegion(
+        MaaBgrFrame? frame,
+        MaaRect? roiOverride,
+        AvatarIndexV2? index,
+        string? expectedArName)
+    {
+        if (frame is null || frame.Channels < 3 || index is null || string.IsNullOrWhiteSpace(expectedArName))
+            return null;
+
+        var targetStem = TrimImageExtension(expectedArName.Trim());
+        if (targetStem.Length == 0)
+            return null;
+
+        using var _lease = index.EnterReadLease();
+        if (index.ArCount == 0)
+            return null;
+
+        var searchRoi = ClampToFrame(frame, roiOverride ?? new MaaRect(0, 0, frame.Width, frame.Height));
+        if (searchRoi.Width < LocateMinSide || searchRoi.Height < LocateMinSide)
+            return null;
+
+        if (searchRoi.Width <= LocateSmallArRoiMax && searchRoi.Height <= LocateSmallArRoiMax)
+        {
+            var direct = MatchArBox(frame, searchRoi, index, targetStem);
+            if (direct.HasValue)
+                return direct;
+
+            var centered = BuildCenteredSquare(searchRoi);
+            return centered.HasValue ? MatchArBox(frame, centered.Value, index, targetStem) : null;
+        }
+
+        var rows = new List<int>();
+        for (var i = 0; i < index.ArCount; i++)
+        {
+            if (string.Equals(TrimImageExtension(index.ArKeys[i]), targetStem, StringComparison.OrdinalIgnoreCase))
+                rows.Add(i);
+        }
+        if (rows.Count == 0)
+            return null;
+
+        var targets = ArrayPool<float>.Shared.Rent(rows.Count * AvatarIndexV2.FeatureDim);
+        try
+        {
+            for (var i = 0; i < rows.Count; i++)
+            {
+                DecodeY24C8Row(
+                    index.ArY24Span.Slice(rows[i] * AvatarIndexV2.Y24Dim, AvatarIndexV2.Y24Dim),
+                    index.ArC8Span.Slice(rows[i] * AvatarIndexV2.C8Dim, AvatarIndexV2.C8Dim),
+                    masked: false,
+                    targets.AsSpan(i * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim));
+            }
+
+            var targetSpan = targets.AsSpan(0, rows.Count * AvatarIndexV2.FeatureDim);
+            var peaks = ScanSquarePeaks(frame, searchRoi, targetSpan, rows.Count, masked: false, maxClusters: 8);
+            foreach (var peak in peaks)
+            {
+                var bestBox = RefinePeak(frame, searchRoi, targetSpan, rows.Count, peak, masked: false);
+                if (bestBox.Width <= 0 || bestBox.Height <= 0)
+                    continue;
+
+                if (MatchArBox(frame, bestBox, index, targetStem).HasValue)
+                    return bestBox;
+            }
+
+            return null;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(targets);
+        }
+    }
+
+    /// <summary>Strips directory components and the image extension from a template path or key.</summary>
+    public static string TrimImageExtension(string value)
+    {
+        var text = value.Replace('\\', '/').Trim();
+        var slash = text.LastIndexOf('/');
+        if (slash >= 0)
+            text = text[(slash + 1)..];
+        var dot = text.LastIndexOf('.');
+        if (dot > 0)
+            text = text[..dot];
+        return text;
+    }
+
+    private static List<int> ResolveCharacterRows(
+        AvatarIndexV2 index,
+        string expectedName,
+        int expectedId,
+        string? expectedElement)
+    {
+        var rows = new List<int>();
+        var elem = (expectedElement ?? "").Trim();
+        for (var i = 0; i < index.CharCount; i++)
+        {
+            if (!string.Equals(index.GetCharName(i), expectedName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (expectedId > 0)
+            {
+                if (index.CharIds[i] != expectedId)
+                    continue;
+            }
+            else if (!string.IsNullOrEmpty(elem) &&
+                     !string.Equals(index.GetCharElement(i), elem, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            rows.Add(i);
+        }
+        return rows;
+    }
+
+    private static DescriptorLocateHit? VerifyCharacterBox(
+        MaaBgrFrame frame,
+        MaaRect box,
+        AvatarIndexV2 index,
+        string expectedName,
+        int expectedId,
+        string? expectedElement)
+    {
+        var res = IdentifyAvatarRegion(frame, box, index, expectedElement ?? "");
+        if (!IsTargetCharacterMatch(res, expectedName, expectedId, expectedElement))
+            return null;
+
+        var pseudoCount = Math.Max(25, (int)MathF.Round(res.Score * 45f));
+        return new DescriptorLocateHit(box, ResolveSkinToken(res), res.Template ?? "", pseudoCount, res.Score);
+    }
+
+    private static bool IsTargetCharacterMatch(
+        AvatarIdentifyResult res,
+        string expectedName,
+        int expectedId,
+        string? expectedElement)
+    {
+        if (!res.Matched || string.IsNullOrEmpty(res.CharacterName))
+            return false;
+        if (!string.Equals(res.CharacterName, expectedName, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (expectedId > 0)
+            return res.CharacterId == expectedId;
+        if (!string.IsNullOrWhiteSpace(expectedElement))
+            return res.ElementUnknown || string.Equals(res.Element, expectedElement, StringComparison.OrdinalIgnoreCase);
+        return true;
+    }
+
+    private static string ResolveSkinToken(AvatarIdentifyResult res)
+    {
+        if (!string.IsNullOrWhiteSpace(res.Skin))
+            return res.Skin;
+        return TrimImageExtension(res.Template ?? "");
+    }
+
+    private static MaaRect? MatchArBox(MaaBgrFrame frame, MaaRect box, AvatarIndexV2 index, string targetStem)
+    {
+        var res = IdentifyArRegion(frame, box, index);
+        if (!res.Matched || string.IsNullOrWhiteSpace(res.ArKey))
+            return null;
+        return string.Equals(TrimImageExtension(res.ArKey), targetStem, StringComparison.OrdinalIgnoreCase)
+            ? box
+            : null;
+    }
+
+    private static MaaRect ClampToFrame(MaaBgrFrame frame, MaaRect rect)
+    {
+        var x = Math.Clamp(rect.X, 0, frame.Width);
+        var y = Math.Clamp(rect.Y, 0, frame.Height);
+        var w = Math.Clamp(rect.Width, 0, frame.Width - x);
+        var h = Math.Clamp(rect.Height, 0, frame.Height - y);
+        return new MaaRect(x, y, w, h);
+    }
+
+    private static MaaRect? BuildCenteredSquare(MaaRect roi)
+    {
+        var side = Math.Min(roi.Width, roi.Height);
+        if (side < LocateMinSide || roi.Width == roi.Height)
+            return null;
+        return new MaaRect(roi.X + (roi.Width - side) / 2, roi.Y + (roi.Height - side) / 2, side, side);
+    }
+
+    private static bool BoxesWithin(MaaRect a, MaaRect b, int maxCenterDistance)
+    {
+        var dx = Math.Abs(a.X + (a.Width / 2) - (b.X + (b.Width / 2)));
+        var dy = Math.Abs(a.Y + (a.Height / 2) - (b.Y + (b.Height / 2)));
+        return dx <= maxCenterDistance && dy <= maxCenterDistance;
+    }
+
+    private static float MaxTargetScore(ReadOnlySpan<float> query, ReadOnlySpan<float> targets, int rowCount)
+    {
+        var best = float.NegativeInfinity;
+        for (var i = 0; i < rowCount; i++)
+        {
+            var score = DotSimd(query, targets.Slice(i * AvatarIndexV2.FeatureDim, AvatarIndexV2.FeatureDim));
+            if (score > best)
+                best = score;
+        }
+        return best;
+    }
+
+    private static List<PeakCandidate> ScanSquarePeaks(
+        MaaBgrFrame frame,
+        MaaRect searchRoi,
+        ReadOnlySpan<float> targets,
+        int rowCount,
+        bool masked,
+        int maxClusters)
+    {
+        var minSide = Math.Min(searchRoi.Width, searchRoi.Height);
+        Span<int> sizes = stackalloc int[2];
+        var sizeCount = 0;
+        if (minSide >= 112)
+            sizes[sizeCount++] = 112;
+        if (minSide >= 96)
+            sizes[sizeCount++] = 96;
+        if (sizeCount == 0)
+            sizes[sizeCount++] = minSide;
+
+        var candidates = new List<PeakCandidate>(64);
+        Span<float> query = stackalloc float[AvatarIndexV2.FeatureDim];
+        for (var s = 0; s < sizeCount; s++)
+        {
+            var window = sizes[s];
+            foreach (var wy in ScanPositions(searchRoi.Y, searchRoi.Height, window))
+            {
+                foreach (var wx in ScanPositions(searchRoi.X, searchRoi.Width, window))
+                {
+                    if (ComputeRegionStdDev(frame, wx, wy, window, window) < LocateMinStdDev)
+                        continue;
+
+                    ExtractY24C8Region(frame, wx, wy, window, window, bgrOrder: true, masked, query);
+                    var score = MaxTargetScore(query, targets, rowCount);
+                    if (score < LocateCoarseMinScore)
+                        continue;
+
+                    candidates.Add(new PeakCandidate(score, new MaaRect(wx, wy, window, window)));
+                }
+            }
+        }
+
+        candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
+        var kept = new List<PeakCandidate>(Math.Min(maxClusters, candidates.Count));
+        foreach (var cand in candidates)
+        {
+            var suppressed = false;
+            foreach (var existing in kept)
+            {
+                if (BoxesWithin(existing.Box, cand.Box, LocateClusterGap))
+                {
+                    suppressed = true;
+                    break;
+                }
+            }
+            if (suppressed)
+                continue;
+
+            kept.Add(cand);
+            if (kept.Count >= maxClusters)
+                break;
+        }
+        return kept;
+    }
+
+    private static MaaRect RefinePeak(
+        MaaBgrFrame frame,
+        MaaRect searchRoi,
+        ReadOnlySpan<float> targets,
+        int rowCount,
+        PeakCandidate peak,
+        bool masked)
+    {
+        Span<float> query = stackalloc float[AvatarIndexV2.FeatureDim];
+        var bestScore = peak.Score;
+        var bestBox = peak.Box;
+        var offsets = new[] { -8, 0, 8 };
+        var sizeDeltas = new[] { 0, -8, 8 };
+
+        foreach (var sizeDelta in sizeDeltas)
+        {
+            var size = peak.Box.Width + sizeDelta;
+            if (size < LocateMinSide)
+                continue;
+
+            foreach (var dx in offsets)
+            {
+                foreach (var dy in offsets)
+                {
+                    var x = peak.Box.X + dx;
+                    var y = peak.Box.Y + dy;
+                    if (x < searchRoi.X || y < searchRoi.Y)
+                        continue;
+                    if (x + size > searchRoi.X + searchRoi.Width || y + size > searchRoi.Y + searchRoi.Height)
+                        continue;
+
+                    ExtractY24C8Region(frame, x, y, size, size, bgrOrder: true, masked, query);
+                    var score = MaxTargetScore(query, targets, rowCount);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestBox = new MaaRect(x, y, size, size);
+                    }
+                }
+            }
+        }
+
+        return bestBox;
+    }
+
+    private static IEnumerable<int> ScanPositions(int start, int length, int window)
+    {
+        var max = start + length - window;
+        for (var pos = start; pos <= max; pos += LocateScanStride)
+            yield return pos;
+        if (max >= start && (max - start) % LocateScanStride != 0)
+            yield return max;
+    }
+
     public static float[] ExtractY24C8(MaaBgrFrame crop, bool bgrOrder = true, bool masked = false)
     {
         var output = new float[AvatarIndexV2.FeatureDim];

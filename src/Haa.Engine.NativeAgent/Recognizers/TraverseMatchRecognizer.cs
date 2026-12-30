@@ -529,20 +529,23 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
 
         var imageBaseDir = GetImageBaseDir();
         var resolvedPath = ResolveImagePath(rawTemplatePath, imageBaseDir);
-        if (string.IsNullOrEmpty(resolvedPath) || !PathExists(resolvedPath))
-            return NoMatch();
-
         var roiOverride = ParseRoi(parsed["roi"]);
+        var templateAvailable = !string.IsNullOrEmpty(resolvedPath) && PathExists(resolvedPath);
 
         if (!arMode)
         {
             var singleTarget = ReadBool(parsed["single_target"]);
-            var tplFiles = EnumerateTemplates(resolvedPath, imageBaseDir);
+            var charIdInt = int.TryParse(charId, out var parsedId) ? parsedId : 0;
+            IReadOnlyList<string> tplFiles = templateAvailable
+                ? EnumerateTemplates(resolvedPath!, imageBaseDir)
+                : [];
             if (tplFiles.Count == 0)
-                return NoMatch();
+            {
+                return LocateCharacterWithoutTemplates(
+                    param, charName, charId, charIdInt, charElement, singleTarget, roiOverride, rawTemplatePath);
+            }
 
             var minCount = singleTarget ? 15 : 11;
-            var charIdInt = int.TryParse(charId, out var parsedId) ? parsedId : 0;
             var allHits = new List<TemplateHit>();
 
             foreach (var tplRel in tplFiles)
@@ -660,7 +663,10 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
         }
         else
         {
-            var templateRel = ToRelativeTemplatePath(resolvedPath, imageBaseDir);
+            if (!templateAvailable)
+                return LocateArWithoutTemplate(param, arName, roiOverride, rawTemplatePath);
+
+            var templateRel = ToRelativeTemplatePath(resolvedPath!, imageBaseDir);
             var overrideJson = BuildFeatureMatchOverride(templateRel, roiOverride);
             var arReco = context.RunRecognition("UtilsFeatureMatch", param.Frame, overrideJson);
             if (arReco is null || !arReco.Hit)
@@ -816,6 +822,103 @@ public sealed partial class TraverseMatchRecognizer : IMaaCustomRecognizer
         if (_pathExistsOverride is not null)
             return _pathExistsOverride(path);
         return File.Exists(path) || Directory.Exists(path);
+    }
+
+    /// <summary>
+    /// Zero-loose-file fallback: when image/character templates are not shipped (single WebP
+    /// sprite atlas builds), locate the requested character tiles directly from the descriptor bank.
+    /// </summary>
+    private MaaRecognitionResult LocateCharacterWithoutTemplates(
+        MaaRecognitionParam param,
+        string? charName,
+        string? charId,
+        int charIdInt,
+        string? charElement,
+        bool singleTarget,
+        MaaRect? roiOverride,
+        string? rawTemplatePath)
+    {
+        var index = _avatarIndex.Value;
+        if (index is null)
+            return NoMatch();
+
+        var hits = AvatarIdentifierV2.LocateCharacterInRegion(
+            param.Frame, roiOverride, index, charName, charIdInt, charElement, singleTarget);
+        if (hits.Count == 0)
+            return NoMatch();
+
+        var fallbackRel = NormalizeFallbackTemplateRel(rawTemplatePath);
+        if (hits.Count == 1 || singleTarget)
+        {
+            var hit = hits[0];
+            var path = string.IsNullOrWhiteSpace(hit.Template) ? fallbackRel : hit.Template;
+            return new MaaRecognitionResult(true, hit.Box, BuildSingleCharDetail(hit.Skin, path, charName, charId));
+        }
+
+        var multiDetail = new JsonObject();
+        for (var i = 0; i < hits.Count; i++)
+        {
+            var hit = hits[i];
+            multiDetail[$"res_{i}"] = new JsonObject
+            {
+                ["skin"] = hit.Skin,
+                ["path"] = string.IsNullOrWhiteSpace(hit.Template) ? fallbackRel : hit.Template,
+                ["box"] = new JsonArray(hit.Box.X, hit.Box.Y, hit.Box.Width, hit.Box.Height),
+                ["name"] = charName,
+                ["id"] = charId,
+                ["count"] = hit.PseudoCount,
+                ["iffriend"] = false
+            };
+        }
+
+        return new MaaRecognitionResult(true, new MaaRect(0, 0, 1, 1), multiDetail.ToJsonString());
+    }
+
+    /// <summary>
+    /// Zero-loose-file fallback for AR cards: locate the card rectangle from the descriptor bank
+    /// when image/ar templates are absent.
+    /// </summary>
+    private MaaRecognitionResult LocateArWithoutTemplate(
+        MaaRecognitionParam param,
+        string? arName,
+        MaaRect? roiOverride,
+        string? rawTemplatePath)
+    {
+        var index = _avatarIndex.Value;
+        if (index is null)
+            return NoMatch();
+
+        var box = AvatarIdentifierV2.LocateArInRegion(param.Frame, roiOverride, index, arName);
+        if (!box.HasValue)
+            return NoMatch();
+
+        var detail = new JsonObject
+        {
+            ["path"] = NormalizeFallbackTemplateRel(rawTemplatePath),
+            ["name"] = arName
+        };
+        return new MaaRecognitionResult(true, box.Value, detail.ToJsonString());
+    }
+
+    private static string NormalizeFallbackTemplateRel(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+
+        var pathStr = raw.Replace('\\', '/').Trim();
+        while (pathStr.StartsWith("./", StringComparison.Ordinal))
+            pathStr = pathStr[2..];
+
+        foreach (var prefix in RemovablePrefixes)
+        {
+            if (pathStr.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                pathStr = pathStr[prefix.Length..];
+                break;
+            }
+        }
+
+        return pathStr;
     }
 
     private IReadOnlyList<string> EnumerateTemplates(string resolvedPath, string imageBaseDir)
