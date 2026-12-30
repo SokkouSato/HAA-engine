@@ -124,6 +124,7 @@ public interface INativeHandlerModule
 {
     string ModuleId { get; }
     string Wave { get; }
+    bool IncludeInAuto => true;
     IReadOnlyList<NativeHandlerDescriptor> Handlers { get; }
     bool TryRegister(string handlerName, MaaCustomHandlerRegistry registry, NativeHandlerRegistrationContext context);
 }
@@ -199,12 +200,14 @@ public sealed class NativeAgentCatalog
         new Wave1NativeHandlerModule(),
         new Wave2NativeAgentModule(),
         new Wave2BRecognizerModule(),
-        new Wave3NativeAgentModule()
+        new Wave3NativeAgentModule(),
+        new Wave4TextOcrModule()
     ]);
 
     private readonly IReadOnlyList<INativeHandlerModule> _modules;
     private readonly IReadOnlyList<NativeHandlerDescriptor> _allHandlers;
     private readonly IReadOnlyList<string> _allHandlerNames;
+    private readonly IReadOnlyList<string> _autoHandlerNames;
 
     public NativeAgentCatalog(IReadOnlyList<INativeHandlerModule> modules)
     {
@@ -213,28 +216,36 @@ public sealed class NativeAgentCatalog
 
         var descriptors = new List<NativeHandlerDescriptor>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var autoSet = new HashSet<string>(StringComparer.Ordinal);
         foreach (var module in _modules)
         {
             foreach (var descriptor in module.Handlers)
             {
                 if (seen.Add(descriptor.Name))
                     descriptors.Add(descriptor);
+                if (module.IncludeInAuto)
+                    autoSet.Add(descriptor.Name);
             }
         }
         descriptors.Sort((a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
         _allHandlers = descriptors;
         _allHandlerNames = [.. descriptors.Select(d => d.Name)];
+        _autoHandlerNames = [.. descriptors.Where(d => autoSet.Contains(d.Name)).Select(d => d.Name)];
     }
 
     public IReadOnlyList<INativeHandlerModule> Modules => _modules;
     public IReadOnlyList<NativeHandlerDescriptor> AllHandlers => _allHandlers;
     public IReadOnlyList<string> AllHandlerNames => _allHandlerNames;
+    public IReadOnlyList<string> AutoHandlerNames => _autoHandlerNames;
 
     public (string NormalizedMode, IReadOnlyList<string> SelectedHandlers) ParseNativeHandlersMode(string? rawMode)
     {
         var trimmed = string.IsNullOrWhiteSpace(rawMode) ? "auto" : rawMode.Trim();
         if (string.Equals(trimmed, "auto", StringComparison.OrdinalIgnoreCase))
-            return ("auto", _allHandlerNames);
+            return ("auto", _autoHandlerNames);
+
+        if (string.Equals(trimmed, "all", StringComparison.OrdinalIgnoreCase))
+            return ("all", _allHandlerNames);
 
         if (string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase))
             return ("none", []);
@@ -243,6 +254,26 @@ public sealed class NativeAgentCatalog
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var part in trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
+            if (string.Equals(part, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var name in _autoHandlerNames)
+                {
+                    if (seen.Add(name))
+                        selected.Add(name);
+                }
+                continue;
+            }
+
+            if (string.Equals(part, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var name in _allHandlerNames)
+                {
+                    if (seen.Add(name))
+                        selected.Add(name);
+                }
+                continue;
+            }
+
             var matchedWave = false;
             foreach (var module in _modules)
             {
@@ -266,7 +297,7 @@ public sealed class NativeAgentCatalog
             {
                 var knownWaves = _modules.Select(m => m.Wave).Distinct(StringComparer.OrdinalIgnoreCase);
                 throw new ArgumentException(
-                    $"Unknown native handler or wave '{part}' in --native-handlers. Expected 'auto', 'none', a wave ({string.Join(", ", knownWaves)}), or comma-separated subset of: {string.Join(", ", _allHandlerNames)}.",
+                    $"Unknown native handler or wave '{part}' in --native-handlers. Expected 'auto', 'all', 'none', a wave ({string.Join(", ", knownWaves)}), or comma-separated subset of: {string.Join(", ", _allHandlerNames)}.",
                     nameof(rawMode));
             }
 
@@ -275,7 +306,7 @@ public sealed class NativeAgentCatalog
         }
 
         if (selected.Count == 0)
-            throw new ArgumentException("Invalid empty --native-handlers value. Expected 'auto', 'none', wave name, or handler CSV.", nameof(rawMode));
+            throw new ArgumentException("Invalid empty --native-handlers value. Expected 'auto', 'all', 'none', wave name, or handler CSV.", nameof(rawMode));
 
         selected.Sort(StringComparer.Ordinal);
         return (string.Join(",", selected), selected);
@@ -311,7 +342,7 @@ public sealed class NativeAgentCatalog
             {
                 var created = tinyOcrFactory is not null
                     ? tinyOcrFactory()
-                    : new TinyOcrBridge(workspaceRoot, opts.TinyOcrDirectory, assetsDirectory: opts.AssetsDirectory);
+                    : TinyOcrBridge.CreateBestAvailable(workspaceRoot, opts.TinyOcrDirectory, assetsDirectory: opts.AssetsDirectory);
                 try
                 {
                     registry.RegisterOwnedResource(created);
@@ -487,7 +518,7 @@ public sealed class NativeAgentCatalog
 
         if (eagerLoadEnabled && eagerTinyOcrOverride is null)
         {
-            using var eagerTinyOcr = new TinyOcrBridge(
+            using var eagerTinyOcr = TinyOcrBridge.CreateBestAvailable(
                 workspaceRoot,
                 tinyOcrDirectory,
                 assetsDirectory: locator.AssetsDirectory);
@@ -563,12 +594,13 @@ public sealed class NativeAgentCatalog
 
         if (tinyPaths.Found)
         {
+            var keysPart = tinyPaths.KeysPath ?? "embedded";
             return new DiagnosticCheck(
                 Id: "native_agent.tiny_ocr",
                 Category: "native_agent",
                 Status: "ok",
                 Message: "TinyOCR assets resolved and available for native acceleration.",
-                Detail: $"tiny_ocr=available ({tinyPaths.DllPath}); weights={tinyPaths.WeightsPath}; keys={tinyPaths.KeysPath}; missing_files=none{assetsPart}");
+                Detail: $"tiny_ocr=available ({tinyPaths.DllPath}); weights={tinyPaths.WeightsPath}; keys={keysPart}; variant={tinyPaths.Variant}; missing_files=none{assetsPart}");
         }
 
         return new DiagnosticCheck(
@@ -597,20 +629,36 @@ public sealed class NativeAgentCatalog
             if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
                 continue;
 
-            var missing = new List<string>(3);
-            if (!File.Exists(Path.Combine(dir, TinyOcrBridge.DllFileName)))
-                missing.Add(TinyOcrBridge.DllFileName);
-            if (!File.Exists(Path.Combine(dir, TinyOcrBridge.WeightsFileName)))
-                missing.Add(TinyOcrBridge.WeightsFileName);
-
-            var keysPresent = File.Exists(Path.Combine(dir, TinyOcrBridge.KeysFileName));
-            if (!keysPresent)
+            var hasMultiDll = File.Exists(Path.Combine(dir, HaaTextOcrBridge.DllFileName));
+            var hasMultiBin = File.Exists(Path.Combine(dir, HaaTextOcrBridge.ModelFileName));
+            var hasLegacyDll = File.Exists(Path.Combine(dir, TinyOcrBridge.DllFileName));
+            var hasLegacyWeights = File.Exists(Path.Combine(dir, TinyOcrBridge.WeightsFileName));
+            var hasLegacyKeys = File.Exists(Path.Combine(dir, TinyOcrBridge.KeysFileName));
+            if (!hasLegacyKeys)
             {
                 var parent = Directory.GetParent(dir)?.FullName;
                 if (!string.IsNullOrWhiteSpace(parent))
-                    keysPresent = File.Exists(Path.Combine(parent, TinyOcrBridge.KeysFileName));
+                    hasLegacyKeys = File.Exists(Path.Combine(parent, TinyOcrBridge.KeysFileName));
             }
-            if (!keysPresent)
+
+            if ((hasMultiDll || hasMultiBin) && !(hasLegacyDll || hasLegacyWeights || hasLegacyKeys))
+            {
+                var multiMissing = new List<string>(2);
+                if (!hasMultiDll)
+                    multiMissing.Add(HaaTextOcrBridge.DllFileName);
+                if (!hasMultiBin)
+                    multiMissing.Add(HaaTextOcrBridge.ModelFileName);
+                if (bestMissing is null || multiMissing.Count < bestMissing.Count)
+                    bestMissing = multiMissing;
+                continue;
+            }
+
+            var missing = new List<string>(3);
+            if (!hasLegacyDll)
+                missing.Add(TinyOcrBridge.DllFileName);
+            if (!hasLegacyWeights)
+                missing.Add(TinyOcrBridge.WeightsFileName);
+            if (!hasLegacyKeys)
                 missing.Add(TinyOcrBridge.KeysFileName);
 
             if (bestMissing is null || missing.Count < bestMissing.Count)
@@ -632,7 +680,9 @@ public sealed class NativeAgentCatalog
     {
         var locator = new NativeAssetLocator(workspaceRoot, assetsDirectory);
         var tinyPaths = locator.ResolveTinyOcrAssets(tinyOcrDirectory);
-        var tinyStatus = tinyPaths.Found ? $"available ({tinyPaths.DllPath})" : "fallback (haa_ocr_tiny.dll not found)";
+        var tinyStatus = tinyPaths.Found
+            ? $"available ({tinyPaths.DllPath}; variant={tinyPaths.Variant})"
+            : "fallback (haa_text.dll / haa_ocr_tiny.dll not found)";
 
         var avatarIndexPath = locator.ResolveAvatarIndexPath();
         var traverseIndexDir = locator.ResolveTraverseIndexDirectory();
@@ -701,7 +751,7 @@ public sealed class NativeAgentCatalog
                     $"loaded ({traverseIndexDir}; chars={loadedTraverseMetadata.CharacterPaths.Count}, lowstar={loadedTraverseMetadata.LowstarPaths.Count}, ar={loadedTraverseMetadata.ArPaths.Count})";
             }
 
-            using var eagerTinyOcr = new TinyOcrBridge(
+            using var eagerTinyOcr = TinyOcrBridge.CreateBestAvailable(
                 workspaceRoot,
                 tinyOcrDirectory,
                 assetsDirectory: locator.AssetsDirectory);

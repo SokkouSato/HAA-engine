@@ -990,6 +990,38 @@ def test_verify_aot_release_require_tiny_ocr_zip_and_doctor_gates(
                 require_tiny_ocr=True,
             )
 
+        # Pass path 2: 2-file HAA32-multi bundle (haa_text.dll + multi.bin) accepted under --require-tiny-ocr
+        multi_zip = tmp_path / "HAA-engine-v0.4.0-multi-win-x64.zip"
+        with zipfile.ZipFile(multi_zip, "w") as zf:
+            zf.write(exe, arcname="haa.exe")
+            zf.writestr("README.md", b"# HAA-engine\n")
+            zf.writestr("assets/model/ocr_tiny/haa_text.dll", b"MZ-stub")
+            zf.writestr("assets/model/ocr_tiny/multi.bin", b"HAMT-v3")
+
+        ok_multi = aot_gate.verify_aot_release(
+            exe,
+            zip_path=multi_zip,
+            skip_mcp=True,
+            require_tiny_ocr=True,
+            required_zip_entries=["README.md"],
+        )
+        assert ok_multi["ok"] is True
+        assert ok_multi["tinyOcrVerified"] is True
+
+        # Fail path 1b: partial HAA32-multi zip missing multi.bin rejected under --require-tiny-ocr
+        incomplete_multi_zip = tmp_path / "HAA-engine-v0.4.0-multi-incomplete.zip"
+        with zipfile.ZipFile(incomplete_multi_zip, "w") as zf:
+            zf.write(exe, arcname="haa.exe")
+            zf.writestr("assets/model/ocr_tiny/haa_text.dll", b"MZ-stub")
+
+        with pytest.raises(RuntimeError, match="multi.bin"):
+            aot_gate.verify_aot_release(
+                exe,
+                zip_path=incomplete_multi_zip,
+                skip_mcp=True,
+                require_tiny_ocr=True,
+            )
+
         # Fail path 2: tiny_ocr=fallback rejected under --require-tiny-ocr
         monkeypatch.setattr(
             aot_gate,

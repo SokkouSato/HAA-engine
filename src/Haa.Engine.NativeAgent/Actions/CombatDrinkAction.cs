@@ -591,9 +591,12 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         int? knownMaxAp = null,
         float minConf = StaminaTinyMinConf)
     {
-        if (!string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase))
-            return null;
         if (frame is null || !frame.IsStandard720pBgr || engine is null || !engine.IsAvailable)
+            return null;
+
+        var multi = engine as IHaaTextOcrEngine;
+        var isMulti = multi is { IsMultiHead: true };
+        if (!isMulti && !string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase))
             return null;
 
         try
@@ -602,7 +605,20 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
             for (var i = 0; i < StaminaTinyRowRois.Length; i++)
                 crops[i] = TinyOcrBridge.SliceFrameRoi(frame, StaminaTinyRowRois[i]);
 
-            var batchResults = engine.RecognizeBatchBgr(crops, targetWidth: StaminaTinyBatchWidth, digitOnly: false);
+            IReadOnlyList<TinyOcrItemResult> batchResults;
+            if (isMulti)
+            {
+                var reads = multi!.ReadBatchBgr(crops, HaaTextOcrBridge.MapLanguage(lang), HaaTextMode.Wide);
+                var converted = new TinyOcrItemResult[reads.Count];
+                for (var i = 0; i < reads.Count; i++)
+                    converted[i] = reads[i].Accepted ? new TinyOcrItemResult(reads[i].Text, reads[i].Confidence) : new TinyOcrItemResult("", 0f);
+                batchResults = converted;
+            }
+            else
+            {
+                batchResults = engine.RecognizeBatchBgr(crops, targetWidth: StaminaTinyBatchWidth, digitOnly: false);
+            }
+
             if (batchResults.Count != StaminaTinyRowRois.Length)
                 return null;
 
@@ -664,9 +680,12 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         ITinyOcrEngine? engine,
         float minConf = StaminaTinyMinConf)
     {
-        if (!string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase))
-            return null;
         if (frame is null || !frame.IsStandard720pBgr || engine is null || !engine.IsAvailable)
+            return null;
+
+        var multi = engine as IHaaTextOcrEngine;
+        var isMulti = multi is { IsMultiHead: true };
+        if (!isMulti && !string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase))
             return null;
 
         try
@@ -675,16 +694,32 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
             for (var i = 0; i < QuestApTinyRowRois.Length; i++)
                 crops[i] = TinyOcrBridge.SliceFrameRoi(frame, QuestApTinyRowRois[i]);
 
-            var results = engine.RecognizeBatchBgr(crops, targetWidth: 256, digitOnly: false);
             int? lastCost = null;
-            foreach (var r in results)
+            if (isMulti)
             {
-                var cleaned = (r.Text ?? "").Trim();
-                if (string.IsNullOrEmpty(cleaned) || r.Confidence < minConf)
-                    continue;
-                var cost = Wave2ActionHelpers.ParseStageApCost(cleaned);
-                if (cost.HasValue)
-                    lastCost = cost.Value;
+                var reads = multi!.ReadBatchBgr(crops, HaaTextOcrBridge.MapLanguage(lang), HaaTextMode.Wide);
+                foreach (var r in reads)
+                {
+                    var cleaned = (r.Text ?? "").Trim();
+                    if (!r.Accepted || string.IsNullOrEmpty(cleaned) || r.Confidence < minConf)
+                        continue;
+                    var cost = Wave2ActionHelpers.ParseStageApCost(cleaned);
+                    if (cost.HasValue)
+                        lastCost = cost.Value;
+                }
+            }
+            else
+            {
+                var results = engine.RecognizeBatchBgr(crops, targetWidth: 256, digitOnly: false);
+                foreach (var r in results)
+                {
+                    var cleaned = (r.Text ?? "").Trim();
+                    if (string.IsNullOrEmpty(cleaned) || r.Confidence < minConf)
+                        continue;
+                    var cost = Wave2ActionHelpers.ParseStageApCost(cleaned);
+                    if (cost.HasValue)
+                        lastCost = cost.Value;
+                }
             }
             return lastCost;
         }

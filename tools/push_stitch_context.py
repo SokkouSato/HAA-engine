@@ -343,8 +343,11 @@ def collect_migration_coverage(repo_root: Path, git_info: dict[str, str], collec
 
     source_scan = _scan_native_agent_sources(repo_root)
     source_covered = set(source_scan["actions"]) | set(source_scan["recognizers"])
-    effective_covered = sorted(manifest_covered | source_covered)
-    remaining = sorted(set(legacy_decorators) - set(effective_covered))
+    legacy_set = set(legacy_decorators)
+    all_native = manifest_covered | source_covered
+    effective_covered = sorted(all_native & legacy_set)
+    native_extensions = sorted(all_native - legacy_set)
+    remaining = sorted(legacy_set - set(effective_covered))
     total_legacy = len(legacy_decorators)
     coverage_pct = round((len(effective_covered) / total_legacy) * 100.0, 2) if total_legacy > 0 else 0.0
 
@@ -382,6 +385,8 @@ def collect_migration_coverage(repo_root: Path, git_info: dict[str, str], collec
                 "legacyDecorators": legacy_decorators,
                 "coveredHandlerCount": len(effective_covered),
                 "coveredHandlers": effective_covered,
+                "nativeExtensionCount": len(native_extensions),
+                "nativeExtensionHandlers": native_extensions,
                 "remainingHandlerCount": len(remaining),
                 "remainingHandlers": remaining,
                 "coveragePercent": coverage_pct,

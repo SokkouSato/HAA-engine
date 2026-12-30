@@ -491,26 +491,45 @@ public sealed class QuestSelectAction : IMaaCustomAction
             var rowY = Math.Max(0, boxY.Value - 10);
             var rowH = Math.Min(720 - rowY, Math.Max(85, boxH + 65));
 
-            if (string.Equals(lang, "cn", StringComparison.Ordinal))
+            var tinyOcr = _tinyOcrProvider?.Invoke();
+            var multi = tinyOcr as IHaaTextOcrEngine;
+            var isMulti = multi is { IsAvailable: true, IsMultiHead: true };
+            if (tinyOcr is { IsAvailable: true } && (isMulti || string.Equals(lang, "cn", StringComparison.Ordinal)))
             {
-                var tinyOcr = _tinyOcrProvider?.Invoke();
-                if (tinyOcr is { IsAvailable: true })
+                try
                 {
-                    try
+                    var crop = TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(720, rowY, 340, rowH));
+                    string? tinyText = null;
+                    var tinyConf = 0f;
+                    if (isMulti)
                     {
-                        var crop = TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(720, rowY, 340, rowH));
-                        var batch = tinyOcr.RecognizeBatchBgr([crop], targetWidth: 256, digitOnly: false);
-                        if (batch.Count > 0 && batch[0].Confidence >= 0.70f)
+                        var read = multi!.ReadLineBgr(in crop, HaaTextOcrBridge.MapLanguage(lang), HaaTextMode.Wide);
+                        if (read.Accepted)
                         {
-                            var tinyCost = Wave2ActionHelpers.ParseStageApCost(batch[0].Text);
-                            if (tinyCost.HasValue)
-                                return tinyCost.Value;
+                            tinyText = read.Text;
+                            tinyConf = read.Confidence;
                         }
                     }
-                    catch
+                    else
                     {
-                        // Fallback to pipeline row OCR.
+                        var batch = tinyOcr.RecognizeBatchBgr([crop], targetWidth: 256, digitOnly: false);
+                        if (batch.Count > 0)
+                        {
+                            tinyText = batch[0].Text;
+                            tinyConf = batch[0].Confidence;
+                        }
                     }
+
+                    if (tinyConf >= 0.70f && !string.IsNullOrEmpty(tinyText))
+                    {
+                        var tinyCost = Wave2ActionHelpers.ParseStageApCost(tinyText);
+                        if (tinyCost.HasValue)
+                            return tinyCost.Value;
+                    }
+                }
+                catch
+                {
+                    // Fallback to pipeline row OCR.
                 }
             }
 

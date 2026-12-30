@@ -86,6 +86,7 @@ def test_real_repo_replay_and_wave1_gate_passes() -> None:
         "Formation",
         "GoBack",
         "GroupAvatarInfo",
+        "HaaTextOcr",
         "InfoShareAction",
         "MissionLogic",
         "QuestSelect",

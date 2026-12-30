@@ -28,7 +28,8 @@ public sealed record TinyOcrAssetPaths(
     string? DllPath,
     string? WeightsPath,
     string? KeysPath,
-    IReadOnlyList<string> SearchedDirectories);
+    IReadOnlyList<string> SearchedDirectories,
+    string Variant = TinyOcrBridge.VariantLegacyTiny);
 
 /// <summary>
 /// SafeHandle-based native owner ensuring tiny_destroy always runs before NativeLibrary.Free
@@ -117,6 +118,8 @@ public sealed class TinyOcrNativeHandle : SafeHandle
 /// </summary>
 public sealed class TinyOcrBridge : ITinyOcrEngine
 {
+    public const string VariantLegacyTiny = "legacy_tiny";
+    public const string VariantHaa32Multi = "haa32_multi";
     public const string DllFileName = "haa_ocr_tiny.dll";
     public const string WeightsFileName = "rec_v6_tiny.f16.bin";
     public const string KeysFileName = "keys_v6_tiny.txt";
@@ -144,7 +147,7 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
     public TinyOcrBridge(string workspaceRoot, string? explicitDirectory = null, int maxWidth = 560, string? assetsDirectory = null)
     {
         InitializedMaxWidth = AlignWidth(Math.Clamp(maxWidth, 96, MaxWidth), MaxWidth);
-        AssetPaths = ResolveAssetPaths(workspaceRoot, explicitDirectory, assetsDirectory);
+        AssetPaths = new NativeAssetLocator(workspaceRoot, assetsDirectory).ResolveLegacyTinyOcrAssets(explicitDirectory);
         if (!AssetPaths.Found || AssetPaths.DllPath is null || AssetPaths.WeightsPath is null || AssetPaths.KeysPath is null)
         {
             IsAvailable = false;
@@ -231,6 +234,37 @@ public sealed class TinyOcrBridge : ITinyOcrEngine
 
     public static TinyOcrAssetPaths ResolveAssetPaths(string? workspaceRoot, string? explicitDirectory = null, string? assetsDirectory = null)
         => new NativeAssetLocator(workspaceRoot, assetsDirectory).ResolveTinyOcrAssets(explicitDirectory);
+
+    public static ITinyOcrEngine CreateBestAvailable(
+        string workspaceRoot,
+        string? explicitDirectory = null,
+        int maxWidth = 560,
+        string? assetsDirectory = null)
+    {
+        var locator = new NativeAssetLocator(workspaceRoot, assetsDirectory);
+        var resolved = locator.ResolveTinyOcrAssets(explicitDirectory);
+        if (resolved.Found && string.Equals(resolved.Variant, VariantHaa32Multi, StringComparison.Ordinal))
+        {
+            var multi = new HaaTextOcrBridge(workspaceRoot, explicitDirectory, assetsDirectory);
+            if (multi.IsAvailable || !OperatingSystem.IsWindows())
+                return multi;
+
+            var legacyPaths = locator.ResolveLegacyTinyOcrAssets(explicitDirectory);
+            if (legacyPaths.Found)
+            {
+                var legacy = new TinyOcrBridge(workspaceRoot, explicitDirectory, maxWidth, assetsDirectory);
+                if (legacy.IsAvailable)
+                {
+                    multi.Dispose();
+                    return legacy;
+                }
+                legacy.Dispose();
+            }
+            return multi;
+        }
+
+        return new TinyOcrBridge(workspaceRoot, explicitDirectory, maxWidth, assetsDirectory);
+    }
 
     public static TinyOcrCrop SliceFrameRoi(MaaBgrFrame frame, MaaRect roi)
     {

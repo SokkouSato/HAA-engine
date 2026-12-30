@@ -1,0 +1,50 @@
+{
+  "schema": "wave2b_recognizer_golden.v1",
+  "wave": "wave4",
+  "handler_name": "HaaTextOcr",
+  "cases": [
+    {
+      "id": "literal_ui_match_via_multi_head",
+      "description": "Single-line 4-language UI literal match succeeds natively in one backbone pass without UtilsOCR fallback.",
+      "frame": "blank_720p",
+      "custom_recognition_param": "{\"expected\":\"戻る\",\"lang\":\"session\",\"mode\":\"auto\",\"roi\":[100,120,220,44]}",
+      "expected": {
+        "matched": true,
+        "box": [100, 120, 220, 44],
+        "detail": {
+          "text": "戻る",
+          "head": "Ui",
+          "status": "Accepted",
+          "feature_passes": 1,
+          "fallback": "none"
+        }
+      }
+    },
+    {
+      "id": "regex_expected_match_with_safe_regex_vm",
+      "description": "Regex expected pattern evaluates against decoded native OCR text via SupportRuleVm.CompileSafeRegex.",
+      "frame": "blank_720p",
+      "custom_recognition_param": "{\"expected\":\"^AP\\\\s\\\\d{1,3}/\\\\d{1,3}$\",\"mode\":\"auto\",\"roi\":[100,120,220,44]}",
+      "expected": {
+        "matched": true,
+        "box": [100, 120, 220, 44],
+        "detail": {
+          "text": "AP 92/120",
+          "head": "Wide",
+          "status": "Accepted",
+          "feature_passes": 1,
+          "fallback": "none"
+        }
+      }
+    },
+    {
+      "id": "uncertain_button_poll_fast_miss_without_fallback",
+      "description": "Uncertain single-line button poll returns matched=false immediately without invoking heavy UtilsOCR unless OutOfVocab or fallback_on_uncertain is set.",
+      "frame": "blank_720p",
+      "custom_recognition_param": "{\"expected\":\"OK\",\"mode\":\"auto\",\"roi\":[100,120,220,44]}",
+      "expected": {
+        "matched": false
+      }
+    }
+  ]
+}

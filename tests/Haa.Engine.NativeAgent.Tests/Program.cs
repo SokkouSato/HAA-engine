@@ -256,6 +256,7 @@ public static class Program
             ("Wave2B: AvatarIndexV2 flat binary (.hbin) zero-LOH MemoryMappedFile round-trip, parity, and disposal", VisionAndRecognizerTests.TestAvatarIndexV2FlatBinaryMmapRoundTripAsync)
         };
         Phase2CustomizationTests.Register(tests);
+        Phase4HaaTextOcrTests.Register(tests);
 
         var passed = 0;
         var failed = 0;

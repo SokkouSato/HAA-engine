@@ -448,10 +448,30 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         try
         {
             var crop = TinyOcrBridge.SliceFrameRoi(frame, TeamCostRoi);
-            var res = engine.RecognizeBatchBgr([crop], targetWidth: 96, digitOnly: false);
-            if (res.Count > 0 && res[0].Confidence >= minConf)
+            string? text = null;
+            var conf = 0f;
+            if (engine is IHaaTextOcrEngine { IsMultiHead: true } multi)
             {
-                var cost = ParseTeamCostText(res[0].Text);
+                var read = multi.ReadLineBgr(in crop, HaaTextLanguage.Any, HaaTextMode.Digits);
+                if (read.Accepted)
+                {
+                    text = read.Text;
+                    conf = read.Confidence;
+                }
+            }
+            else
+            {
+                var res = engine.RecognizeBatchBgr([crop], targetWidth: 96, digitOnly: false);
+                if (res.Count > 0)
+                {
+                    text = res[0].Text;
+                    conf = res[0].Confidence;
+                }
+            }
+
+            if (conf >= minConf && !string.IsNullOrEmpty(text))
+            {
+                var cost = ParseTeamCostText(text);
                 if (cost.HasValue && cost.Value.Max > 0)
                     return cost;
             }
@@ -1079,13 +1099,53 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
         return Wave2ActionHelpers.IsRecognitionHit(res);
     }
 
+    private static bool ContainsActiveModalMarker(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+        var norm = text.Normalize(NormalizationForm.FormKC).Trim();
+        return norm.Contains("选择中", StringComparison.Ordinal) ||
+               norm.Contains("選擇中", StringComparison.Ordinal) ||
+               norm.Contains("選択中", StringComparison.Ordinal) ||
+               norm.Contains("selected", StringComparison.OrdinalIgnoreCase);
+    }
+
     private MaaRect? FindActiveModalRowBox(IMaaActionContext context, MaaBgrFrame image, string lang)
     {
-        if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) &&
-            image.IsStandard720pBgr && IsRealNonBlankImage(image))
+        if (image.IsStandard720pBgr && IsRealNonBlankImage(image))
         {
             var tinyOcr = _tinyOcrProvider?.Invoke();
-            if (tinyOcr is { IsAvailable: true })
+            if (tinyOcr is IHaaTextOcrEngine { IsAvailable: true, IsMultiHead: true } multi)
+            {
+                try
+                {
+                    var mappedLang = HaaTextOcrBridge.MapLanguage(lang);
+                    var crops = new TinyOcrCrop[TeamModalRowBtnRois.Length];
+                    for (var i = 0; i < TeamModalRowBtnRois.Length; i++)
+                        crops[i] = TinyOcrBridge.SliceFrameRoi(image, TeamModalRowBtnRois[i]);
+
+                    var autoResults = multi.ReadBatchBgr(crops, mappedLang, HaaTextMode.Auto);
+                    var autoCount = Math.Min(TeamModalRowBtnRois.Length, autoResults.Count);
+                    for (var i = 0; i < autoCount; i++)
+                    {
+                        if (autoResults[i].Accepted && autoResults[i].Confidence >= 0.70f && ContainsActiveModalMarker(autoResults[i].Text))
+                            return TeamModalRowBtnRois[i];
+                    }
+
+                    var wideResults = multi.ReadBatchBgr(crops, mappedLang, HaaTextMode.Wide);
+                    var wideCount = Math.Min(TeamModalRowBtnRois.Length, wideResults.Count);
+                    for (var i = 0; i < wideCount; i++)
+                    {
+                        if (wideResults[i].Accepted && wideResults[i].Confidence >= 0.70f && ContainsActiveModalMarker(wideResults[i].Text))
+                            return TeamModalRowBtnRois[i];
+                    }
+                }
+                catch
+                {
+                    // Fall back to narrow UtilsOCR.
+                }
+            }
+            else if (string.Equals(lang, "cn", StringComparison.OrdinalIgnoreCase) && tinyOcr is { IsAvailable: true })
             {
                 try
                 {

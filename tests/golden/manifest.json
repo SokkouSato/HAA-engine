@@ -206,6 +206,20 @@
           "sha256": "387327b0544fc01037421cd53d63315d6f838cce0a400e231315e74e08ac4e76"
         }
       ]
+    },
+    {
+      "id": "wave4",
+      "status": "native_extension",
+      "description": "Wave 4 opt-in native-only custom recognizer (HaaTextOcr) backed by HAA32-multi 5-head C++17 OCR.",
+      "handlers": [
+        {
+          "name": "HaaTextOcr",
+          "kind": "custom_recognition",
+          "fixture": "tests/golden/wave4/haa_text_ocr.v1.json",
+          "schema": "wave2b_recognizer_golden.v1",
+          "sha256": "bbeaac903bfbc1460a9aa9ef7896260ac25be0699bd541e5610d171af68f9d82"
+        }
+      ]
     }
   ]
 }

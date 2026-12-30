@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       require_tiny_ocr:
-        description: "Require verified TinyOCR bundle (haa_ocr_tiny.dll, rec_v6_tiny.f16.bin, keys_v6_tiny.txt) in release zip and eager-load doctor gate"
+        description: "Require verified TinyOCR bundle (haa_text.dll + multi.bin, or legacy haa_ocr_tiny) in release zip and eager-load doctor gate"
         required: false
         type: boolean
         default: false
@@ -162,39 +162,58 @@ jobs:
             Write-Host "No optional assets directory found; staging core CLI bundle only."
           }
 
-          # Safe optional TinyOCR staging & optional SHA-256 checksum manifest verification
-          $tinyWhitelist = @("haa_ocr_tiny.dll", "rec_v6_tiny.f16.bin", "keys_v6_tiny.txt")
+          # Safe optional TinyOCR staging (prefer HAA32-multi 2-file bundle, fallback to legacy 3-file) & SHA-256 verification
+          $multiWhitelist = @("haa_text.dll", "multi.bin")
+          $legacyWhitelist = @("haa_ocr_tiny.dll", "rec_v6_tiny.f16.bin", "keys_v6_tiny.txt")
           $tinyCandidates = @()
           if (-not [string]::IsNullOrWhiteSpace($env:HAA_TINY_OCR_DIR_VAR)) {
             $tinyCandidates += $env:HAA_TINY_OCR_DIR_VAR
           }
           $tinyCandidates += "assets/model/ocr_tiny"
+          $tinyCandidates += "src/native/ocr_text/build"
+          $tinyCandidates += "src/native/ocr_tiny/build"
           if (-not [string]::IsNullOrWhiteSpace($env:HAA_ASSETS_DIR_VAR)) {
             $tinyCandidates += (Join-Path $env:HAA_ASSETS_DIR_VAR "model/ocr_tiny")
           }
           if (-not [string]::IsNullOrWhiteSpace($env:HAA_LEGACY_REPO_DIR_VAR)) {
             $tinyCandidates += (Join-Path $env:HAA_LEGACY_REPO_DIR_VAR "assets/model/ocr_tiny")
+            $tinyCandidates += (Join-Path $env:HAA_LEGACY_REPO_DIR_VAR "src/native/ocr_text/build")
+            $tinyCandidates += (Join-Path $env:HAA_LEGACY_REPO_DIR_VAR "src/native/ocr_tiny/build")
           }
           if ($assetSource) {
             $tinyCandidates += (Join-Path $assetSource "model/ocr_tiny")
           }
 
           $completeTinyDir = $null
+          $tinyWhitelist = $legacyWhitelist
           $firstExistingTinyDir = $null
           foreach ($cand in $tinyCandidates) {
             if ($cand -and (Test-Path $cand -PathType Container)) {
               if (-not $firstExistingTinyDir) {
                 $firstExistingTinyDir = $cand
               }
-              $allPresent = $true
-              foreach ($tf in $tinyWhitelist) {
+              $multiPresent = $true
+              foreach ($tf in $multiWhitelist) {
                 if (-not (Test-Path (Join-Path $cand $tf) -PathType Leaf)) {
-                  $allPresent = $false
+                  $multiPresent = $false
                   break
                 }
               }
-              if ($allPresent) {
+              if ($multiPresent) {
                 $completeTinyDir = $cand
+                $tinyWhitelist = $multiWhitelist
+                break
+              }
+              $legacyPresent = $true
+              foreach ($tf in $legacyWhitelist) {
+                if (-not (Test-Path (Join-Path $cand $tf) -PathType Leaf)) {
+                  $legacyPresent = $false
+                  break
+                }
+              }
+              if ($legacyPresent) {
+                $completeTinyDir = $cand
+                $tinyWhitelist = $legacyWhitelist
                 break
               }
             }
@@ -214,18 +233,21 @@ jobs:
             Write-Host "Staged all $copiedTiny whitelisted TinyOCR files from $completeTinyDir"
           } else {
             if ($firstExistingTinyDir) {
-              foreach ($tinyFile in $tinyWhitelist) {
+              $probeList = if ((Test-Path (Join-Path $firstExistingTinyDir "haa_text.dll")) -or (Test-Path (Join-Path $firstExistingTinyDir "multi.bin"))) { $multiWhitelist } else { $legacyWhitelist }
+              $tinyWhitelist = $probeList
+              foreach ($tinyFile in $probeList) {
                 if (-not (Test-Path (Join-Path $firstExistingTinyDir $tinyFile) -PathType Leaf)) {
                   $missingTiny += $tinyFile
                 }
               }
               Write-Host "Skipping incomplete TinyOCR directory '$firstExistingTinyDir' (missing: $($missingTiny -join ', ')); no partial files staged."
             } else {
-              $missingTiny = $tinyWhitelist
+              $missingTiny = $multiWhitelist
+              $tinyWhitelist = $multiWhitelist
             }
           }
 
-          $tinyOcrStaged = ($copiedTiny -eq $tinyWhitelist.Count)
+          $tinyOcrStaged = ($completeTinyDir -ne $null -and $copiedTiny -eq $tinyWhitelist.Count)
           if ($requireTinyOcr -and -not $tinyOcrStaged) {
             Write-Error "require_tiny_ocr=true but TinyOCR staging is incomplete. Missing: $($missingTiny -join ', ')"
             exit 1
@@ -270,7 +292,7 @@ jobs:
                   exit 1
                 }
               }
-              Write-Host "Verified SHA-256 digests for all 3 TinyOCR files using $manifestPath"
+              Write-Host "Verified SHA-256 digests for all $($tinyWhitelist.Count) TinyOCR files using $manifestPath"
             }
           }
 

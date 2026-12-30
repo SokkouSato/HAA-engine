@@ -21,6 +21,44 @@ public sealed class NativeAssetLocator
 
     public TinyOcrAssetPaths ResolveTinyOcrAssets(string? explicitDirectory = null)
     {
+        var dirs = GetTinyOcrSearchDirectories(explicitDirectory);
+        foreach (var dir in dirs)
+        {
+            if (TryResolveHaa32MultiInDirectory(dir, dirs, out var multi))
+                return multi;
+            if (TryResolveLegacyTinyInDirectory(dir, dirs, out var legacy))
+                return legacy;
+        }
+
+        return new TinyOcrAssetPaths(false, null, null, null, dirs);
+    }
+
+    public TinyOcrAssetPaths ResolveHaaTextOcrAssets(string? explicitDirectory = null)
+    {
+        var dirs = GetTinyOcrSearchDirectories(explicitDirectory);
+        foreach (var dir in dirs)
+        {
+            if (TryResolveHaa32MultiInDirectory(dir, dirs, out var multi))
+                return multi;
+        }
+
+        return new TinyOcrAssetPaths(false, null, null, null, dirs, TinyOcrBridge.VariantHaa32Multi);
+    }
+
+    public TinyOcrAssetPaths ResolveLegacyTinyOcrAssets(string? explicitDirectory = null)
+    {
+        var dirs = GetTinyOcrSearchDirectories(explicitDirectory);
+        foreach (var dir in dirs)
+        {
+            if (TryResolveLegacyTinyInDirectory(dir, dirs, out var legacy))
+                return legacy;
+        }
+
+        return new TinyOcrAssetPaths(false, null, null, null, dirs, TinyOcrBridge.VariantLegacyTiny);
+    }
+
+    private IReadOnlyList<string> GetTinyOcrSearchDirectories(string? explicitDirectory)
+    {
         var dirs = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -38,7 +76,9 @@ public sealed class NativeAssetLocator
         if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
         {
             Add(Path.Combine(WorkspaceRoot, "assets", "model", "ocr_tiny"));
+            Add(Path.Combine(WorkspaceRoot, "src", "native", "ocr_text", "build"));
             Add(Path.Combine(WorkspaceRoot, "src", "native", "ocr_tiny", "build"));
+            Add(Path.Combine(WorkspaceRoot, "native", "ocr_text"));
             Add(Path.Combine(WorkspaceRoot, "native", "ocr_tiny"));
         }
         var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
@@ -50,29 +90,58 @@ public sealed class NativeAssetLocator
         }
         var legacyRepo = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
         if (!string.IsNullOrWhiteSpace(legacyRepo))
-            Add(Path.Combine(legacyRepo, "assets", "model", "ocr_tiny"));
-
-        foreach (var dir in dirs)
         {
-            var dll = Path.Combine(dir, TinyOcrBridge.DllFileName);
-            var weights = Path.Combine(dir, TinyOcrBridge.WeightsFileName);
-            var keys = Path.Combine(dir, TinyOcrBridge.KeysFileName);
-            if (!File.Exists(keys))
-            {
-                var parent = Directory.GetParent(dir)?.FullName;
-                if (!string.IsNullOrWhiteSpace(parent))
-                {
-                    var parentKeys = Path.Combine(parent, TinyOcrBridge.KeysFileName);
-                    if (File.Exists(parentKeys))
-                        keys = parentKeys;
-                }
-            }
-
-            if (File.Exists(dll) && File.Exists(weights) && File.Exists(keys))
-                return new TinyOcrAssetPaths(true, dll, weights, keys, dirs);
+            Add(Path.Combine(legacyRepo, "assets", "model", "ocr_tiny"));
+            Add(Path.Combine(legacyRepo, "src", "native", "ocr_text", "build"));
         }
 
-        return new TinyOcrAssetPaths(false, null, null, null, dirs);
+        return dirs;
+    }
+
+    private static bool TryResolveHaa32MultiInDirectory(
+        string dir,
+        IReadOnlyList<string> searchedDirs,
+        out TinyOcrAssetPaths resolved)
+    {
+        var dll = Path.Combine(dir, HaaTextOcrBridge.DllFileName);
+        var model = Path.Combine(dir, HaaTextOcrBridge.ModelFileName);
+        if (File.Exists(dll) && File.Exists(model))
+        {
+            resolved = new TinyOcrAssetPaths(true, dll, model, null, searchedDirs, TinyOcrBridge.VariantHaa32Multi);
+            return true;
+        }
+
+        resolved = null!;
+        return false;
+    }
+
+    private static bool TryResolveLegacyTinyInDirectory(
+        string dir,
+        IReadOnlyList<string> searchedDirs,
+        out TinyOcrAssetPaths resolved)
+    {
+        var dll = Path.Combine(dir, TinyOcrBridge.DllFileName);
+        var weights = Path.Combine(dir, TinyOcrBridge.WeightsFileName);
+        var keys = Path.Combine(dir, TinyOcrBridge.KeysFileName);
+        if (!File.Exists(keys))
+        {
+            var parent = Directory.GetParent(dir)?.FullName;
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                var parentKeys = Path.Combine(parent, TinyOcrBridge.KeysFileName);
+                if (File.Exists(parentKeys))
+                    keys = parentKeys;
+            }
+        }
+
+        if (File.Exists(dll) && File.Exists(weights) && File.Exists(keys))
+        {
+            resolved = new TinyOcrAssetPaths(true, dll, weights, keys, searchedDirs, TinyOcrBridge.VariantLegacyTiny);
+            return true;
+        }
+
+        resolved = null!;
+        return false;
     }
 
     public string? ResolveAvatarIndexPath(string? explicitPath = null)

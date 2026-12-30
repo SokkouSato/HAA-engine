@@ -77,6 +77,10 @@ REQUIRED_MAA_DOCTOR_CHECKS = (
     "native_agent.handlers",
     "native_agent.tiny_ocr",
 )
+REQUIRED_HAA32_MULTI_ZIP_ENTRIES = (
+    "assets/model/ocr_tiny/haa_text.dll",
+    "assets/model/ocr_tiny/multi.bin",
+)
 REQUIRED_TINY_OCR_ZIP_ENTRIES = (
     "assets/model/ocr_tiny/haa_ocr_tiny.dll",
     "assets/model/ocr_tiny/rec_v6_tiny.f16.bin",
@@ -959,21 +963,42 @@ def verify_aot_release(
                 raise RuntimeError(
                     f"Release zip contains forbidden Python/OpenBLAS artifact(s): {zip_bloat}"
                 )
-            effective_required_zip_entries = list(required_zip_entries or [])
+            normalized_entries = {
+                entry.replace("\\", "/").lstrip("./").lower()
+                for entry in zip_entries
+            }
             if require_tiny_ocr:
-                existing_lower = {
-                    entry.replace("\\", "/").lstrip("./").lower()
-                    for entry in effective_required_zip_entries
-                }
-                for tiny_entry in REQUIRED_TINY_OCR_ZIP_ENTRIES:
-                    if tiny_entry.lower() not in existing_lower:
-                        effective_required_zip_entries.append(tiny_entry)
-                        existing_lower.add(tiny_entry.lower())
+                has_haa32_multi = all(
+                    req.lower() in normalized_entries
+                    for req in REQUIRED_HAA32_MULTI_ZIP_ENTRIES
+                )
+                has_legacy_tiny = all(
+                    req.lower() in normalized_entries
+                    for req in REQUIRED_TINY_OCR_ZIP_ENTRIES
+                )
+                if not has_haa32_multi and not has_legacy_tiny:
+                    has_partial_multi = any(
+                        req.lower() in normalized_entries
+                        for req in REQUIRED_HAA32_MULTI_ZIP_ENTRIES
+                    )
+                    has_partial_legacy = any(
+                        req.lower() in normalized_entries
+                        for req in REQUIRED_TINY_OCR_ZIP_ENTRIES
+                    )
+                    expected_set = (
+                        REQUIRED_HAA32_MULTI_ZIP_ENTRIES
+                        if has_partial_multi and not has_partial_legacy
+                        else REQUIRED_TINY_OCR_ZIP_ENTRIES
+                    )
+                    missing_tiny = [
+                        req for req in expected_set if req.lower() not in normalized_entries
+                    ]
+                    raise RuntimeError(
+                        f"Release zip missing required TinyOCR bundle entry/entries: {missing_tiny}"
+                    )
+
+            effective_required_zip_entries = list(required_zip_entries or [])
             if effective_required_zip_entries:
-                normalized_entries = {
-                    entry.replace("\\", "/").lstrip("./").lower()
-                    for entry in zip_entries
-                }
                 missing_bundle = [
                     req
                     for req in effective_required_zip_entries

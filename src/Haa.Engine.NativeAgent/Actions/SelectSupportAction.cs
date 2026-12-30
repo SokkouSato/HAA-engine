@@ -1639,6 +1639,36 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         return ParseOcrPageCards(allItems, activeElement, pageOffset, globalIdxStart, info1Mode: false, useTypeB, arName, context, frame);
     }
 
+    private static IReadOnlyList<TinyOcrItemResult> RecognizeSupportCardBatch(
+        ITinyOcrEngine tinyOcr,
+        List<TinyOcrCrop> crops)
+    {
+        if (crops.Count > 1 && tinyOcr is IHaaTextOcrEngine { IsMultiHead: true } multi)
+        {
+            var numericCount = crops.Count - 1;
+            var numericCrops = crops.GetRange(0, numericCount);
+            var numericReads = multi.ReadBatchBgr(numericCrops, HaaTextLanguage.Any, HaaTextMode.Digits);
+            var headerCrop = crops[numericCount];
+            var headerRead = multi.ReadLineBgr(in headerCrop, HaaTextLanguage.Any, HaaTextMode.Wide);
+
+            if (numericReads.Count != numericCount)
+                return [];
+
+            var combined = new TinyOcrItemResult[crops.Count];
+            for (var i = 0; i < numericCount; i++)
+            {
+                var r = numericReads[i];
+                combined[i] = r.Accepted ? new TinyOcrItemResult(r.Text, r.Confidence) : new TinyOcrItemResult("", 0f);
+            }
+            combined[numericCount] = headerRead.Accepted
+                ? new TinyOcrItemResult(headerRead.Text, headerRead.Confidence)
+                : new TinyOcrItemResult("", 0f);
+            return combined;
+        }
+
+        return tinyOcr.RecognizeBatchBgr(crops, targetWidth: 80, digitOnly: false);
+    }
+
     private bool TryScanInfo2Tiny(
         MaaBgrFrame frame,
         ITinyOcrEngine tinyOcr,
@@ -1662,7 +1692,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             foreach (var r in rows) crops.Add(TinyOcrBridge.SliceFrameRoi(frame, r.LvBox));
             crops.Add(TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(732, rows[0].AtkBox.Y, 80, rows[0].AtkBox.Height)));
 
-            var ocrOut = tinyOcr.RecognizeBatchBgr(crops, targetWidth: 80, digitOnly: false);
+            var ocrOut = RecognizeSupportCardBatch(tinyOcr, crops);
             if (ocrOut.Count != crops.Count)
                 return false;
 
@@ -1740,7 +1770,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 foreach (var r in rows) crops.Add(TinyOcrBridge.SliceFrameRoi(frame, r.LvBox));
             crops.Add(TinyOcrBridge.SliceFrameRoi(frame, new MaaRect(732, rows[0].AtkBox.Y, 80, rows[0].AtkBox.Height)));
 
-            var ocrOut = tinyOcr.RecognizeBatchBgr(crops, targetWidth: 80, digitOnly: false);
+            var ocrOut = RecognizeSupportCardBatch(tinyOcr, crops);
             if (ocrOut.Count != crops.Count)
                 return false;
 

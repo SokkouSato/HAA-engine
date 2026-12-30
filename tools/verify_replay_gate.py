@@ -32,6 +32,7 @@ import sys
 from typing import Any
 
 MANIFEST_SCHEMA = "golden_manifest.v1"
+_COVERED_WAVE_STATUSES = frozenset({"active", "native_extension"})
 SUPPORT_RULES_SCHEMA = "rule_bc.v1.golden"
 SUPPORT_REPLAY_SCHEMA = "support_replay.v1"
 SUPPORT_REPLAY_JSONL_SCHEMA = "support_replay_dump.v1.jsonl"
@@ -1188,7 +1189,7 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> tuple[dict[str, A
             if not isinstance(h_name, str) or not h_name:
                 errors.append(f"Wave {wid!r} handler missing 'name'")
                 continue
-            if status == "active":
+            if status in _COVERED_WAVE_STATUSES:
                 if h_name in active_handlers:
                     errors.append(f"Duplicate active handler in manifest: {h_name!r}")
                 active_handlers.add(h_name)
@@ -1234,7 +1235,7 @@ def verify_registered_handler_coverage(repo_root: Path, manifest: dict[str, Any]
 
     manifest_handlers: set[str] = set()
     for wave in manifest.get("waves", []):
-        if isinstance(wave, dict) and wave.get("status") == "active":
+        if isinstance(wave, dict) and wave.get("status") in _COVERED_WAVE_STATUSES:
             for h in wave.get("handlers", []):
                 if isinstance(h, dict) and isinstance(h.get("name"), str):
                     manifest_handlers.add(h["name"])
@@ -1661,7 +1662,7 @@ def _verify_wave2b_recognizer_fixture(h_name: str, data: dict[str, Any]) -> list
 def verify_wave1_action_fixtures(repo_root: Path, manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     for wave in manifest.get("waves", []):
-        if not isinstance(wave, dict) or wave.get("status") != "active":
+        if not isinstance(wave, dict) or wave.get("status") not in _COVERED_WAVE_STATUSES:
             continue
         for handler in wave.get("handlers", []):
             h_name = handler["name"]
