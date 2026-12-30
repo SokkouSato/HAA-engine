@@ -257,6 +257,15 @@ public sealed class NativeMaaSessionAdapter : IMaaNativeSession
         if (_resource == nint.Zero)
             throw new InvalidOperationException("Failed to create MaaResource.");
 
+        // Shipped bundles carry no DirectML runtime, so pin MaaFramework's ONNX inference to CPU.
+        // Auto would probe the DirectML execution provider on every resource load and log a
+        // failed-append error before falling back; GPU OCR acceleration comes from the
+        // HAA32-multi bridge (opt-in HAA_OCR_CUDA), not from MaaFramework.
+        MaaNativeInterop.SetResourceIntOption(
+            _resource,
+            MaaResOption.InferenceExecutionProvider,
+            (int)MaaInferenceExecutionProvider.CPU);
+
         _tasker = MaaNativeInterop.MaaTaskerCreate();
         if (_tasker == nint.Zero)
         {

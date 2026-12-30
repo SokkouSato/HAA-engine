@@ -207,7 +207,62 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
             }
         }
 
+        if (outOfVocab && expected.Count > 0 &&
+            TryMatchOpenTextRead(
+                multi, in crop, language, expected, minConf, forceRegex, forceLiteral, out var openRead))
+        {
+            return new SingleLineOutcome(
+                BuildMatchResult(roi, openRead, fallbackUsed: false), openRead, outOfVocab);
+        }
+
         return new SingleLineOutcome(null, lastRead, outOfVocab);
+    }
+
+    /// <summary>
+    /// Out-of-vocabulary escape hatch: re-reads the same crop with the open-text head and matches it
+    /// against the expected list, so strings the UI vocabulary lacks still resolve without a
+    /// MaaFramework detector round trip.
+    /// </summary>
+    private static bool TryMatchOpenTextRead(
+        IHaaTextOcrEngine multi,
+        in TinyOcrCrop crop,
+        HaaTextLanguage language,
+        IReadOnlyList<string> expected,
+        float minConf,
+        bool forceRegex,
+        bool forceLiteral,
+        out HaaTextReadResult read)
+    {
+        read = multi.ReadLineBgr(in crop, language, HaaTextMode.OpenText, expectedLiteral: null);
+        if (!read.Accepted || read.Confidence < minConf || string.IsNullOrEmpty(read.Text))
+            return false;
+
+        foreach (var cand in expected)
+        {
+            if (string.IsNullOrEmpty(cand))
+                continue;
+
+            var isRegex = !forceLiteral && (forceRegex || LooksLikeRegexPattern(cand));
+            if (!isRegex)
+            {
+                if (string.Equals(read.Text, cand, StringComparison.Ordinal) ||
+                    string.Equals(read.Text.Trim(), cand.Trim(), StringComparison.Ordinal))
+                    return true;
+                continue;
+            }
+
+            try
+            {
+                if (SupportRuleVm.CompileSafeRegex(cand).IsMatch(read.Text))
+                    return true;
+            }
+            catch
+            {
+                // Invalid or timed-out regex: keep scanning the remaining candidates.
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -273,6 +328,7 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
                 continue;
             }
 
+            var boxOutOfVocab = false;
             foreach (var cand in expected)
             {
                 if (string.IsNullOrEmpty(cand))
@@ -283,7 +339,10 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
                 {
                     var read = multi.ReadLineBgr(in crop, language, mode, cand);
                     if ((read.Reasons & HaaTextReasons.OutOfVocab) != 0)
+                    {
                         outOfVocab = true;
+                        boxOutOfVocab = true;
+                    }
                     if (read.Accepted && read.Confidence >= minConf)
                         return new DetectedOutcome(BuildMatchResult(item.Box, read, fallbackUsed: false), outOfVocab);
                     continue;
@@ -302,6 +361,14 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
                 {
                     outOfVocab = true;
                 }
+            }
+
+            if (boxOutOfVocab &&
+                TryMatchOpenTextRead(
+                    multi, in crop, language, expected, minConf, forceRegex, forceLiteral, out var openRead))
+            {
+                return new DetectedOutcome(
+                    BuildMatchResult(item.Box, openRead, fallbackUsed: false), outOfVocab);
             }
         }
 

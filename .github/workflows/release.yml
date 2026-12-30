@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.3.1). Defaults to v0.3.1-dev.<shortsha>"
+        description: "Release version tag (e.g. v0.3.2). Defaults to v0.3.2-dev.<shortsha>"
         required: false
         default: ""
       publish:
@@ -43,11 +43,11 @@ jobs:
             $tag = "${{ github.event.inputs.version }}".Trim()
           } else {
             $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-            $tag = "v0.3.1-dev.$shortSha"
+            $tag = "v0.3.2-dev.$shortSha"
           }
           $assemblyVer = $tag.TrimStart("v").Split("-")[0]
           if ($assemblyVer -notmatch '^\d+\.\d+\.\d+$') {
-            $assemblyVer = "0.3.1"
+            $assemblyVer = "0.3.2"
           }
           $shouldPublish = ($env:GITHUB_REF_TYPE -eq "tag") -or ("${{ github.event.inputs.publish }}" -eq "true")
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8

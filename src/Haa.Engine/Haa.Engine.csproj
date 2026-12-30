@@ -6,7 +6,7 @@
     <IsAotCompatible>true</IsAotCompatible>
     <RootNamespace>Haa.Engine</RootNamespace>
     <AssemblyName>Haa.Engine</AssemblyName>
-    <Version>0.3.1</Version>
+    <Version>0.3.2</Version>
     <Description>HAA-engine strict lower-triangular automation core (zero external NuGet dependencies)</Description>
   </PropertyGroup>
   <ItemGroup>

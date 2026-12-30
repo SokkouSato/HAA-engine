@@ -395,6 +395,38 @@ internal static class Phase4HaaTextOcrTests
         Assert.Equal(bottomBox, textHit.Box);
         Assert.Equal(1, ctxText.UtilsOcrCallCount);
 
+        // 6. Out-of-vocabulary readings retry the open-text head before any UtilsOCR fallback.
+        var ctxOpen = new StubUtilsOcrContext("fallback-text", bottomBox)
+        {
+            CachedFrame = frame,
+            DetectedItems = [new MaaOcrItem("彩蛋", bottomBox, 0.90)]
+        };
+        using var engineOpen = new FakeMultiHeadOcrEngine(true, (_, _, mode, _) =>
+            mode == HaaTextMode.OpenText
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "確認", 0.95f, 0.90f, mode, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.OutOfVocab, 1));
+        var openHit = new HaaTextOcrRecognizer(sessions, () => engineOpen).Analyze(
+            ctxOpen,
+            new MaaRecognitionParam(15, "TwoStage.OpenText", HaaTextOcrRecognizer.HandlerName, """{"expected":"確認"}""", frame, roi));
+        Assert.True(openHit.Matched);
+        Assert.Equal(bottomBox, openHit.Box);
+        Assert.Equal(1, ctxOpen.UtilsOcrCallCount);
+
+        // 7. Single-line ROIs also resolve out-of-vocabulary strings through the open-text head
+        //    without paying for a detector pass at all.
+        var singleRoi = new MaaRect(100, 100, 400, 40);
+        var ctxOpenSingle = new StubUtilsOcrContext("fallback-text", singleRoi) { CachedFrame = frame };
+        using var engineOpenSingle = new FakeMultiHeadOcrEngine(true, (_, _, mode, _) =>
+            mode == HaaTextMode.OpenText
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "確認", 0.94f, 0.90f, mode, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.OutOfVocab, 1));
+        var singleOpenHit = new HaaTextOcrRecognizer(sessions, () => engineOpenSingle).Analyze(
+            ctxOpenSingle,
+            new MaaRecognitionParam(16, "Single.OpenText", HaaTextOcrRecognizer.HandlerName, """{"expected":"確認"}""", frame, singleRoi));
+        Assert.True(singleOpenHit.Matched);
+        Assert.Equal(singleRoi, singleOpenHit.Box);
+        Assert.Equal(0, ctxOpenSingle.UtilsOcrCallCount);
+
         return Task.CompletedTask;
     }
 
