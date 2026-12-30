@@ -57,7 +57,7 @@ public static class Program
 
     private static int RunVersion()
     {
-        Console.WriteLine("haa-engine 0.1.0");
+        Console.WriteLine($"haa-engine {EngineBuildInfo.Version}");
         return 0;
     }
 

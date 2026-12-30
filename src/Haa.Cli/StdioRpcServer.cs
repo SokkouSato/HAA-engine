@@ -142,6 +142,7 @@ public sealed class StdioRpcServer
                 "host.ping" => new JsonObject
                 {
                     ["ok"] = true,
+                    ["version"] = EngineBuildInfo.Version,
                     ["transportMode"] = _engine.TransportMode,
                     ["allowRun"] = _permissions.AllowRun,
                     ["allowConfigWrite"] = _permissions.AllowConfigWrite,

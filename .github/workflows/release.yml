@@ -1,4 +1,4 @@
-name: Release NativeAOT (win-x64)
+name: Release NativeAOT (win-x64 & linux-x64)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.1.0). Defaults to v0.1.0-dev.<shortsha>"
+        description: "Release version tag (e.g. v0.3.0). Defaults to v0.3.0-dev.<shortsha>"
         required: false
         default: ""
       publish:
@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       require_tiny_ocr:
-        description: "Require verified TinyOCR bundle (haa_text.dll + multi.bin, or legacy haa_ocr_tiny) in release zip and eager-load doctor gate"
+        description: "Require verified TinyOCR bundle (haa_text.dll + multi.bin, or legacy haa_ocr_tiny) in win-x64 release zip and eager-load doctor gate"
         required: false
         type: boolean
         default: false
@@ -25,13 +25,13 @@ permissions:
   contents: write
 
 jobs:
-  release-win-x64:
-    runs-on: windows-latest
-    timeout-minutes: 15
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      assembly_version: ${{ steps.ver.outputs.assembly_version }}
+      should_publish: ${{ steps.ver.outputs.should_publish }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Resolve release version
         id: ver
         shell: pwsh
@@ -43,17 +43,25 @@ jobs:
             $tag = "${{ github.event.inputs.version }}".Trim()
           } else {
             $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-            $tag = "v0.1.0-dev.$shortSha"
+            $tag = "v0.3.0-dev.$shortSha"
           }
           $assemblyVer = $tag.TrimStart("v").Split("-")[0]
           if ($assemblyVer -notmatch '^\d+\.\d+\.\d+$') {
-            $assemblyVer = "0.1.0"
+            $assemblyVer = "0.3.0"
           }
           $shouldPublish = ($env:GITHUB_REF_TYPE -eq "tag") -or ("${{ github.event.inputs.publish }}" -eq "true")
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "assembly_version=$assemblyVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "should_publish=$($shouldPublish.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved release tag=$tag assembly_version=$assemblyVer should_publish=$shouldPublish"
+
+  release-win-x64:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -99,9 +107,9 @@ jobs:
 
       - name: Publish NativeAOT single-file haa.exe (win-x64)
         run: |
-          dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -p:Version=${{ steps.ver.outputs.assembly_version }} -warnaserror -o release/bin
+          dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -p:Version=${{ needs.prepare.outputs.assembly_version }} -warnaserror -o release/bin
 
-      - name: Package zip archive and SHA256SUMS.txt
+      - name: Package zip archive and SHA256SUMS.txt (win-x64)
         id: package
         shell: pwsh
         env:
@@ -112,7 +120,7 @@ jobs:
           HAA_TINY_OCR_SHA256_MANIFEST_VAR: ${{ vars.HAA_TINY_OCR_SHA256_MANIFEST }}
           REQUIRE_TINY_OCR_INPUT: ${{ github.event.inputs.require_tiny_ocr }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = "${{ needs.prepare.outputs.tag }}"
           $stage = "release/stage"
           $outDir = "release/out"
           $requireTinyOcr = ($env:REQUIRE_TINY_OCR_INPUT -eq "true")
@@ -332,12 +340,12 @@ jobs:
 
           Get-Content (Join-Path $outDir "SHA256SUMS.txt")
 
-      - name: Verify NativeAOT release gates (size, <= 1500 ms startup, <= 46 MiB RSS, zero bloat, SHA256, zero-Python MAA mode, live MCP E2E)
+      - name: Verify NativeAOT release gates (win-x64)
         shell: pwsh
         env:
           HAA_MAX_AOT_SIZE_MB: ${{ vars.HAA_MAX_AOT_SIZE_MB }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = "${{ needs.prepare.outputs.tag }}"
           $zipPath = "release/out/HAA-engine-$tag-win-x64.zip"
           $verifyArgs = @(
             "tools/verify_aot_release.py",
@@ -362,7 +370,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host $json
           $metrics = $json | ConvertFrom-Json
-          "### Release ${{ steps.ver.outputs.tag }} (win-x64 NativeAOT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "### Release ${{ needs.prepare.outputs.tag }} (win-x64 NativeAOT)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- haa.exe size: $($metrics.haaExeMb) MB ($($metrics.haaExeBytes) bytes)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (--help): first=$($metrics.coldStartHelpFirstMs) ms, median=$($metrics.coldStartHelpMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- Cold-start (doctor): first=$($metrics.coldStartDoctorFirstMs) ms, median=$($metrics.coldStartDoctorMedianMs) ms (limit <= $($metrics.maxColdStartMs) ms)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
@@ -373,35 +381,151 @@ jobs:
           "- Zero-Python verified (--backend maa --agent-mode disabled, Python-free PATH): $($metrics.zeroPythonVerified) (maaBackendVerified=$($metrics.maaBackendVerified))" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "- MCP E2E smoke: ok=$($metrics.mcpSmokeOk), tools=$($metrics.mcpToolCount), protocol=$($metrics.mcpNegotiatedProtocol), standaloneMaa=$($metrics.mcpStandaloneMaaVerified)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Upload release artifacts
+      - name: Upload win-x64 release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: HAA-engine-${{ steps.ver.outputs.tag }}-win-x64
+          name: HAA-engine-${{ needs.prepare.outputs.tag }}-win-x64
           path: |
-            release/out/HAA-engine-${{ steps.ver.outputs.tag }}-win-x64.zip
+            release/out/HAA-engine-${{ needs.prepare.outputs.tag }}-win-x64.zip
             release/out/SHA256SUMS.txt
             release/out/haa.exe
           if-no-files-found: error
 
+  release-linux-x64:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install NativeAOT Linux build prerequisites, zip, and official MCP Python SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld zlib1g-dev zip
+          python3 -m pip install --upgrade mcp
+
+      - name: Publish NativeAOT single-file haa (linux-x64)
+        run: |
+          dotnet publish src/Haa.Cli/Haa.Cli.csproj -c Release -r linux-x64 -p:PublishAot=true -p:Version=${{ needs.prepare.outputs.assembly_version }} -warnaserror -o release-linux/bin
+
+      - name: Package zip archive and SHA256SUMS.txt (linux-x64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          stage="release-linux/stage"
+          outDir="release-linux/out"
+          rm -rf "$stage" "$outDir"
+          mkdir -p "$stage/skills/haa-operator" "$outDir"
+
+          cp release-linux/bin/haa "$stage/haa"
+          chmod +x "$stage/haa"
+          cp README.md "$stage/README.md"
+          cp skills/haa-operator/SKILL.md "$stage/skills/haa-operator/SKILL.md"
+
+          zipName="HAA-engine-${tag}-linux-x64.zip"
+          (cd "$stage" && zip -r "../../$outDir/$zipName" .)
+          cp release-linux/bin/haa "$outDir/haa"
+          chmod +x "$outDir/haa"
+          (cd "$outDir" && sha256sum haa "$zipName" > SHA256SUMS.txt)
+          cat "$outDir/SHA256SUMS.txt"
+
+      - name: Verify NativeAOT release gates (linux-x64)
+        shell: bash
+        env:
+          HAA_MAX_AOT_SIZE_MB: ${{ vars.HAA_MAX_AOT_SIZE_MB }}
+        run: |
+          tag="${{ needs.prepare.outputs.tag }}"
+          zipPath="release-linux/out/HAA-engine-${tag}-linux-x64.zip"
+          json_out=$(python3 tools/verify_aot_release.py \
+            --haa-exe release-linux/out/haa \
+            --zip "$zipPath" \
+            --sha256sums release-linux/out/SHA256SUMS.txt \
+            --max-cold-start-ms 1500.0 \
+            --max-rss-mb 46.0 \
+            --require-zip-entry README.md \
+            --require-zip-entry skills/haa-operator/SKILL.md)
+          echo "$json_out"
+          python3 - "$json_out" "$tag" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          m, tag = json.loads(sys.argv[1]), sys.argv[2]
+          print(f"### Release {tag} (linux-x64 NativeAOT)")
+          print(f"- haa ({m['binaryFormat']}) size: {m['haaExeMb']} MiB ({m['haaExeBytes']} bytes)")
+          print(f"- Cold-start (--help): first={m['coldStartHelpFirstMs']} ms, median={m['coldStartHelpMedianMs']} ms (limit <= {m['maxColdStartMs']} ms)")
+          print(f"- Cold-start (doctor): first={m['coldStartDoctorFirstMs']} ms, median={m['coldStartDoctorMedianMs']} ms (limit <= {m['maxColdStartMs']} ms)")
+          print(f"- Peak RSS: {m['peakRssMb']} MiB (eager doctor: {m['rssEagerDoctorPeakMb']} MiB, limit <= {m['maxRssMb']} MiB, within budget: {m['rssWithinBudget']})")
+          print(f"- Eager-loaded assets verified: {m['eagerLoadVerified']}")
+          print(f"- Zero Python/OpenBLAS bloat check: {m['bloatCheckPassed']}")
+          print(f"- SHA256 verified: {m['sha256Verified']}, Zip verified: {m['zipVerified']}")
+          print(f"- Zero-Python verified (--backend maa --agent-mode disabled): {m['zeroPythonVerified']} (maaBackendVerified={m['maaBackendVerified']})")
+          print(f"- MCP E2E smoke: ok={m['mcpSmokeOk']}, tools={m['mcpToolCount']}, protocol={m['mcpNegotiatedProtocol']}, standaloneMaa={m['mcpStandaloneMaaVerified']}")
+          PY
+
+      - name: Upload linux-x64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HAA-engine-${{ needs.prepare.outputs.tag }}-linux-x64
+          path: |
+            release-linux/out/HAA-engine-${{ needs.prepare.outputs.tag }}-linux-x64.zip
+            release-linux/out/SHA256SUMS.txt
+            release-linux/out/haa
+          if-no-files-found: error
+
+  publish-release:
+    needs: [prepare, release-win-x64, release-linux-x64]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download win-x64 release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: HAA-engine-${{ needs.prepare.outputs.tag }}-win-x64
+          path: dist-release/win-x64
+
+      - name: Download linux-x64 release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: HAA-engine-${{ needs.prepare.outputs.tag }}-linux-x64
+          path: dist-release/linux-x64
+
       - name: Publish GitHub Release
-        if: steps.ver.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
+        shell: bash
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $zipPath = "release/out/HAA-engine-$tag-win-x64.zip"
-          $sumsPath = "release/out/SHA256SUMS.txt"
-          $exists = $false
-          try {
-            gh release view $tag *> $null
-            if ($LASTEXITCODE -eq 0) { $exists = $true }
-          } catch { }
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          winZip="HAA-engine-${tag}-win-x64.zip"
+          linuxZip="HAA-engine-${tag}-linux-x64.zip"
 
-          if ($exists) {
-            gh release upload $tag $zipPath $sumsPath --clobber
-          } else {
-            gh release create $tag $zipPath $sumsPath `
-              --title "HAA-engine $tag" `
-              --notes "NativeAOT single-file win-x64 release of HAA-engine ($tag). Verified by FR-DP matrix gate, C# unit tests, size gate, SHA256SUMS, cold-start check, and official MCP Python SDK E2E smoke."
-          }
+          mkdir -p dist-release/publish
+          cp "dist-release/win-x64/$winZip" "dist-release/publish/$winZip"
+          cp "dist-release/linux-x64/$linuxZip" "dist-release/publish/$linuxZip"
+          (cd dist-release/publish && sha256sum "$winZip" "$linuxZip" > SHA256SUMS.txt)
+          cat dist-release/publish/SHA256SUMS.txt
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "dist-release/publish/$winZip" \
+              "dist-release/publish/$linuxZip" \
+              "dist-release/publish/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$tag" \
+              "dist-release/publish/$winZip" \
+              "dist-release/publish/$linuxZip" \
+              "dist-release/publish/SHA256SUMS.txt" \
+              --title "HAA-engine $tag" \
+              --generate-notes
+          fi

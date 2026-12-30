@@ -16,6 +16,7 @@ var tests = new List<(string Name, Action Body)>
     ("Potions_ProportionalFirstThenMiniTopUp_AndNeverPremiumStones", Potions_ProportionalFirstThenMiniTopUp_AndNeverPremiumStones),
     ("MaterialGaps_IntegratedWithInventorySnapshotV1", MaterialGaps_IntegratedWithInventorySnapshotV1),
     ("SuggestedDraft_DeterministicAndNativeAotJsonRoundTrip", SuggestedDraft_DeterministicAndNativeAotJsonRoundTrip),
+    ("P2_5_SuggestedDraft_PopulatesPerStageMaxRunsAndMaxSpentAp", P2_5_SuggestedDraft_PopulatesPerStageMaxRunsAndMaxSpentAp),
 };
 
 var passed = 0;
@@ -493,6 +494,33 @@ static void SuggestedDraft_DeterministicAndNativeAotJsonRoundTrip()
     AssertEqual("AP_combat", roundTripped.SuggestedDraft.Tasks[0].TaskEntry);
     AssertEqual("EventHigh", roundTripped.SuggestedDraft.Tasks[0].Options!["choose_stage_AP"].Value);
     AssertFalse(roundTripped.SuggestedDraft.Budget!.AllowPremium);
+}
+
+static void P2_5_SuggestedDraft_PopulatesPerStageMaxRunsAndMaxSpentAp()
+{
+    var now = new DateTimeOffset(2026, 5, 1, 12, 0, 0, TimeSpan.Zero);
+    var planner = new ApPlannerService();
+    var plan = planner.Plan(new ApPlanRequest(
+        CurrentAp: 90,
+        MaxAp: 120,
+        ObservedAtUtc: now,
+        NowUtc: now,
+        Stages:
+        [
+            new ApStageOption("s40", "Stage 40", ApCost: 40, Utility: 45.0, TaskEntry: "Combat.Entry",
+                TaskOptions: new Dictionary<string, OptionValue>(StringComparer.Ordinal) { ["choose_stage_AP"] = new OptionValue { Value = "S40" } }),
+            new ApStageOption("s25", "Stage 25", ApCost: 25, Utility: 26.0, TaskEntry: "Combat.Entry",
+                TaskOptions: new Dictionary<string, OptionValue>(StringComparer.Ordinal) { ["choose_stage_AP"] = new OptionValue { Value = "S25" } })
+        ]));
+
+    // Optimal split for 90 AP is 40x1 + 25x2 (utility 97.0, 90 AP spent).
+    AssertEqual(90, plan.TotalSpentAp);
+    AssertNotNull(plan.SuggestedDraft);
+    AssertEqual(2, plan.SuggestedDraft!.Tasks.Count);
+    AssertEqual(1, plan.SuggestedDraft.Tasks[0].MaxRuns);
+    AssertEqual(40, plan.SuggestedDraft.Tasks[0].MaxSpentAp);
+    AssertEqual(2, plan.SuggestedDraft.Tasks[1].MaxRuns);
+    AssertEqual(50, plan.SuggestedDraft.Tasks[1].MaxSpentAp);
 }
 
 static void AssertTrue(bool condition, string? message = null)

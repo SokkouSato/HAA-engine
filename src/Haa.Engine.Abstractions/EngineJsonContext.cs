@@ -12,6 +12,7 @@ namespace Haa.Engine.Abstractions;
 [JsonSerializable(typeof(OptionValue))]
 [JsonSerializable(typeof(CatalogDescribeResult))]
 [JsonSerializable(typeof(RunDraft))]
+[JsonSerializable(typeof(TaskDraft))]
 [JsonSerializable(typeof(RunPreviewResult))]
 [JsonSerializable(typeof(CompiledCommitment))]
 [JsonSerializable(typeof(RunSubmitRequest))]

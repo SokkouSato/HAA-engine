@@ -248,7 +248,7 @@ public sealed class McpServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "haa-engine",
-                ["version"] = "0.1.0"
+                ["version"] = EngineBuildInfo.Version
             },
             ["instructions"] = "HAA-engine strict lower-triangular automation server. All run execution requires preview commitment digest before submit."
         };

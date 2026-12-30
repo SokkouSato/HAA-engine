@@ -6,7 +6,7 @@
     <IsAotCompatible>true</IsAotCompatible>
     <RootNamespace>Haa.Engine.Abstractions</RootNamespace>
     <AssemblyName>Haa.Engine.Abstractions</AssemblyName>
-    <Version>0.1.0</Version>
+    <Version>0.3.0</Version>
     <Description>HAA-engine pure DTOs, schemas, and core interfaces (zero dependencies)</Description>
   </PropertyGroup>
 </Project>

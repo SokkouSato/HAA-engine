@@ -25,7 +25,9 @@ public sealed record SanitizedExecutionPolicy(
 
 public sealed record TaskDraft(
     string TaskEntry,
-    IReadOnlyDictionary<string, OptionValue>? Options = null);
+    IReadOnlyDictionary<string, OptionValue>? Options = null,
+    int? MaxRuns = null,
+    int? MaxSpentAp = null);
 
 public sealed record RunDraft(
     IReadOnlyList<TaskDraft> Tasks,

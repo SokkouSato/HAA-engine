@@ -50,6 +50,7 @@ public static class CarbonAuditHardeningTests
         runner.AddAsync("CarbonAudit P1-5: AdbDeviceProvider fails closed with AUTH_SCREEN_BLOCKED when focused window is empty", TestAdbFailClosedOnEmptyFocusAsync);
         runner.AddAsync("CarbonAudit P2-1: StdioRpcServer enforces PermissionPolicy forbidden keys across run.preview and plan.ap", TestStdioRpcForbiddenKeyEnforcementAsync);
         runner.Add("CarbonAudit P1-3: NativeMaaSessionAdapter defers pin release on re-registration and destroys tasker before controller", TestMaaLifetimeAndControllerTeardown);
+        runner.Add("CarbonAudit P2-5: TaskDraft per-task MaxRuns/MaxSpentAp compiles strict per-stage limits and MaaBudgetPayload preserves tighter caps", TestPerTaskBudgetCompilationAndClamp);
     }
 
     private static void TestCatalogOverrideHardeningAndDefaultCases()
@@ -449,5 +450,78 @@ public static class CarbonAuditHardeningTests
 
         ctrlAdapter.DestroyController();
         Assert.Equal("TaskerPostStop|TaskerRemoveSink|TaskerDestroy|ControllerDestroy", string.Join("|", ctrlTrace));
+    }
+
+    private static void TestPerTaskBudgetCompilationAndClamp()
+    {
+        using var ws = new TempWorkspace("haa_ca_p25");
+        var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+        var service = new RunPreviewService(new CatalogLoader(), assets, rootDirectory: ws.Root);
+
+        var draft = new RunDraft(
+            Tasks:
+            [
+                new TaskDraft(
+                    "Combat.Entry",
+                    new Dictionary<string, OptionValue>(StringComparer.Ordinal)
+                    {
+                        ["choose_stage_AP"] = new() { Value = "stage.coin.n3" }
+                    },
+                    MaxRuns: 1,
+                    MaxSpentAp: 40),
+                new TaskDraft(
+                    "Combat.Entry",
+                    new Dictionary<string, OptionValue>(StringComparer.Ordinal)
+                    {
+                        ["choose_stage_AP"] = new() { Value = "stage.exp.n3" }
+                    },
+                    MaxRuns: 2,
+                    MaxSpentAp: 50)
+            ],
+            Budget: new RunBudget(MaxSpentAp: 90, MaxRuns: 3, AllowPremium: false),
+            LanguageCode: "zh_cn");
+
+        var preview = service.Preview(draft);
+        Assert.True(preview.Ok, $"Expected preview ok, got errors: {string.Join("; ", preview.Errors.Select(e => e.Message))}");
+        Assert.True(preview.Commitment is not null, "Expected compiled commitment.");
+        Assert.Equal(2, preview.Commitment!.Tasks.Count);
+
+        var t0 = JsonNode.Parse(preview.Commitment.Tasks[0].PipelineOverrideJson)!.AsObject();
+        var t1 = JsonNode.Parse(preview.Commitment.Tasks[1].PipelineOverrideJson)!.AsObject();
+
+        Assert.Equal(1, t0["Global.AutoCombat.Count"]!["action"]!["param"]!["custom_action_param"]!.GetValue<int>());
+        Assert.Equal("challenge_count", t0["Global.AutoCombat.PreDrink"]!["action"]!["param"]!["custom_action_param"]!["challenge_goal_mode"]!.GetValue<string>());
+        Assert.Equal(1, t0["Global.AutoCombat.PreDrink"]!["action"]!["param"]!["custom_action_param"]!["challenge_goal_value"]!.GetValue<int>());
+        Assert.Equal(1, t0["Global.AutoCombat.Budget"]!["action"]!["param"]!["custom_action_param"]!["max_runs"]!.GetValue<int>());
+        Assert.Equal(40, t0["Global.AutoCombat.Budget"]!["action"]!["param"]!["custom_action_param"]!["max_spent_ap"]!.GetValue<int>());
+
+        Assert.Equal(2, t1["Global.AutoCombat.Count"]!["action"]!["param"]!["custom_action_param"]!.GetValue<int>());
+        Assert.Equal(2, t1["Global.AutoCombat.Budget"]!["action"]!["param"]!["custom_action_param"]!["max_runs"]!.GetValue<int>());
+        Assert.Equal(50, t1["Global.AutoCombat.Budget"]!["action"]!["param"]!["custom_action_param"]!["max_spent_ap"]!.GetValue<int>());
+
+        // Ensure MaaBudgetPayloadBuilder keeps narrower per-task limits when combined with global RunBudget.
+        var maaEnsured = MaaBudgetPayloadBuilder.EnsurePipelineBudgetOverride(
+            preview.Commitment.Tasks[0].PipelineOverrideJson,
+            preview.Commitment.Budget);
+        var maaObj = JsonNode.Parse(maaEnsured)!.AsObject();
+        Assert.Equal(1, maaObj["Global.AutoCombat.Budget"]!["action"]!["param"]!["custom_action_param"]!["max_runs"]!.GetValue<int>());
+        Assert.Equal(40, maaObj["Global.AutoCombat.Budget"]!["action"]!["param"]!["custom_action_param"]!["max_spent_ap"]!.GetValue<int>());
+
+        // Reject invalid task maxRuns <= 0 cleanly.
+        var badDraft = new RunDraft(
+            Tasks:
+            [
+                new TaskDraft(
+                    "Combat.Entry",
+                    new Dictionary<string, OptionValue>(StringComparer.Ordinal)
+                    {
+                        ["choose_stage_AP"] = new() { Value = "stage.coin.n3" }
+                    },
+                    MaxRuns: 0,
+                    MaxSpentAp: 25)
+            ]);
+        var badPreview = service.Preview(badDraft);
+        Assert.True(!badPreview.Ok, "Expected bad preview to fail.");
+        Assert.True(badPreview.Errors.Any(e => e.Code == "INVALID_TASK_BUDGET" && e.FieldName == "maxRuns"), "Expected INVALID_TASK_BUDGET for maxRuns.");
     }
 }

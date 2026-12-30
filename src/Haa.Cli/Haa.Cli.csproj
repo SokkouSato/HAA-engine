@@ -28,7 +28,7 @@
     <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
     <RootNamespace>Haa.Cli</RootNamespace>
     <AssemblyName>haa</AssemblyName>
-    <Version>0.1.0</Version>
+    <Version>0.3.0</Version>
     <Description>HAA-engine CLI and stdio MCP server</Description>
   </PropertyGroup>
   <PropertyGroup Condition="'$(PublishAot)' == 'true'">
@@ -67,6 +67,20 @@
     <ProjectReference Include="..\Haa.Engine.NativeAgent\Haa.Engine.NativeAgent.csproj" />
     <ProjectReference Include="..\Haa.Engine.Planner\Haa.Engine.Planner.csproj" />
   </ItemGroup>
+  <Target Name="GenerateEngineBuildInfo" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_EngineBuildInfoPath>$(IntermediateOutputPath)EngineBuildInfo.g.cs</_EngineBuildInfoPath>
+    </PropertyGroup>
+    <ItemGroup>
+      <_EngineBuildInfoLines Include="namespace Haa.Cli%3B" />
+      <_EngineBuildInfoLines Include="internal static class EngineBuildInfo" />
+      <_EngineBuildInfoLines Include="{" />
+      <_EngineBuildInfoLines Include="    public const string Version = &quot;$(Version)&quot;%3B" />
+      <_EngineBuildInfoLines Include="}" />
+      <Compile Include="$(_EngineBuildInfoPath)" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_EngineBuildInfoPath)" Lines="@(_EngineBuildInfoLines)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
   <Target Name="StripLinuxSymtab" AfterTargets="Publish" Condition="'$(PublishAot)' == 'true' and $(RuntimeIdentifier.StartsWith('linux-'))">
     <Exec Command="strip --strip-all &quot;$(PublishDir)$(TargetName)&quot;" />
   </Target>

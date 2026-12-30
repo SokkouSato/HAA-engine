@@ -306,9 +306,13 @@ public sealed class ApPlannerService
                 continue;
             }
 
+            var taskRuns = Math.Max(1, run.Count);
+            var taskAp = checked(taskRuns * run.ApCost);
             taskDrafts.Add(new TaskDraft(
                 TaskEntry: stage.TaskEntry,
-                Options: CloneOptionsDeterministic(stage.TaskOptions)));
+                Options: CloneOptionsDeterministic(stage.TaskOptions),
+                MaxRuns: taskRuns,
+                MaxSpentAp: taskAp));
         }
 
         if (taskDrafts.Count == 0)

@@ -93,13 +93,16 @@ public sealed class RunPreviewService
         var compiledTasks = new List<CompiledTaskCommitment>();
         foreach (var taskDraft in draft.Tasks)
         {
+            ValidateTaskDraftBudget(taskDraft, errors);
             var compiled = StrictOptionCompiler.CompileTask(doc, taskDraft);
             errors.AddRange(compiled.Errors);
             warnings.AddRange(compiled.Warnings);
 
             if (compiled.Ok && compiled.Task is not null)
             {
-                InjectBudgetOverride(compiled.PipelineOverride, budget);
+                var effectiveTaskBudget = ResolveEffectiveTaskBudget(budget, taskDraft);
+                ApplyTaskBudgetOverrides(taskDraft, effectiveTaskBudget, compiled.PipelineOverride);
+                InjectBudgetOverride(compiled.PipelineOverride, effectiveTaskBudget);
                 var canonicalOverride = StrictOptionCompiler.ToCanonicalJson(compiled.PipelineOverride);
 
                 compiledTasks.Add(new CompiledTaskCommitment(
@@ -423,6 +426,117 @@ public sealed class RunPreviewService
             CloseController: requested?.CloseController ?? false,
             ScriptsStripped: true,
             StrippedFields: stripped);
+    }
+
+    private static void ValidateTaskDraftBudget(TaskDraft taskDraft, List<CompileIssue> errors)
+    {
+        if (taskDraft.MaxRuns is <= 0)
+        {
+            errors.Add(new CompileIssue(
+                Code: "INVALID_TASK_BUDGET",
+                Severity: CompileIssueSeverity.Error,
+                TaskEntry: taskDraft.TaskEntry,
+                OptionName: null,
+                FieldName: "maxRuns",
+                Message: $"Task '{taskDraft.TaskEntry}' maxRuns ({taskDraft.MaxRuns}) must be >= 1."));
+        }
+
+        if (taskDraft.MaxSpentAp is < 0)
+        {
+            errors.Add(new CompileIssue(
+                Code: "INVALID_TASK_BUDGET",
+                Severity: CompileIssueSeverity.Error,
+                TaskEntry: taskDraft.TaskEntry,
+                OptionName: null,
+                FieldName: "maxSpentAp",
+                Message: $"Task '{taskDraft.TaskEntry}' maxSpentAp ({taskDraft.MaxSpentAp}) must be >= 0."));
+        }
+    }
+
+    private static RunBudget ResolveEffectiveTaskBudget(RunBudget globalBudget, TaskDraft taskDraft)
+        => globalBudget with
+        {
+            MaxRuns = MinNullable(globalBudget.MaxRuns, taskDraft.MaxRuns),
+            MaxSpentAp = MinNullable(globalBudget.MaxSpentAp, taskDraft.MaxSpentAp)
+        };
+
+    private static int? MinNullable(int? left, int? right)
+        => (left, right) switch
+        {
+            (int a, int b) => Math.Min(a, b),
+            (int a, null) => a,
+            (null, int b) => b,
+            (null, null) => null
+        };
+
+    private static void ApplyTaskBudgetOverrides(
+        TaskDraft taskDraft,
+        RunBudget effectiveBudget,
+        JsonObject pipelineOverride)
+    {
+        if (!taskDraft.MaxRuns.HasValue && !taskDraft.MaxSpentAp.HasValue)
+            return;
+
+        if (taskDraft.Options is not null &&
+            (taskDraft.Options.ContainsKey("challenge_goal") || taskDraft.Options.ContainsKey("挑战次数")))
+        {
+            return;
+        }
+
+        if (taskDraft.MaxRuns.HasValue && effectiveBudget.MaxRuns.HasValue)
+        {
+            var runLimit = effectiveBudget.MaxRuns.Value;
+            SetCustomActionParam(pipelineOverride, "Global.AutoCombat.Count", JsonValue.Create(runLimit));
+            SetCustomActionParam(
+                pipelineOverride,
+                "Global.AutoCombat.PreDrink",
+                new JsonObject
+                {
+                    ["challenge_goal_mode"] = "challenge_count",
+                    ["challenge_goal_value"] = runLimit
+                });
+            SetCustomActionParam(
+                pipelineOverride,
+                "Global.AutoCombat.Drink1",
+                new JsonObject
+                {
+                    ["challenge_goal_mode"] = "challenge_count",
+                    ["challenge_goal_value"] = runLimit
+                });
+        }
+        else if (taskDraft.MaxSpentAp.HasValue && effectiveBudget.MaxSpentAp.HasValue)
+        {
+            var apLimit = effectiveBudget.MaxSpentAp.Value;
+            SetCustomActionParam(
+                pipelineOverride,
+                "Global.AutoCombat.PreDrink",
+                new JsonObject
+                {
+                    ["challenge_goal_mode"] = "consume_ap",
+                    ["challenge_goal_value"] = apLimit,
+                    ["target_ap"] = apLimit
+                });
+            SetCustomActionParam(
+                pipelineOverride,
+                "Global.AutoCombat.Drink1",
+                new JsonObject
+                {
+                    ["challenge_goal_mode"] = "consume_ap",
+                    ["challenge_goal_value"] = apLimit,
+                    ["target_ap"] = apLimit
+                });
+        }
+    }
+
+    private static void SetCustomActionParam(JsonObject pipelineOverride, string nodeName, JsonNode paramValue)
+    {
+        if (pipelineOverride[nodeName] is not JsonObject nodeObj)
+            return;
+        var actionObj = nodeObj["action"] as JsonObject ?? new JsonObject();
+        nodeObj["action"] = actionObj;
+        var paramObj = actionObj["param"] as JsonObject ?? new JsonObject();
+        actionObj["param"] = paramObj;
+        paramObj["custom_action_param"] = paramValue;
     }
 
     private static void InjectBudgetOverride(JsonObject pipelineOverride, RunBudget budget)

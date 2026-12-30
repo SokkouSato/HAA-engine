@@ -101,6 +101,27 @@ public static class MaaBudgetPayloadBuilder
             root = JsonNode.Parse(pipelineOverrideJson) as JsonObject ?? new JsonObject();
         }
 
+        var effectiveMaxRuns = budget.MaxRuns;
+        var effectiveMaxSpentAp = budget.MaxSpentAp;
+        if (root["Global.AutoCombat.Budget"] is JsonObject existingBudgetNode &&
+            existingBudgetNode["action"] is JsonObject existingAction &&
+            existingAction["param"] is JsonObject existingParam &&
+            existingParam["custom_action_param"] is JsonObject existingCap)
+        {
+            if (TryReadInt(existingCap["max_runs"], out var taskMaxRuns) && taskMaxRuns > 0)
+            {
+                effectiveMaxRuns = effectiveMaxRuns.HasValue
+                    ? Math.Min(effectiveMaxRuns.Value, taskMaxRuns)
+                    : taskMaxRuns;
+            }
+            if (TryReadInt(existingCap["max_spent_ap"], out var taskMaxSpentAp) && taskMaxSpentAp >= 0)
+            {
+                effectiveMaxSpentAp = effectiveMaxSpentAp.HasValue
+                    ? Math.Min(effectiveMaxSpentAp.Value, taskMaxSpentAp)
+                    : taskMaxSpentAp;
+            }
+        }
+
         var budgetNode = new JsonObject
         {
             ["schema"] = SchemaName,
@@ -109,10 +130,10 @@ public static class MaaBudgetPayloadBuilder
             ["max_half_potions"] = budget.MaxHalfPotions,
             ["max_full_potions"] = budget.MaxFullPotions
         };
-        if (budget.MaxSpentAp.HasValue)
-            budgetNode["max_spent_ap"] = budget.MaxSpentAp.Value;
-        if (budget.MaxRuns.HasValue)
-            budgetNode["max_runs"] = budget.MaxRuns.Value;
+        if (effectiveMaxSpentAp.HasValue)
+            budgetNode["max_spent_ap"] = effectiveMaxSpentAp.Value;
+        if (effectiveMaxRuns.HasValue)
+            budgetNode["max_runs"] = effectiveMaxRuns.Value;
 
         var patch = new JsonObject
         {
@@ -130,6 +151,14 @@ public static class MaaBudgetPayloadBuilder
 
         StrictOptionCompiler.DeepMerge(root, patch);
         return StrictOptionCompiler.ToCanonicalJson(root);
+    }
+
+    private static bool TryReadInt(JsonNode? node, out int value)
+    {
+        if (node is JsonValue jv && jv.TryGetValue<int>(out value))
+            return true;
+        value = 0;
+        return false;
     }
 
     private static string SanitizeFileToken(string raw)
