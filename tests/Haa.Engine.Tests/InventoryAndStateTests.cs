@@ -511,31 +511,31 @@ public static class InventoryAndStateTests
             {
                 Task.Run(() =>
                 {
-                    var s = new AtomicStateStore(ws.Root);
+                    var s = new AtomicStateStore(ws.Root, TimeSpan.FromSeconds(15));
                     for (var i = 1; i <= iterations; i++)
                         Assert.True(s.UpdateResources(new HomepageResourceUpdate(Stone: i), now.AddSeconds(i)));
                 }),
                 Task.Run(() =>
                 {
-                    var s = new AtomicStateStore(ws.Root);
+                    var s = new AtomicStateStore(ws.Root, TimeSpan.FromSeconds(15));
                     for (var i = 1; i <= iterations; i++)
                         Assert.True(s.UpdateResources(new HomepageResourceUpdate(Rf: 100 + i), now.AddSeconds(i)));
                 }),
                 Task.Run(() =>
                 {
-                    var s = new AtomicStateStore(ws.Root);
+                    var s = new AtomicStateStore(ws.Root, TimeSpan.FromSeconds(15));
                     for (var i = 1; i <= iterations; i++)
                         Assert.True(s.UpdateResources(new HomepageResourceUpdate(Coin: 1000 + i), now.AddSeconds(i)));
                 }),
                 Task.Run(() =>
                 {
-                    var s = new AtomicStateStore(ws.Root);
+                    var s = new AtomicStateStore(ws.Root, TimeSpan.FromSeconds(15));
                     for (var i = 1; i <= iterations; i++)
                         Assert.True(s.UpdateResources(new HomepageResourceUpdate(ApValue: 50 + i, ApUpperLimit: 120), now.AddSeconds(i)));
                 }),
                 Task.Run(() =>
                 {
-                    var s = new AtomicStateStore(ws.Root);
+                    var s = new AtomicStateStore(ws.Root, TimeSpan.FromSeconds(15));
                     for (var i = 1; i <= iterations; i++)
                         Assert.True(s.UpdateResources(new HomepageResourceUpdate(DpValue: (i % 5) + 1), now.AddSeconds(i)));
                 })
