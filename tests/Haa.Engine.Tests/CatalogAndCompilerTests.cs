@@ -131,6 +131,11 @@ public static class CatalogAndCompilerTests
                   "action": { "param": { "custom_action_param": "{challenge_goal_value}" } }
                 }
               }
+            },
+            "orphan_option": {
+              "type": "input",
+              "label": "Orphan",
+              "inputs": []
             }
           }
         }
@@ -287,6 +292,53 @@ public static class CatalogAndCompilerTests
             Assert.Equal("Combat.Entry", byStableId.Task!.Entry);
             Assert.Equal("DailyRes.Coin.Entry", byStableId.PipelineOverride["Combat.Select"]!["next"]!.GetValue<string>());
             Assert.Equal(3, byStableId.PipelineOverride["Global.AutoCombat.Count"]!["action"]!["param"]!["custom_action_param"]!.GetValue<int>());
+        });
+
+        runner.Add("StrictCompiler: stale option values from inactive branches are warnings, not errors", () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CreateSyntheticAssets(ws.Root);
+            var loader = new CatalogLoader();
+            var doc = loader.Load(assets, "en_us");
+
+            // choose_stage_AP selects case A; challenge_goal selects case B
+            // (challenge_count), but the draft still carries a stale top-level
+            // value for challenge_goal_ap_value, which lives under case A
+            // (consume_ap). It must degrade to INACTIVE_BRANCH_OPTION warning.
+            var stale = StrictOptionCompiler.CompileTask(doc, new TaskDraft(
+                "Combat.Entry",
+                new Dictionary<string, OptionValue>
+                {
+                    ["choose_stage_AP"] = new() { Value = "stage.coin.n3" },
+                    ["challenge_goal"] = new() { Value = "challenge_count" },
+                    ["challenge_goal_ap_value"] = new()
+                    {
+                        Inputs = new Dictionary<string, string> { ["challenge_goal_value"] = "50" }
+                    }
+                }));
+
+            Assert.True(stale.Ok, $"Expected Ok for inactive-branch stale value, got errors: {string.Join("; ", stale.Errors.Select(e => e.Message))}");
+            Assert.True(stale.Errors.Count == 0, $"Expected no errors, got: {string.Join("; ", stale.Errors.Select(e => e.Message))}");
+            Assert.True(stale.Warnings.Any(w => w.Code == "INACTIVE_BRANCH_OPTION" && w.OptionName == "challenge_goal_ap_value"),
+                "Expected INACTIVE_BRANCH_OPTION warning for challenge_goal_ap_value.");
+
+            // An option key that exists in the catalog but is NOT declared in
+            // this task's option tree stays a hard UNCONSUMED_OPTION_KEY error.
+            var misplaced = StrictOptionCompiler.CompileTask(doc, new TaskDraft(
+                "Combat.Entry",
+                new Dictionary<string, OptionValue>
+                {
+                    ["choose_stage_AP"] = new() { Value = "stage.coin.n3" },
+                    ["challenge_goal"] = new() { Value = "consume_ap" },
+                    ["orphan_option"] = new()
+                    {
+                        Inputs = new Dictionary<string, string>()
+                    }
+                }));
+
+            Assert.False(misplaced.Ok, "Option outside the task option tree MUST stay an error.");
+            Assert.True(misplaced.Errors.Any(e => e.Code == "UNCONSUMED_OPTION_KEY" && e.OptionName == "orphan_option"),
+                "Expected UNCONSUMED_OPTION_KEY for orphan_option.");
         });
 
         runner.Add("PreviewService: deterministic SHA-256 digest, whitelist policy stripping, and premium spend rejection", () =>

@@ -123,13 +123,26 @@ public static class StrictOptionCompiler
 
             if (document.Options.ContainsKey(key))
             {
-                errors.Add(new CompileIssue(
-                    Code: "UNCONSUMED_OPTION_KEY",
-                    Severity: CompileIssueSeverity.Error,
-                    TaskEntry: task.Entry,
-                    OptionName: key,
-                    FieldName: null,
-                    Message: $"Option '{key}' is not reachable in the active option branch for task '{task.Entry}'."));
+                if (IsOptionDeclaredInTaskTree(document, task, key))
+                {
+                    warnings.Add(new CompileIssue(
+                        Code: "INACTIVE_BRANCH_OPTION",
+                        Severity: CompileIssueSeverity.Warning,
+                        TaskEntry: task.Entry,
+                        OptionName: key,
+                        FieldName: null,
+                        Message: $"Option '{key}' is declared in the task's option tree but not reachable in the active option branch for task '{task.Entry}'; stale value is ignored."));
+                }
+                else
+                {
+                    errors.Add(new CompileIssue(
+                        Code: "UNCONSUMED_OPTION_KEY",
+                        Severity: CompileIssueSeverity.Error,
+                        TaskEntry: task.Entry,
+                        OptionName: key,
+                        FieldName: null,
+                        Message: $"Option '{key}' is not reachable in the active option branch for task '{task.Entry}'."));
+                }
             }
             else
             {
@@ -148,6 +161,32 @@ public static class StrictOptionCompiler
         }
 
         return new StrictCompileResult(errors.Count == 0, task, merged, resolved, errors, warnings);
+    }
+
+    private static bool IsOptionDeclaredInTaskTree(CatalogDocument document, CatalogTaskSpec task, string key)
+    {
+        // Walk the FULL option tree of the task (all cases, regardless of the
+        // currently selected branch) to decide whether a key belongs to this
+        // task at all. Stale values from inactive branches are tolerated as
+        // warnings; only keys outside the tree remain hard errors.
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>(task.Options);
+        while (queue.Count > 0)
+        {
+            var name = queue.Dequeue();
+            if (!visited.Add(name))
+                continue;
+            if (string.Equals(name, key, StringComparison.Ordinal))
+                return true;
+            if (!document.Options.TryGetValue(name, out var opt))
+                continue;
+            foreach (var c in opt.Cases)
+            {
+                foreach (var child in c.ChildOptions)
+                    queue.Enqueue(child);
+            }
+        }
+        return false;
     }
 
     private static void CompileCapabilityOptions(
