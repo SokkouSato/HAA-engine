@@ -81,7 +81,7 @@ public sealed class CliEngineClient : IAsyncDisposable
             var nativeRegistry = NativeAgentCatalog.Default.CreateRegistry(
                 fullRoot,
                 normalizedNativeMode,
-                new NativeAgentOptions(SessionStore: sessionStore, AssetsDirectory: effectiveAssets));
+                new NativeAgentOptions(SessionStore: sessionStore, AssetsDirectory: effectiveAssets, Log: CreateNativeHandlerLog(fullRoot)));
             var nativeDiagChecks = NativeAgentCatalog.Default.BuildDiagnosticChecks(
                 nativeRegistry,
                 normalizedNativeMode,
@@ -168,7 +168,56 @@ public sealed class CliEngineClient : IAsyncDisposable
                 checks.AddRange(dryRunNativeDiagChecks);
                 return checks;
             },
-            enableExecutionHost: enableExecutionHost);
+                enableExecutionHost: enableExecutionHost);
+    }
+
+    /// <summary>
+    /// Routes native handler log lines to stderr and an append-only file under the workspace
+    /// data directory. Previously the CLI runtime passed no Log callback, so every handler
+    /// narration (support selection, formation, etc.) was silently dropped in RPC-stdio runs.
+    /// </summary>
+    private static Action<string> CreateNativeHandlerLog(string rootDirectory)
+    {
+        string? logPath = null;
+        try
+        {
+            var dir = Path.Combine(rootDirectory, "data");
+            Directory.CreateDirectory(dir);
+            logPath = Path.Combine(dir, "engine.log");
+        }
+        catch
+        {
+            logPath = null;
+        }
+        var path = logPath;
+        return line =>
+        {
+            try
+            {
+                Console.Error.WriteLine(line);
+            }
+            catch
+            {
+                // Stderr may be closed; the file channel below still applies.
+            }
+            if (path is null)
+            {
+                return;
+            }
+            try
+            {
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > 5_000_000)
+                {
+                    File.WriteAllText(path, string.Empty);
+                }
+                File.AppendAllText(path, $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff}| {line}{Environment.NewLine}");
+            }
+            catch
+            {
+                // Never let logging failures affect execution.
+            }
+        };
     }
 
     public static string NormalizeBackendMode(string? raw)

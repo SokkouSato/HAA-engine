@@ -598,7 +598,10 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 return false;
 
             if (!ClickSupportTab(context, metadata, tab))
+            {
+                _log?.Invoke($"[SelectSupport] legacy tab click failed: {tab}");
                 continue;
+            }
             activeTab = tab;
 
             // Scrollbar persists across tab switches: zigzag up if at bottom, down if at top
@@ -1027,6 +1030,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                         break;
 
                     (cards, fp) = ScanLivePageCards(context, frame, useSeed, false, string.IsNullOrEmpty(arName) ? null : arName, tab, p * 3, tabCandidates.Count);
+                    _log?.Invoke($"[SelectSupport] legacy scan tab={tab} page={p} cards={cards.Count} fingerprint={fp.Count}");
                     if (!IfBottom(lastFp, fp))
                     {
                         if (p > 0) finalScrollDepth = Math.Max(0, finalScrollDepth - 1);
@@ -1069,11 +1073,15 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 }
             }
 
+            _log?.Invoke($"[SelectSupport] legacy tab done: tab={tab} candidates={tabCandidates.Count} pagesScanned={pagesScanned}");
             if (tabCandidates.Count > 0)
             {
                 winner = ChooseBestLegacy(tabCandidates, keywords, !string.IsNullOrEmpty(arName), selectMode, preferredElement);
                 if (winner is not null)
+                {
+                    _log?.Invoke($"[SelectSupport] legacy winner: player={winner.PlayerName} lv={winner.Level} hp={winner.Hp} atk={winner.Atk} tab={winner.Tab} page={winner.ScanPage}");
                     break;
+                }
             }
         }
 
@@ -1085,6 +1093,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
         var box = winner.Box;
         var delta = winner.ScanPage - finalScrollDepth;
+        _log?.Invoke($"[SelectSupport] legacy relocate begin: winnerPage={winner.ScanPage} scrollDepth={finalScrollDepth} delta={delta} pagesScanned={pagesScanned}");
         if (delta != 0 || pagesScanned > 1)
         {
             if (delta < 0)
@@ -1567,21 +1576,80 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         }
     }
 
+    /// <summary>
+    /// Merges info1-panel AR_Lv and friend flags onto info2 cards with strict identity matching
+    /// (parity with the support-and-avatar-baseline rework of the Python reference):
+    /// when both sides carry a non-empty player name, merge only on an exact name match;
+    /// Y-proximity (center distance &lt;= 35px, one-to-one consumption) is allowed only when
+    /// at least one side is unnamed, so AR_Lv/friend flags are never pasted across players.
+    /// </summary>
     private static void MergeInfo1OntoInfo2(List<SupportCandidateCard> info2Cards, List<SupportCandidateCard> info1Cards)
     {
-        foreach (var c2 in info2Cards)
+        if (info2Cards.Count == 0 || info1Cards.Count == 0)
+            return;
+
+        static double CenterY(SupportCandidateCard c) => (c.BandY0 + c.BandY1) / 2.0;
+
+        var used1 = new HashSet<int>();
+        var matched2 = new HashSet<int>();
+
+        for (var i2 = 0; i2 < info2Cards.Count; i2++)
         {
-            var c2Mid = (c2.BandY0 + c2.BandY1) / 2.0;
-            foreach (var c1 in info1Cards)
+            var c2 = info2Cards[i2];
+            if (string.IsNullOrEmpty(c2.PlayerName))
+                continue;
+            var y2 = CenterY(c2);
+            var best1 = -1;
+            var bestDy = double.MaxValue;
+            for (var i1 = 0; i1 < info1Cards.Count; i1++)
             {
-                var c1Mid = (c1.BandY0 + c1.BandY1) / 2.0;
-                if ((!string.IsNullOrEmpty(c2.PlayerName) && string.Equals(c2.PlayerName, c1.PlayerName, StringComparison.Ordinal)) ||
-                    Math.Abs(c1Mid - c2Mid) <= 35.0)
+                if (used1.Contains(i1) || !string.Equals(info1Cards[i1].PlayerName, c2.PlayerName, StringComparison.Ordinal))
+                    continue;
+                var dy = Math.Abs(CenterY(info1Cards[i1]) - y2);
+                if (best1 < 0 || dy < bestDy)
                 {
-                    c2.ArLv = c1.ArLv;
-                    if (c1.IsFriend) c2.IsFriend = true;
-                    break;
+                    best1 = i1;
+                    bestDy = dy;
                 }
+            }
+            if (best1 >= 0)
+            {
+                c2.ArLv = info1Cards[best1].ArLv;
+                if (info1Cards[best1].IsFriend)
+                    c2.IsFriend = true;
+                used1.Add(best1);
+                matched2.Add(i2);
+            }
+        }
+
+        for (var i2 = 0; i2 < info2Cards.Count; i2++)
+        {
+            if (matched2.Contains(i2))
+                continue;
+            var c2 = info2Cards[i2];
+            var y2 = CenterY(c2);
+            var best1 = -1;
+            var bestDy = double.MaxValue;
+            for (var i1 = 0; i1 < info1Cards.Count; i1++)
+            {
+                if (used1.Contains(i1))
+                    continue;
+                var c1 = info1Cards[i1];
+                if (!string.IsNullOrEmpty(c1.PlayerName) && !string.IsNullOrEmpty(c2.PlayerName))
+                    continue;
+                var dy = Math.Abs(CenterY(c1) - y2);
+                if (dy <= 35.0 && (best1 < 0 || dy < bestDy))
+                {
+                    best1 = i1;
+                    bestDy = dy;
+                }
+            }
+            if (best1 >= 0)
+            {
+                c2.ArLv = info1Cards[best1].ArLv;
+                if (info1Cards[best1].IsFriend)
+                    c2.IsFriend = true;
+                used1.Add(best1);
             }
         }
     }
@@ -1821,7 +1889,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         }
     }
 
-    private static (List<SupportCandidateCard> Cards, List<string> Fingerprints) ParseOcrPageCards(
+    internal static (List<SupportCandidateCard> Cards, List<string> Fingerprints) ParseOcrPageCards(
         IReadOnlyList<MaaOcrItem> allItems,
         string? activeElement,
         int pageOffset,
@@ -1907,8 +1975,10 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                         hasMember = true;
                 }
 
-                var maxLabelX = 815;
-                var maxValX = info1Mode ? 940 : 898;
+        // Aligned with the Python reference (support-and-avatar-baseline): labels up to x=820,
+        // stat values up to x=940 in both info views.
+        var maxLabelX = 820;
+        var maxValX = 940;
                 if (it.Box.X >= 710 && it.Box.X <= maxLabelX && yc >= cardTop && !(it.Box.X >= 795 && txt.Any(char.IsAsciiDigit)))
                     labelItems.Add(it);
                 else if (it.Box.X >= 795 && it.Box.X <= maxValX && txt.Any(char.IsAsciiDigit))
@@ -2267,9 +2337,12 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             var (liveCards, _) = viewMode == 1
                 ? ScanInfo1Fields(context, curImg, null, 0, 0, requireOcr: false, readLevel: true)
                 : ScanLivePageCards(context, curImg, false, false, null, null, 0, 0);
+            _log?.Invoke($"[SelectSupport] relocate view={viewMode} parsed={liveCards.Count} target=player:{target.PlayerName} lv:{target.Level} hp:{target.Hp} atk:{target.Atk}");
             foreach (var c in liveCards)
             {
-                if (MatchesTargetIdentity(context, curImg, c, target, viewMode))
+                var matched = MatchesTargetIdentity(context, curImg, c, target, viewMode);
+                _log?.Invoke($"[SelectSupport] relocate candidate=player:{c.PlayerName} lv:{c.Level} hp:{c.Hp} atk:{c.Atk} matched={matched}");
+                if (matched)
                     return c.Box;
             }
             return null;
@@ -2675,7 +2748,14 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         if (string.IsNullOrEmpty(low)) return false;
         return kind switch
         {
-            "Level" => low.Contains("level", StringComparison.Ordinal) || low.Contains("lv", StringComparison.Ordinal),
+            // "Level" must NOT swallow "Skill/S.A.Lv" or "AR_Lv" labels (they contain "lv" too):
+            // the Skill label used to overwrite card.Level with the Skill value, so the same
+            // card re-parsed across frames flipped Level (90 vs 100) and RelocateSelectedBox
+            // rejected the winner. Keep Level strict: no "skil", no "s.a", no "ar".
+            "Level" => (low.Contains("level", StringComparison.Ordinal) || low.Contains("lv", StringComparison.Ordinal)) &&
+                       !low.Contains("skil", StringComparison.Ordinal) &&
+                       !low.Contains("s.a", StringComparison.Ordinal) &&
+                       !low.Contains("ar", StringComparison.Ordinal),
             "Skill" => low.Contains("skil", StringComparison.Ordinal) || low.Contains("s.a", StringComparison.Ordinal) || low.Contains(".a.lv", StringComparison.Ordinal),
             "SkillOnly" => low.Contains("skil", StringComparison.Ordinal) && !low.Contains("s.a", StringComparison.Ordinal),
             "SAOnly" => (low.Contains("s.a", StringComparison.Ordinal) || low.Contains(".a.lv", StringComparison.Ordinal)) && !low.Contains("skil", StringComparison.Ordinal),

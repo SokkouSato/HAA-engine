@@ -17,4 +17,7 @@
     <ProjectReference Include="..\Haa.Engine\Haa.Engine.csproj" />
     <ProjectReference Include="..\Haa.Engine.Maa\Haa.Engine.Maa.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Haa.Engine.NativeAgent.Tests" />
+  </ItemGroup>
 </Project>

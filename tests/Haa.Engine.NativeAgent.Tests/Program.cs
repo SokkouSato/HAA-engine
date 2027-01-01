@@ -258,6 +258,7 @@ public static class Program
         };
         Phase2CustomizationTests.Register(tests);
         Phase4HaaTextOcrTests.Register(tests);
+        SupportRelocateReplayTests.Register(tests);
 
         var passed = 0;
         var failed = 0;

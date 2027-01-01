@@ -800,6 +800,9 @@ public static class SupportRuleVm
             if (_pos < _s.Length && (_s[_pos] == 'e' || _s[_pos] == 'E'))
                 throw new FormatException("Scientific notation literals are not supported.");
 
+            if (_pos < _s.Length && _s[_pos] == '_')
+                throw new FormatException("Numeric literals with underscores are not supported.");
+
             var token = _s[start.._pos];
             if (!double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out var val))
                 throw new FormatException($"Invalid numeric literal: '{token}'");
