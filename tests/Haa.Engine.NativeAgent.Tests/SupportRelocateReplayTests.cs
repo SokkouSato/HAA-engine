@@ -107,14 +107,14 @@ internal static class SupportRelocateReplayTests
             useTypeB: false,
             arName: null,
             context: null!,
-            frame: default);
+            frame: default!);
 
         var summary = string.Join("; ", cards.Select(c => $"{c.PlayerName}/lv{c.Level}/hp{c.Hp}/atk{c.Atk}"));
         Assert.Equal(3, cards.Count, $"expected 3 cards, got {cards.Count}: {summary}");
         Assert.Equal(3, fingerprints.Count);
 
-        var winner = cards.FirstOrDefault(c => c.PlayerName == "7久之");
-        Assert.NotNull(winner);
+        var winner = cards.FirstOrDefault(c => c.PlayerName == "7久之")
+            ?? throw new Exception($"winner card missing: {summary}");
         Assert.Equal(90, winner.Level, $"winner Level: {summary}");
         Assert.Equal(12590, winner.Hp, $"winner HP: {summary}");
         Assert.Equal(7473, winner.Atk, $"winner ATK: {summary}");
