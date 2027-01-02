@@ -129,6 +129,7 @@ internal static class Phase4HaaTextOcrTests
         tests.Add(("Phase4: NativeAssetLocator prefers haa32_multi over legacy_tiny at equal tier and preserves external --assets precedence", TestAssetLocatorMultiPrecedenceAsync));
         tests.Add(("Phase4: Wave4TextOcrModule keeps auto=17 while all=18 and supports literal, regex, and UtilsOCR fallback", TestWave4ModuleAndRecognizerAsync));
         tests.Add(("Phase4: HAA32-multi two-stage multi-line OCR, detector retry, and open-text OutOfVocab retry with no MaaFramework OCR fallback", TestTwoStageMultiLineAndFallbackAsync));
+        tests.Add(("Phase4: HaaTextOcr substring expected semantics, fullwidth normalization, literal override, and stem guard", TestSubstringMatchingAndNormalizationAsync));
         tests.Add(("Phase4: Formation, CombatDrink, QuestSelect, and SelectSupport route multi-lang & Digits head via IHaaTextOcrEngine", TestMultiLanguageAndDigitsActionRoutingAsync));
         tests.Add(("Phase4: HaaTextOcrBridge live C-ABI smoke, 5-head output, geometry guard, and SafeHandle cleanup", TestLiveHaaTextOcrBridgeAsync));
     }
@@ -236,14 +237,14 @@ internal static class Phase4HaaTextOcrTests
         var frame = new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3);
         var roi = new MaaRect(100, 120, 220, 44);
 
-        // 1. Literal match via ReadLineBgr (with expected passed natively)
-        using var multiOk = new FakeMultiHeadOcrEngine(true, (_, lang, mode, expected) =>
+        // 1. Literal match via ReadLineBgr (expectedLiteral: null returns "戻る" directly without rescue)
+        using var multiOk = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
         {
-            if (expected == "戻る")
+            if (expected is null && mode == HaaTextMode.Auto)
                 return new HaaTextReadResult(HaaTextStatus.Accepted, "戻る", 0.96f, 0.91f, HaaTextMode.Ui, HaaTextReasons.None, 1);
             if (mode == HaaTextMode.Digits)
                 return new HaaTextReadResult(HaaTextStatus.Accepted, "12,400", 0.95f, 0.88f, HaaTextMode.Digits, HaaTextReasons.None, 1);
-            return new HaaTextReadResult(HaaTextStatus.Accepted, "AP 92/120", 0.93f, 0.84f, mode, HaaTextReasons.None, 1);
+            return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
         });
         var reco = new HaaTextOcrRecognizer(sessions, () => multiOk);
         var ctx = new StubUtilsOcrContext("fallback-hit", roi) { CachedFrame = frame };
@@ -252,13 +253,21 @@ internal static class Phase4HaaTextOcrTests
         Assert.True(litRes.Matched);
         Assert.Equal(roi, litRes.Box);
         Assert.Equal(0, ctx.UtilsOcrCallCount);
-        Assert.Equal(HaaTextLanguage.Jp, multiOk.Calls[^1].Lang);
-        Assert.Equal("戻る", multiOk.Calls[^1].Expected);
+        Assert.Equal(1, multiOk.Calls.Count);
+        Assert.Equal(HaaTextLanguage.Jp, multiOk.Calls[0].Lang);
+        Assert.Equal((string?)null, multiOk.Calls[0].Expected);
 
         // 2. Regex match via SupportRuleVm.CompileSafeRegex (bounded quantifiers <= 2)
-        var rxRes = reco.Analyze(ctx, new MaaRecognitionParam(2, "Stage.Ap", HaaTextOcrRecognizer.HandlerName, """{"expected":"^AP\\s\\d{1,3}/\\d{1,3}$","mode":"auto"}""", frame, roi));
+        using var multiRx = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+            expected is null && mode == HaaTextMode.Auto
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "AP 92/120", 0.93f, 0.84f, mode, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1));
+        var recoRx = new HaaTextOcrRecognizer(sessions, () => multiRx);
+        var rxRes = recoRx.Analyze(ctx, new MaaRecognitionParam(2, "Stage.Ap", HaaTextOcrRecognizer.HandlerName, """{"expected":"^AP\\s\\d{1,3}/\\d{1,3}$","mode":"auto"}""", frame, roi));
         Assert.True(rxRes.Matched);
         Assert.Equal(0, ctx.UtilsOcrCallCount);
+        Assert.Equal(1, multiRx.Calls.Count);
+        Assert.Equal((string?)null, multiRx.Calls[0].Expected);
 
         // 3. Full-screen ROI (Height > MaxSingleLineHeight) uses the UtilsOCR detector pass and then
         //    recognizes each detected line with the multi-head model
@@ -425,6 +434,250 @@ internal static class Phase4HaaTextOcrTests
         Assert.True(singleOpenHit.Matched);
         Assert.Equal(singleRoi, singleOpenHit.Box);
         Assert.Equal(0, ctxOpenSingle.UtilsOcrCallCount);
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSubstringMatchingAndNormalizationAsync()
+    {
+        const int width = 1280;
+        const int height = 720;
+        var frame = new MaaBgrFrame(new byte[width * height * 3], width, height, 3);
+        var sessions = new NativeSessionStore();
+        var singleRoi = new MaaRect(224, 312, 252, 36);
+        var multiRoi = new MaaRect(100, 100, 600, 360);
+        var shinjukuBox = new MaaRect(320, 220, 110, 36);
+        var schoolBox = new MaaRect(224, 312, 252, 36);
+        var shinjukuOffset = (shinjukuBox.Y - 4) * frame.Stride + ((shinjukuBox.X - 5) * 3);
+        var schoolOffset = (schoolBox.Y - 4) * frame.Stride + ((schoolBox.X - 5) * 3);
+
+        // 1. "神宿" matches "神宿学园旧校舍" on single-line ROI in 1 backbone pass (expectedLiteral: null)
+        using var singleSchoolEngine = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+            expected is null && mode == HaaTextMode.Auto
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "神宿学园旧校舍", 0.96f, 0.92f, HaaTextMode.General, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.ExpectedMismatch | HaaTextReasons.LowConfidence, 1));
+        var singleSchoolCtx = new StubUtilsOcrContext("unused", singleRoi) { CachedFrame = frame };
+        var singleSchoolRes = new HaaTextOcrRecognizer(sessions, () => singleSchoolEngine).Analyze(
+            singleSchoolCtx,
+            new MaaRecognitionParam(20, "Dungeon.Shinjuku.Choice", HaaTextOcrRecognizer.HandlerName, """{"expected":["神宿"]}""", frame, singleRoi));
+        Assert.True(singleSchoolRes.Matched);
+        Assert.Equal(singleRoi, singleSchoolRes.Box);
+        Assert.Equal(0, singleSchoolCtx.UtilsOcrCallCount);
+        Assert.Equal(1, singleSchoolEngine.Calls.Count);
+        Assert.Equal((string?)null, singleSchoolEngine.Calls[0].Expected);
+
+        // 2. Detector-assisted multi-line ROI: "神宿" matches "神宿学园旧校舍" and "区" matches "新宿区" (detect=true)
+        using var multiMapEngine = new FakeMultiHeadOcrEngine(true, (crop, _, mode, expected) =>
+        {
+            if (expected is not null)
+                return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.ExpectedMismatch | HaaTextReasons.LowConfidence, 1);
+            if (crop.OffsetBytes == shinjukuOffset)
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "新宿区", 0.97f, 0.91f, HaaTextMode.General, HaaTextReasons.None, 1);
+            if (crop.OffsetBytes == schoolOffset)
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "神宿学园旧校舍", 0.95f, 0.90f, HaaTextMode.General, HaaTextReasons.None, 1);
+            return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
+        });
+
+        var multiSchoolCtx = new StubUtilsOcrContext("unused", schoolBox)
+        {
+            CachedFrame = frame,
+            DetectedItems = [new MaaOcrItem("raw", schoolBox, 0.99)]
+        };
+        var multiSchoolRes = new HaaTextOcrRecognizer(sessions, () => multiMapEngine).Analyze(
+            multiSchoolCtx,
+            new MaaRecognitionParam(21, "Dungeon.Shinjuku.Multi", HaaTextOcrRecognizer.HandlerName, """{"expected":["神宿"],"detect":true}""", frame, multiRoi));
+        Assert.True(multiSchoolRes.Matched);
+        Assert.Equal(schoolBox, multiSchoolRes.Box);
+        Assert.Equal(1, multiSchoolCtx.UtilsOcrCallCount);
+        Assert.Equal(1, multiMapEngine.Calls.Count);
+        Assert.Equal((string?)null, multiMapEngine.Calls[0].Expected);
+
+        multiMapEngine.Calls.Clear();
+        var shinjukuCtx = new StubUtilsOcrContext("unused", shinjukuBox)
+        {
+            CachedFrame = frame,
+            DetectedItems = [new MaaOcrItem("raw", shinjukuBox, 0.99)]
+        };
+        var shinjukuRes = new HaaTextOcrRecognizer(sessions, () => multiMapEngine).Analyze(
+            shinjukuCtx,
+            new MaaRecognitionParam(22, "DailyRes.Go0.1", HaaTextOcrRecognizer.HandlerName, """{"expected":["区"],"detect":true}""", frame, multiRoi));
+        Assert.True(shinjukuRes.Matched);
+        Assert.Equal(shinjukuBox, shinjukuRes.Box);
+        Assert.Equal(1, shinjukuCtx.UtilsOcrCallCount);
+        Assert.Equal(1, multiMapEngine.Calls.Count);
+        Assert.Equal((string?)null, multiMapEngine.Calls[0].Expected);
+
+        // 3. Fullwidth / whitespace normalization (case-sensitive)
+        Assert.Equal("经验 N3", HaaTextOcrRecognizer.NormalizeForExpectedMatch("　经验\t\r\n\u00A0 N3  "));
+        Assert.Equal("N3", HaaTextOcrRecognizer.NormalizeForExpectedMatch("Ｎ３"));
+
+        using var normEngine = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+            expected is null
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "　经验　 N3  ", 0.95f, 0.91f, HaaTextMode.General, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.ExpectedMismatch, 1));
+        var normCtx = new StubUtilsOcrContext("unused", singleRoi) { CachedFrame = frame };
+        var normHit = new HaaTextOcrRecognizer(sessions, () => normEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(23, "Norm.Fullwidth", HaaTextOcrRecognizer.HandlerName, """{"expected":["Ｎ３"]}""", frame, singleRoi));
+        Assert.True(normHit.Matched);
+
+        normEngine.Calls.Clear();
+        var normCaseMiss = new HaaTextOcrRecognizer(sessions, () => normEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(24, "Norm.Case", HaaTextOcrRecognizer.HandlerName, """{"expected":["n3"]}""", frame, singleRoi));
+        Assert.False(normCaseMiss.Matched);
+        Assert.Equal(1, normEngine.Calls.Count);
+        Assert.Equal((string?)null, normEngine.Calls[0].Expected);
+
+        // 4. forceLiteral: true STILL rejects "神宿" against "神宿学园旧校舍" while accepting exact "神宿"
+        using var literalEngine = new FakeMultiHeadOcrEngine(true, (_, _, _, _) =>
+            new HaaTextReadResult(HaaTextStatus.Accepted, "神宿学园旧校舍", 0.96f, 0.92f, HaaTextMode.General, HaaTextReasons.None, 1));
+        var litReject = new HaaTextOcrRecognizer(sessions, () => literalEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(25, "Literal.RejectSubstring", HaaTextOcrRecognizer.HandlerName, """{"expected":["神宿"],"literal":true}""", frame, singleRoi));
+        Assert.False(litReject.Matched);
+
+        var litExact = new HaaTextOcrRecognizer(sessions, () => literalEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(26, "Literal.Exact", HaaTextOcrRecognizer.HandlerName, """{"expected":["神宿学园旧校舍"],"literal":true}""", frame, singleRoi));
+        Assert.True(litExact.Matched);
+
+        // 5. Consecutive I/l stem guard requires MinimumConfidence >= 0.90f when run contains 'I',
+        //    while normal English "ll" words ("Skill", "Collect All", "Full", "Challenge") succeed at 0.85f.
+        Assert.True(HaaTextOcrRecognizer.HasAmbiguousStemRun("Ill"));
+        Assert.True(HaaTextOcrRecognizer.HasAmbiguousStemRun("II"));
+        Assert.True(HaaTextOcrRecognizer.HasAmbiguousStemRun("Il"));
+        Assert.True(HaaTextOcrRecognizer.HasAmbiguousStemRun("lI"));
+        Assert.False(HaaTextOcrRecognizer.HasAmbiguousStemRun("I1"));
+        Assert.False(HaaTextOcrRecognizer.HasAmbiguousStemRun("ll"));
+        Assert.False(HaaTextOcrRecognizer.HasAmbiguousStemRun("Skill"));
+        Assert.False(HaaTextOcrRecognizer.HasAmbiguousStemRun("Collect All"));
+
+        var stemMinConf = 0.85f;
+        using var stemEngine = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+            expected is null
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "Skill III", 0.95f, stemMinConf, HaaTextMode.General, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1));
+        var stemReject = new HaaTextOcrRecognizer(sessions, () => stemEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(27, "Stem.RejectLowMin", HaaTextOcrRecognizer.HandlerName, """{"expected":["III"]}""", frame, singleRoi));
+        Assert.False(stemReject.Matched);
+        Assert.Equal(1, stemEngine.Calls.Count);
+        Assert.Equal((string?)null, stemEngine.Calls[0].Expected);
+
+        stemMinConf = 0.90f;
+        var stemAccept = new HaaTextOcrRecognizer(sessions, () => stemEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(28, "Stem.AcceptHighMin", HaaTextOcrRecognizer.HandlerName, """{"expected":["III"]}""", frame, singleRoi));
+        Assert.True(stemAccept.Matched);
+
+        // English "ll" words succeed at MinimumConfidence=0.85f in 1 call; "II" is still rejected in 1 call.
+        using var englishLlEngine = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+            expected is null
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "Skill Collect All", 0.94f, 0.85f, HaaTextMode.General, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1));
+        var llSkill = new HaaTextOcrRecognizer(sessions, () => englishLlEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(281, "Stem.EnglishLl.Skill", HaaTextOcrRecognizer.HandlerName, """{"expected":["Skill"]}""", frame, singleRoi));
+        Assert.True(llSkill.Matched);
+        Assert.Equal(1, englishLlEngine.Calls.Count);
+
+        englishLlEngine.Calls.Clear();
+        var llCollectAll = new HaaTextOcrRecognizer(sessions, () => englishLlEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(282, "Stem.EnglishLl.CollectAll", HaaTextOcrRecognizer.HandlerName, """{"expected":["Collect All"]}""", frame, singleRoi));
+        Assert.True(llCollectAll.Matched);
+        Assert.Equal(1, englishLlEngine.Calls.Count);
+
+        using var romanIiEngine = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+            expected is null
+                ? new HaaTextReadResult(HaaTextStatus.Accepted, "Phase II", 0.94f, 0.85f, HaaTextMode.General, HaaTextReasons.None, 1)
+                : new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1));
+        var romanIiReject = new HaaTextOcrRecognizer(sessions, () => romanIiEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(283, "Stem.RomanIi.Reject", HaaTextOcrRecognizer.HandlerName, """{"expected":["II"]}""", frame, singleRoi));
+        Assert.False(romanIiReject.Matched);
+        Assert.Equal(1, romanIiEngine.Calls.Count);
+
+        // 6. Regex and OpenText fallback for non-lexicon/non-text rejections in Auto mode
+        using var openFallbackEngine = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+        {
+            if (expected is null && mode == HaaTextMode.Auto)
+                return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, HaaTextMode.Auto, HaaTextReasons.NonText | HaaTextReasons.LowConfidence, 1);
+            if (expected is null && mode == HaaTextMode.OpenText)
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "AP 120/140", 0.92f, 0.86f, HaaTextMode.OpenText, HaaTextReasons.None, 1);
+            return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
+        });
+        var rxOpenHit = new HaaTextOcrRecognizer(sessions, () => openFallbackEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(29, "Regex.OpenFallback", HaaTextOcrRecognizer.HandlerName, """{"expected":["120/\\d+"]}""", frame, singleRoi));
+        Assert.True(rxOpenHit.Matched);
+        Assert.Equal(2, openFallbackEngine.Calls.Count);
+        Assert.Equal(HaaTextMode.Auto, openFallbackEngine.Calls[0].Mode);
+        Assert.Equal(HaaTextMode.OpenText, openFallbackEngine.Calls[1].Mode);
+
+        // 7. Explicit exact-literal rescue test: Auto with expected=null returns Uncertain, then
+        //    rescue with expectedLiteral="戻る" returns Accepted("戻る") in 2 calls total.
+        using var rescueEngine = new FakeMultiHeadOcrEngine(true, (_, _, mode, expected) =>
+        {
+            if (expected is null && mode == HaaTextMode.Auto)
+                return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0.62f, 0.55f, HaaTextMode.Auto, HaaTextReasons.LowConfidence, 1);
+            if (expected == "戻る")
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "戻る", 0.95f, 0.90f, HaaTextMode.Ui, HaaTextReasons.None, 1);
+            return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
+        });
+        var rescueRes = new HaaTextOcrRecognizer(sessions, () => rescueEngine).Analyze(
+            normCtx,
+            new MaaRecognitionParam(30, "Rescue.BorderlineUi", HaaTextOcrRecognizer.HandlerName, """{"expected":"戻る","mode":"auto"}""", frame, singleRoi));
+        Assert.True(rescueRes.Matched);
+        Assert.Equal(2, rescueEngine.Calls.Count);
+        Assert.Equal((string?)null, rescueEngine.Calls[0].Expected);
+        Assert.Equal("戻る", rescueEngine.Calls[1].Expected);
+
+        // 8. 8-box multi-box hot-path regression: 7 high-confidence non-matching boxes + 8th matching box
+        //    must make strictly 8 ReadLineBgr calls (1 per box), all with expectedLiteral == null.
+        var eightRoi = new MaaRect(100, 80, 500, 560);
+        var eightBoxes = new MaaRect[8];
+        var eightLabels = new[]
+        {
+            "返回",
+            "池袋地下大迷宫",
+            "新宿区",
+            "设置",
+            "编成",
+            "任务",
+            "商店",
+            "神宿学园旧校舍"
+        };
+        var eightDetected = new MaaOcrItem[8];
+        var offsetToLabel = new Dictionary<int, string>();
+        for (var i = 0; i < 8; i++)
+        {
+            eightBoxes[i] = new MaaRect(140, 100 + i * 56, 260, 36);
+            eightDetected[i] = new MaaOcrItem("raw", eightBoxes[i], 0.99);
+            var off = (eightBoxes[i].Y - 4) * frame.Stride + ((eightBoxes[i].X - 5) * 3);
+            offsetToLabel[off] = eightLabels[i];
+        }
+        using var eightBoxEngine = new FakeMultiHeadOcrEngine(true, (crop, _, mode, expected) =>
+        {
+            if (expected is null && offsetToLabel.TryGetValue(crop.OffsetBytes, out var label))
+                return new HaaTextReadResult(HaaTextStatus.Accepted, label, 0.96f, 0.91f, HaaTextMode.General, HaaTextReasons.None, 1);
+            return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
+        });
+        var eightCtx = new StubUtilsOcrContext("unused", eightBoxes[7])
+        {
+            CachedFrame = frame,
+            DetectedItems = eightDetected
+        };
+        var eightRes = new HaaTextOcrRecognizer(sessions, () => eightBoxEngine).Analyze(
+            eightCtx,
+            new MaaRecognitionParam(31, "MultiBox.HotPath8", HaaTextOcrRecognizer.HandlerName, """{"expected":["神宿"],"detect":true}""", frame, eightRoi));
+        Assert.True(eightRes.Matched);
+        Assert.Equal(eightBoxes[7], eightRes.Box);
+        Assert.Equal(1, eightCtx.UtilsOcrCallCount);
+        Assert.Equal(8, eightBoxEngine.Calls.Count);
+        foreach (var call in eightBoxEngine.Calls)
+            Assert.Equal((string?)null, call.Expected);
 
         return Task.CompletedTask;
     }
