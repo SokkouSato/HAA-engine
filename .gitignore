@@ -13,3 +13,4 @@ dist/
 .stitch/
 .stitch.json
 .stitch-context-ids.json
+.tools/
