@@ -14,8 +14,12 @@ using Haa.Engine.NativeAgent.Vision;
 
 namespace Haa.Engine.NativeAgent.Tests;
 
+internal sealed class TestSkippedException(string reason) : Exception(reason);
+
 internal static class Assert
 {
+    public static void Skip(string reason)
+        => throw new TestSkippedException(reason);
     public static void True(bool condition, string? message = null)
     {
         if (!condition)
@@ -261,6 +265,7 @@ public static class Program
         SupportRelocateReplayTests.Register(tests);
 
         var passed = 0;
+        var skipped = 0;
         var failed = 0;
 
         foreach (var (name, body) in tests)
@@ -271,6 +276,11 @@ public static class Program
                 Console.WriteLine($"[PASS] {name}");
                 passed++;
             }
+            catch (TestSkippedException ex)
+            {
+                Console.WriteLine($"[SKIP] {name}: {ex.Message}");
+                skipped++;
+            }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[FAIL] {name}: {ex.Message}");
@@ -278,7 +288,7 @@ public static class Program
             }
         }
 
-        Console.WriteLine($"NativeAgent test summary: {passed} passed, {failed} failed (total {tests.Count}).");
+        Console.WriteLine($"NativeAgent test summary: {passed} passed, {skipped} skipped, {failed} failed (total {tests.Count}).");
         return failed == 0 ? 0 : 1;
     }
 

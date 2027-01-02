@@ -236,6 +236,62 @@ internal static class Wave3ActionTests
         Assert.Equal(0, sessions.GetSnapshot("cd-back").DrinkTimes["Ranpoil"]);
         Assert.Equal(0, zeroRanpoilCtx.ClickedBoxes.Count);
 
+        // 9. C2: Hard budget.MaxSpentAp with unknown stageApCost (0) fails closed without drinking
+        sessions.BeginRun("cd-unknown-cost", Path.Combine(tmp.Root, "cd_unknown.session.json"),
+            new BudgetV1Document("budget.v1", "cd-unknown-cost", "dig", false, 80, 3, 2, 2, 2, true, false, now));
+        sessions.Update("cd-unknown-cost", s =>
+        {
+            s.CurrentLang = "cn";
+            s.StageApCost = 0;
+            s.ConsumedAp = 0;
+            s.RemainingAp = 5;
+            s.ApUpperLimit = 101;
+        });
+        var unknownCostCtx = new ScriptedWave2ActionContext { SessionKey = "cd-unknown-cost" };
+        unknownCostCtx.Frames.Add(frame720);
+        Assert.False(action.Run(unknownCostCtx, new MaaActionParam(7, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"challenge_goal_mode":"consume_ap","challenge_goal_value":50}""", 0, default)));
+        Assert.Equal(0, sessions.GetSnapshot("cd-unknown-cost").SessionDrinkTimes["Half"]);
+        Assert.Equal(0, sessions.GetSnapshot("cd-unknown-cost").SessionDrinkTimes["Mini"]);
+
+        // 10. C2: ResetBattleState preserves session-wide budget accumulators across multi-task runs
+        sessions.BeginRun("cd-multitask", Path.Combine(tmp.Root, "cd_multi.session.json"),
+            new BudgetV1Document("budget.v1", "cd-multitask", "dig", false, 50, 2, 0, 1, 0, true, false, now));
+        sessions.Update("cd-multitask", s =>
+        {
+            s.CurrentLang = "cn";
+            s.StageApCost = 20;
+            s.CompletedRuns = 1;
+            s.SessionCompletedRuns = 1;
+            s.ConsumedAp = 20;
+            s.SessionConsumedAp = 20;
+            s.ApUpperLimit = 101;
+        });
+        var multiDrinkCtx = new ScriptedWave2ActionContext { SessionKey = "cd-multitask" };
+        multiDrinkCtx.Frames.Add(frame720);
+        multiDrinkCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 282, true, null,
+            [new MaaOcrItem("确定", new MaaRect(540, 460, 120, 44), 0.98)], []));
+        Assert.True(action.Run(multiDrinkCtx, new MaaActionParam(8, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"challenge_goal_mode":"consume_ap","challenge_goal_value":40}""", 0, default)));
+        sessions.Update("cd-multitask", s => s.ResetBattleState());
+        var afterReset = sessions.GetSnapshot("cd-multitask");
+        Assert.Equal(0, afterReset.CompletedRuns);
+        Assert.Equal(0, afterReset.ConsumedAp);
+        Assert.Equal(0, afterReset.DrinkTimes["Half"]);
+        Assert.Equal(1, afterReset.SessionCompletedRuns);
+        Assert.Equal(20, afterReset.SessionConsumedAp);
+        Assert.Equal(1, afterReset.SessionDrinkTimes["Half"]);
+
+        // Task 2 after ResetBattleState MUST still see SessionDrinkTimes["Half"] == 1 and refuse drinking a 2nd Half potion!
+        sessions.Update("cd-multitask", s => { s.CurrentLang = "cn"; s.StageApCost = 20; });
+        var multiDrinkCtx2 = new ScriptedWave2ActionContext { SessionKey = "cd-multitask" };
+        multiDrinkCtx2.Frames.Add(frame720);
+        Assert.False(action.Run(multiDrinkCtx2, new MaaActionParam(9, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"challenge_goal_mode":"consume_ap","challenge_goal_value":40}""", 0, default)));
+
+        sessions.EndRun("cd-multitask");
+        sessions.EndRun("cd-unknown-cost");
         sessions.EndRun("cd-back");
         sessions.EndRun("cd-1");
         return Task.CompletedTask;

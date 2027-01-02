@@ -24,12 +24,6 @@ public sealed class McpServer
         "2024-11-05"
     ];
 
-    private static readonly JsonSerializerOptions WireJsonOptions = new()
-    {
-        WriteIndented = false,
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
-
     private readonly CliEngineClient _engine;
     private readonly PermissionPolicy _permissions;
     private readonly TextWriter _log;
@@ -66,45 +60,11 @@ public sealed class McpServer
         return SupportedProtocolVersions[0];
     }
 
-    public async Task RunAsync(TextReader input, TextWriter output, CancellationToken cancellationToken = default)
-    {
-        var pendingTasks = new ConcurrentDictionary<Task, byte>();
-
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            string? line;
-            try
-            {
-                line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-
-            if (line is null)
-                break;
-
-            if (string.IsNullOrWhiteSpace(line))
-                continue;
-
-            var task = Task.Run(() => ProcessLineAsync(line, output, cancellationToken));
-            pendingTasks[task] = 0;
-            _ = task.ContinueWith(t => pendingTasks.TryRemove(t, out _), TaskScheduler.Default);
-        }
-
-        if (!pendingTasks.IsEmpty)
-        {
-            try
-            {
-                await Task.WhenAll(pendingTasks.Keys).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best-effort drain on EOF/shutdown.
-            }
-        }
-    }
+    public Task RunAsync(TextReader input, TextWriter output, CancellationToken cancellationToken = default)
+        => StdioJsonTransport.RunLineLoopAsync(
+            input,
+            line => ProcessLineAsync(line, output, cancellationToken),
+            cancellationToken);
 
     private async Task ProcessLineAsync(string line, TextWriter output, CancellationToken serverCt)
     {
@@ -374,7 +334,7 @@ public sealed class McpServer
     private async Task<JsonObject> CallRunPreviewAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
     {
         var draftNode = args["draft"] as JsonObject ?? args;
-        var draft = JsonSerializer.Deserialize(draftNode.ToJsonString(WireJsonOptions), EngineJsonContext.Default.RunDraft);
+        var draft = JsonSerializer.Deserialize(draftNode.ToJsonString(StdioJsonTransport.WireJsonOptions), EngineJsonContext.Default.RunDraft);
         if (draft is null)
         {
             return BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
@@ -421,18 +381,10 @@ public sealed class McpServer
 
     private async Task<JsonObject> CallEventsReadAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
     {
-        long afterSeq = 0;
-        if (args["afterSeq"] is JsonValue av && av.TryGetValue<long>(out var parsedSeq))
-            afterSeq = parsedSeq;
-        int limit = 100;
-        if (args["limit"] is JsonValue lv && lv.TryGetValue<int>(out var parsedLimit))
-            limit = parsedLimit;
-        int waitTimeoutMs = 0;
-        if (args["waitTimeoutMs"] is JsonValue wv && wv.TryGetValue<int>(out var parsedWait))
-            waitTimeoutMs = Math.Clamp(parsedWait, 0, 30_000);
-        var intentId = args["intentId"]?.GetValueKind() == JsonValueKind.String
-            ? args["intentId"]!.GetValue<string>()
-            : null;
+        var afterSeq = StdioJsonTransport.GetInt64(args, "afterSeq", 0);
+        var limit = StdioJsonTransport.GetInt32(args, "limit", 100);
+        var waitTimeoutMs = Math.Clamp(StdioJsonTransport.GetInt32(args, "waitTimeoutMs", 0), 0, 30_000);
+        var intentId = StdioJsonTransport.GetString(args, "intentId");
 
         var res = await _engine.ReadEventsAsync(new EventsReadRequest(afterSeq, limit, intentId, waitTimeoutMs), ct).ConfigureAwait(false);
         var node = JsonSerializer.SerializeToNode(res, EngineJsonContext.Default.EventsReadResult)!.AsObject();
@@ -443,7 +395,7 @@ public sealed class McpServer
     private async Task<JsonObject> CallInventoryImportAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
     {
         var snapNode = args["snapshot"] as JsonObject ?? args;
-        var snap = JsonSerializer.Deserialize(snapNode.ToJsonString(WireJsonOptions), EngineJsonContext.Default.InventorySnapshotV1);
+        var snap = JsonSerializer.Deserialize(snapNode.ToJsonString(StdioJsonTransport.WireJsonOptions), EngineJsonContext.Default.InventorySnapshotV1);
         if (snap is null)
         {
             return BuildResultResponse(idNode, BuildToolResult(true, new JsonObject
@@ -461,7 +413,7 @@ public sealed class McpServer
 
     private async Task<JsonObject> CallInventoryQueryAsync(JsonNode? idNode, JsonObject args, CancellationToken ct)
     {
-        var req = JsonSerializer.Deserialize(args.ToJsonString(WireJsonOptions), EngineJsonContext.Default.InventoryQueryRequest)
+        var req = JsonSerializer.Deserialize(args.ToJsonString(StdioJsonTransport.WireJsonOptions), EngineJsonContext.Default.InventoryQueryRequest)
             ?? new InventoryQueryRequest();
 
         var res = await _engine.QueryInventoryAsync(req, ct).ConfigureAwait(false);
@@ -801,7 +753,7 @@ public sealed class McpServer
             AgentErrorAdvisor.EnrichToolErrorPayload(structured);
         }
 
-        var text = structured.ToJsonString(WireJsonOptions);
+        var text = structured.ToJsonString(StdioJsonTransport.WireJsonOptions);
         return new JsonObject
         {
             ["content"] = new JsonArray(
@@ -843,21 +795,9 @@ public sealed class McpServer
     private static string? CanonicalIdKey(JsonNode? idNode)
     {
         if (idNode is null) return null;
-        return idNode.ToJsonString(WireJsonOptions);
+        return idNode.ToJsonString(StdioJsonTransport.WireJsonOptions);
     }
 
-    private async Task WriteJsonAsync(TextWriter output, JsonObject payload, CancellationToken ct)
-    {
-        var line = payload.ToJsonString(WireJsonOptions);
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await output.WriteLineAsync(line).ConfigureAwait(false);
-            await output.FlushAsync(ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
+    private Task WriteJsonAsync(TextWriter output, JsonObject payload, CancellationToken ct)
+        => StdioJsonTransport.WriteJsonLineAsync(output, _writeLock, payload, ct);
 }

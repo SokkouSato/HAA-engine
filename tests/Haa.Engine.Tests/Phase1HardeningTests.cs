@@ -18,6 +18,7 @@ public static class Phase1HardeningTests
         runner.AddAsync("CatalogSubsetFilter: taskEntry transitive option closure works across MCP, StdioRpcServer, and CLI", TestCatalogTaskEntryFilterAsync);
         runner.AddAsync("AgentErrorAdvisor: attaches retryable, suggestedTool, and recoveryHint on PERMISSION_DENIED and PREVIEW_NOT_FOUND", TestAgentErrorAdvisorAsync);
         runner.AddAsync("DeterministicSimBackend: end-to-end preview -> submit --backend sim emits sim events and honors fast cancellation", TestSimBackendEndToEndAsync);
+        runner.AddAsync("C4: CliEngineClient.CreateNativeHandlerLog handles concurrent writes without sharing violations", TestConcurrentNativeHandlerLogAsync);
     }
 
     private static CompiledCommitment MakeCommitment(string digest, DateTimeOffset now) => new(
@@ -517,5 +518,27 @@ public static class Phase1HardeningTests
         Assert.False(execResult.Succeeded);
         Assert.True(execResult.Stopped);
         Assert.True(swCancel.ElapsedMilliseconds < 20, $"Expected cancellation within <20ms, took {swCancel.ElapsedMilliseconds}ms.");
+    }
+
+    private static async Task TestConcurrentNativeHandlerLogAsync()
+    {
+        using var tmp = new TempWorkspace("haa_c4_log");
+        var log = CliEngineClient.CreateNativeHandlerLog(tmp.Root);
+
+        const int workers = 8;
+        const int linesPerWorker = 50;
+        var tasks = Enumerable.Range(0, workers)
+            .Select(w => Task.Run(() =>
+            {
+                for (var i = 0; i < linesPerWorker; i++)
+                    log($"worker-{w}-line-{i}");
+            }))
+            .ToArray();
+        await Task.WhenAll(tasks);
+
+        var logPath = Path.Combine(tmp.Root, "data", "engine.log");
+        Assert.True(File.Exists(logPath), "Expected data/engine.log to exist.");
+        var lines = File.ReadAllLines(logPath);
+        Assert.Equal(workers * linesPerWorker, lines.Length);
     }
 }

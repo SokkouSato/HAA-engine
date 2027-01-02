@@ -89,6 +89,7 @@ public sealed record PermissionPolicy(
             "haa_inventory_query" or
             "haa_diagnose_inspect" or
             "haa_plan_ap" => (true, null, null),
+            "haa_combat_config_list" => (true, null, null),
 
             "haa_device_capture_screen" => AllowScreen
                 ? (true, null, null)
@@ -99,6 +100,10 @@ public sealed record PermissionPolicy(
                 : (false, "PERMISSION_DENIED", $"Tool '{toolName}' requires --allow-run permission gate."),
 
             "haa_inventory_import" => AllowConfigWrite
+                ? (true, null, null)
+                : (false, "PERMISSION_DENIED", $"Tool '{toolName}' requires --allow-config-write permission gate."),
+
+            "haa_combat_config_write" or "haa_combat_config_delete" => AllowConfigWrite
                 ? (true, null, null)
                 : (false, "PERMISSION_DENIED", $"Tool '{toolName}' requires --allow-config-write permission gate."),
 

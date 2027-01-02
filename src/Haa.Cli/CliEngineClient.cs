@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Haa.Engine;
 using Haa.Engine.Abstractions;
 using Haa.Engine.Ipc;
@@ -8,22 +9,40 @@ namespace Haa.Cli;
 
 /// <summary>
 /// Unified engine client for CLI and MCP: attaches to an active `haa serve` Named Pipe
-/// if listening, or falls back to a standalone headless EngineRuntime against --root.
+/// if listening (or fails closed when an explicit --pipe cannot be reached / mismatches),
+/// or creates a standalone headless EngineRuntime against --root.
 /// </summary>
 public sealed class CliEngineClient : IAsyncDisposable
 {
+    private static readonly ConcurrentDictionary<string, object> NativeLogFileLocks = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    public static ITaskDraftProjectionHook DefaultTaskProjectionHook => HousamoTaskDraftProjectionHook.Instance;
+
     private readonly EngineRuntime? _localRuntime;
     private readonly bool _ownsRuntime;
     private readonly EnginePipeClient? _pipeClient;
+    private readonly PingResult? _attachedPing;
 
     public bool IsAttachedToPipe => _pipeClient is not null;
     public string TransportMode => _pipeClient is not null ? $"pipe:{_pipeClient.PipeName}" : "standalone";
+    /** The standalone runtime's workspace root, or "" when attached to a pipe daemon. */
+    public string RootDirectory => _localRuntime?.RootDirectory ?? "";
+    public string HostRootDirectory => _localRuntime?.RootDirectory ?? _attachedPing?.RootDirectory ?? "";
+    public string AssetsDirectory => _localRuntime?.AssetsDirectory ?? _attachedPing?.AssetsDirectory ?? "";
+    public string BackendMode => _localRuntime?.BackendMode ?? _attachedPing?.BackendMode ?? "unknown";
+    public bool HasRunnerLease => _localRuntime?.Ledger.HasRunnerLease ?? (_attachedPing?.HasRunnerLease ?? false);
 
-    private CliEngineClient(EngineRuntime? localRuntime, bool ownsRuntime, EnginePipeClient? pipeClient)
+    private CliEngineClient(
+        EngineRuntime? localRuntime,
+        bool ownsRuntime,
+        EnginePipeClient? pipeClient,
+        PingResult? attachedPing = null)
     {
         _localRuntime = localRuntime;
         _ownsRuntime = ownsRuntime;
         _pipeClient = pipeClient;
+        _attachedPing = attachedPing;
     }
 
     public static CliEngineClient FromLocalRuntime(EngineRuntime runtime)
@@ -38,23 +57,74 @@ public sealed class CliEngineClient : IAsyncDisposable
         string backendMode = "dry-run",
         MaaBackendOptions? maaOptions = null,
         bool enableExecutionHost = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool requireBackendMatch = false)
     {
         var fullRoot = Path.GetFullPath(rootDirectory);
-        var effectivePipe = string.IsNullOrWhiteSpace(pipeName)
-            ? PathHashing.BuildEnginePipeName(fullRoot)
-            : pipeName.Trim();
+        var normalizedBackend = NormalizeBackendMode(backendMode);
+        var explicitPipe = !string.IsNullOrWhiteSpace(pipeName);
+        if (!preferPipe && explicitPipe)
+        {
+            throw new ArgumentException("--pipe cannot be combined with --standalone.", nameof(pipeName));
+        }
+
+        var effectivePipe = explicitPipe
+            ? pipeName!.Trim()
+            : PathHashing.BuildEnginePipeName(fullRoot);
 
         if (preferPipe)
         {
-            var probeClient = new EnginePipeClient(effectivePipe, TimeSpan.FromMilliseconds(400));
-            if (await probeClient.TryPingAsync(cancellationToken).ConfigureAwait(false))
+            var probeClient = new EnginePipeClient(
+                effectivePipe,
+                explicitPipe ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(400));
+
+            PingResult? ping = null;
+            Exception? probeError = null;
+            try
             {
-                return new CliEngineClient(null, ownsRuntime: false, new EnginePipeClient(effectivePipe, TimeSpan.FromSeconds(5)));
+                ping = await probeClient.PingAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                probeError = ex;
+            }
+
+            if (ping is null || !ping.Ok)
+            {
+                if (explicitPipe)
+                {
+                    var detail = probeError?.Message ?? "host.ping returned ok=false";
+                    throw new PipeRpcException(
+                        probeError is PipeRpcException pr ? pr.ErrorCode : "PIPE_UNREACHABLE",
+                        $"Failed to attach to explicit pipe '{effectivePipe}': {detail}",
+                        probeError);
+                }
+            }
+            else
+            {
+                var mustVerifyBackend = requireBackendMatch || !string.Equals(normalizedBackend, "dry-run", StringComparison.Ordinal);
+                if (mustVerifyBackend &&
+                    !string.IsNullOrWhiteSpace(ping.BackendMode) &&
+                    !string.Equals(ping.BackendMode, normalizedBackend, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new PipeRpcException(
+                        "BACKEND_MISMATCH",
+                        $"Pipe '{effectivePipe}' is running backend '{ping.BackendMode}', which does not match requested '{normalizedBackend}'.");
+                }
+
+                return new CliEngineClient(
+                    localRuntime: null,
+                    ownsRuntime: false,
+                    new EnginePipeClient(effectivePipe, TimeSpan.FromSeconds(5)),
+                    attachedPing: ping);
             }
         }
 
-        var runtime = CreateRuntime(fullRoot, assetsDirectory, includeDemoDevices, backendMode, maaOptions, enableExecutionHost);
+        var runtime = CreateRuntime(fullRoot, assetsDirectory, includeDemoDevices, normalizedBackend, maaOptions, enableExecutionHost);
         return new CliEngineClient(runtime, ownsRuntime: true, pipeClient: null);
     }
 
@@ -116,7 +186,9 @@ public sealed class CliEngineClient : IAsyncDisposable
                     all.AddRange(nativeDiagChecks);
                     return all;
                 },
-                enableExecutionHost: enableExecutionHost);
+                enableExecutionHost: enableExecutionHost,
+                taskProjectionHook: DefaultTaskProjectionHook,
+                backendMode: normalizedBackend);
         }
 
         var dryRunNativeDiagChecks = NativeAgentCatalog.Default.BuildDiagnosticChecks(
@@ -168,28 +240,34 @@ public sealed class CliEngineClient : IAsyncDisposable
                 checks.AddRange(dryRunNativeDiagChecks);
                 return checks;
             },
-                enableExecutionHost: enableExecutionHost);
+                enableExecutionHost: enableExecutionHost,
+                taskProjectionHook: DefaultTaskProjectionHook,
+                backendMode: normalizedBackend);
     }
 
     /// <summary>
     /// Routes native handler log lines to stderr and an append-only file under the workspace
-    /// data directory. Previously the CLI runtime passed no Log callback, so every handler
-    /// narration (support selection, formation, etc.) was silently dropped in RPC-stdio runs.
+    /// data directory, synchronized across concurrent native callbacks and rotated safely.
     /// </summary>
-    private static Action<string> CreateNativeHandlerLog(string rootDirectory)
+    public static Action<string> CreateNativeHandlerLog(string rootDirectory)
     {
         string? logPath = null;
         try
         {
-            var dir = Path.Combine(rootDirectory, "data");
+            var dir = Path.Combine(Path.GetFullPath(rootDirectory), "data");
             Directory.CreateDirectory(dir);
-            logPath = Path.Combine(dir, "engine.log");
+            logPath = Path.GetFullPath(Path.Combine(dir, "engine.log"));
         }
         catch
         {
             logPath = null;
         }
+
         var path = logPath;
+        var fileGate = path is not null
+            ? NativeLogFileLocks.GetOrAdd(path, static _ => new object())
+            : null;
+
         return line =>
         {
             try
@@ -200,18 +278,28 @@ public sealed class CliEngineClient : IAsyncDisposable
             {
                 // Stderr may be closed; the file channel below still applies.
             }
-            if (path is null)
+            if (path is null || fileGate is null)
             {
                 return;
             }
             try
             {
-                var info = new FileInfo(path);
-                if (info.Exists && info.Length > 5_000_000)
+                lock (fileGate)
                 {
-                    File.WriteAllText(path, string.Empty);
+                    var info = new FileInfo(path);
+                    if (info.Exists && info.Length > 5_000_000)
+                    {
+                        try
+                        {
+                            File.Move(path, path + ".1", overwrite: true);
+                        }
+                        catch
+                        {
+                            File.WriteAllText(path, string.Empty);
+                        }
+                    }
+                    File.AppendAllText(path, $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff}| {line}{Environment.NewLine}");
                 }
-                File.AppendAllText(path, $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff}| {line}{Environment.NewLine}");
             }
             catch
             {
@@ -312,13 +400,40 @@ public sealed class CliEngineClient : IAsyncDisposable
 
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var waitMs = 5000;
+            if (deadline.HasValue)
+            {
+                var remMs = (int)Math.Ceiling((deadline.Value - DateTimeOffset.UtcNow).TotalMilliseconds);
+                waitMs = remMs <= 0 ? 0 : Math.Clamp(remMs, 1, 5000);
+            }
+
             var events = await _pipeClient!
-                .ReadEventsAsync(new EventsReadRequest(AfterSeq: afterSeq, Limit: 100, IntentId: intentId), cancellationToken)
+                .ReadEventsAsync(
+                    new EventsReadRequest(AfterSeq: afterSeq, Limit: 100, IntentId: intentId, WaitTimeoutMs: waitMs),
+                    cancellationToken)
                 .ConfigureAwait(false);
             afterSeq = events.NextAfterSeq;
             if (events.Events.Count > 0)
             {
                 lastObservedState = events.Events[^1].State;
+            }
+
+            // Drain any remaining tail pages before honoring LatestReceipt or terminal state.
+            while (events.HasMore)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                events = await _pipeClient!
+                    .ReadEventsAsync(
+                        new EventsReadRequest(AfterSeq: afterSeq, Limit: 100, IntentId: intentId, WaitTimeoutMs: 0),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                afterSeq = events.NextAfterSeq;
+                if (events.Events.Count > 0)
+                {
+                    lastObservedState = events.Events[^1].State;
+                }
             }
 
             if (events.LatestReceipt is { } receipt)
@@ -357,9 +472,6 @@ public sealed class CliEngineClient : IAsyncDisposable
                 }
                 return null;
             }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
         }
     }
 

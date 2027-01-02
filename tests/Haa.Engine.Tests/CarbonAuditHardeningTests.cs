@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haa.Cli;
 using Haa.Engine.Abstractions;
+using Haa.Engine.Ipc;
 using Haa.Engine.Maa;
 
 namespace Haa.Engine.Tests;
@@ -51,6 +52,8 @@ public static class CarbonAuditHardeningTests
         runner.AddAsync("CarbonAudit P2-1: StdioRpcServer enforces PermissionPolicy forbidden keys across run.preview and plan.ap", TestStdioRpcForbiddenKeyEnforcementAsync);
         runner.Add("CarbonAudit P1-3: NativeMaaSessionAdapter defers pin release on re-registration and destroys tasker before controller", TestMaaLifetimeAndControllerTeardown);
         runner.Add("CarbonAudit P2-5: TaskDraft per-task MaxRuns/MaxSpentAp compiles strict per-stage limits and MaaBudgetPayload preserves tighter caps", TestPerTaskBudgetCompilationAndClamp);
+        runner.Add("B1: TaskDraft with both MaxRuns & MaxSpentAp applies both, and MaaBudgetPayload preserves explicit maxRuns=0", TestBothTaskBudgetsAndZeroMaxRunsPreserved);
+        runner.AddAsync("B2: host.ping fields, fail-closed --pipe & backend mismatch, runner.lease submit gate, and haa cancel non-host", TestHostPingFailClosedPipeAndLeaseAsync);
     }
 
     private static void TestCatalogOverrideHardeningAndDefaultCases()
@@ -456,7 +459,11 @@ public static class CarbonAuditHardeningTests
     {
         using var ws = new TempWorkspace("haa_ca_p25");
         var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
-        var service = new RunPreviewService(new CatalogLoader(), assets, rootDirectory: ws.Root);
+        var service = new RunPreviewService(
+            new CatalogLoader(),
+            assets,
+            rootDirectory: ws.Root,
+            taskProjectionHook: CliEngineClient.DefaultTaskProjectionHook);
 
         var draft = new RunDraft(
             Tasks:
@@ -523,5 +530,156 @@ public static class CarbonAuditHardeningTests
         var badPreview = service.Preview(badDraft);
         Assert.True(!badPreview.Ok, "Expected bad preview to fail.");
         Assert.True(badPreview.Errors.Any(e => e.Code == "INVALID_TASK_BUDGET" && e.FieldName == "maxRuns"), "Expected INVALID_TASK_BUDGET for maxRuns.");
+    }
+
+    private static void TestBothTaskBudgetsAndZeroMaxRunsPreserved()
+    {
+        using var ws = new TempWorkspace("haa_b1_both");
+        var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+        var service = new RunPreviewService(
+            new CatalogLoader(),
+            assets,
+            rootDirectory: ws.Root,
+            taskProjectionHook: CliEngineClient.DefaultTaskProjectionHook);
+
+        var draft = new RunDraft(
+            Tasks:
+            [
+                new TaskDraft(
+                    "Combat.Entry",
+                    new Dictionary<string, OptionValue>(StringComparer.Ordinal)
+                    {
+                        ["choose_stage_AP"] = new() { Value = "stage.coin.n3" }
+                    },
+                    MaxRuns: 2,
+                    MaxSpentAp: 45)
+            ],
+            Budget: new RunBudget(MaxSpentAp: 90, MaxRuns: 5, AllowPremium: false),
+            LanguageCode: "zh_cn");
+
+        var preview = service.Preview(draft);
+        Assert.True(preview.Ok, string.Join("; ", preview.Errors.Select(e => e.Message)));
+        var po = JsonNode.Parse(preview.Commitment!.Tasks[0].PipelineOverrideJson)!.AsObject();
+        var preDrink = po["Global.AutoCombat.PreDrink"]!["action"]!["param"]!["custom_action_param"]!.AsObject();
+        Assert.Equal(2, po["Global.AutoCombat.Count"]!["action"]!["param"]!["custom_action_param"]!.GetValue<int>());
+        Assert.Equal("challenge_count", preDrink["challenge_goal_mode"]!.GetValue<string>());
+        Assert.Equal(2, preDrink["challenge_goal_value"]!.GetValue<int>());
+        Assert.Equal(45, preDrink["target_ap"]!.GetValue<int>());
+
+        // MaaBudgetPayloadBuilder.EnsurePipelineBudgetOverride must NOT overwrite explicit max_runs=0.
+        var zeroOverride = """{"Global.AutoCombat.Budget":{"action":{"param":{"custom_action_param":{"max_runs":0,"max_spent_ap":0}}}}}""";
+        var ensured = MaaBudgetPayloadBuilder.EnsurePipelineBudgetOverride(
+            zeroOverride,
+            new RunBudget(MaxSpentAp: 100, MaxRuns: 5));
+        var ensuredObj = JsonNode.Parse(ensured)!.AsObject();
+        var budgetParam = ensuredObj["Global.AutoCombat.Budget"]!["action"]!["param"]!["custom_action_param"]!.AsObject();
+        Assert.Equal(0, budgetParam["max_runs"]!.GetValue<int>());
+        Assert.Equal(0, budgetParam["max_spent_ap"]!.GetValue<int>());
+    }
+
+    private static async Task TestHostPingFailClosedPipeAndLeaseAsync()
+    {
+        using var ws = new TempWorkspace("haa_b2_lease");
+        var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+
+        // 1. Primary host holds runner.lease; PingResult & StdioRpcServer host.ping expose handshake fields.
+        var pipeName = $"HAA_B2_TEST_{Guid.NewGuid():N}";
+        await using var hostRuntime = CliEngineClient.CreateRuntime(ws.Root, assets, backendMode: "sim");
+        Assert.True(hostRuntime.Ledger.HasRunnerLease);
+        await using var pipeServer = new EnginePipeServer(hostRuntime, pipeName);
+        pipeServer.Start();
+
+        var pipeClient = new EnginePipeClient(pipeName, TimeSpan.FromSeconds(5));
+        var ping = await pipeClient.PingAsync();
+        Assert.True(ping.Ok);
+        Assert.Equal("sim", ping.BackendMode);
+        Assert.Equal(true, ping.HasRunnerLease);
+        Assert.Equal(Path.GetFullPath(ws.Root), ping.RootDirectory);
+        Assert.Equal(Path.GetFullPath(assets), ping.AssetsDirectory);
+
+        // StdioRpcServer host.ping aligns with PingResult fields.
+        var rpcOut = new StringWriter();
+        var rpc = new StdioRpcServer(CliEngineClient.FromLocalRuntime(hostRuntime), PermissionPolicy.ReadOnly, TextWriter.Null);
+        await rpc.RunAsync(new StringReader("""{"jsonrpc":"2.0","id":1,"method":"host.ping","params":{}}""" + "\n"), rpcOut);
+        var rpcPing = JsonNode.Parse(rpcOut.ToString().Trim())!["result"]!.AsObject();
+        Assert.Equal("sim", rpcPing["backendMode"]!.GetValue<string>());
+        Assert.Equal(true, rpcPing["hasRunnerLease"]!.GetValue<bool>());
+        Assert.Equal(Path.GetFullPath(ws.Root), rpcPing["rootDirectory"]!.GetValue<string>());
+        Assert.Equal(Path.GetFullPath(assets), rpcPing["assetsDirectory"]!.GetValue<string>());
+
+        // 2. Explicit --pipe unreachable fails closed instead of falling back to standalone dry-run.
+        var unreachableThrew = false;
+        try
+        {
+            await CliEngineClient.ConnectOrCreateStandaloneAsync(
+                ws.Root,
+                assets,
+                pipeName: $"HAA_NO_SUCH_PIPE_{Guid.NewGuid():N}",
+                preferPipe: true);
+        }
+        catch (PipeRpcException ex) when (ex.ErrorCode == "PIPE_UNREACHABLE")
+        {
+            unreachableThrew = true;
+        }
+        Assert.True(unreachableThrew, "Explicit unreachable pipe must fail closed with PIPE_UNREACHABLE.");
+
+        // 3. Backend mismatch on explicit attach fails closed with BACKEND_MISMATCH.
+        var mismatchThrew = false;
+        try
+        {
+            await CliEngineClient.ConnectOrCreateStandaloneAsync(
+                ws.Root,
+                assets,
+                pipeName: pipeName,
+                preferPipe: true,
+                backendMode: "maa",
+                requireBackendMatch: true);
+        }
+        catch (PipeRpcException ex) when (ex.ErrorCode == "BACKEND_MISMATCH")
+        {
+            mismatchThrew = true;
+        }
+        Assert.True(mismatchThrew, "Requested backend mismatch must fail closed with BACKEND_MISMATCH.");
+
+        // 4. Non-lease RunCoordinator rejects new submits with RUNNER_LEASE_UNAVAILABLE while allowing idempotent replay.
+        var preview = hostRuntime.Coordinator.Preview(new RunDraft(
+            Tasks:
+            [
+                new TaskDraft("Combat.Entry", new Dictionary<string, OptionValue>
+                {
+                    ["choose_stage_AP"] = new() { Value = "stage.coin.n3" }
+                })
+            ]));
+        Assert.True(preview.Ok);
+        var digest = preview.Commitment!.ContentDigest;
+        var hostSubmit = await hostRuntime.Coordinator.SubmitAsync(new RunSubmitRequest(digest, "b2-replay-key", "test"));
+        Assert.True(hostSubmit.Ok);
+        await hostRuntime.Coordinator.WaitForTerminalAsync(hostSubmit.IntentId!, TimeSpan.FromSeconds(5));
+
+        await using var nonLeaseRuntime = new EngineRuntime(ws.Root, assets, enableExecutionHost: false);
+        Assert.False(nonLeaseRuntime.Ledger.HasRunnerLease);
+        var rejectedNew = await nonLeaseRuntime.Coordinator.SubmitAsync(new RunSubmitRequest(digest, "b2-new-key", "test"));
+        Assert.False(rejectedNew.Ok);
+        Assert.Equal("RUNNER_LEASE_UNAVAILABLE", rejectedNew.ErrorCode);
+
+        var replayWithoutLease = await nonLeaseRuntime.Coordinator.SubmitAsync(new RunSubmitRequest(digest, "b2-replay-key", "test"));
+        Assert.True(replayWithoutLease.Ok);
+        Assert.True(replayWithoutLease.IdempotentReplay);
+        Assert.Equal(hostSubmit.IntentId, replayWithoutLease.IntentId);
+
+        // 5. haa cancel passes enableExecutionHost: false and does not clobber hostRunning intents.
+        var prevOut = Console.Out;
+        try
+        {
+            using var cancelOut = new StringWriter();
+            Console.SetOut(cancelOut);
+            var cancelCode = await Haa.Cli.Program.Main(["cancel", "--root", ws.Root, "--intent", hostSubmit.IntentId!]);
+            Assert.Equal(0, cancelCode);
+        }
+        finally
+        {
+            Console.SetOut(prevOut);
+        }
+        Assert.True(hostRuntime.Ledger.HasRunnerLease);
     }
 }

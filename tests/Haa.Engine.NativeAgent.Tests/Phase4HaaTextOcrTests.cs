@@ -469,10 +469,8 @@ internal static class Phase4HaaTextOcrTests
             return new HaaTextReadResult(HaaTextStatus.Accepted, txt, 0.95f, 0.90f, mode, HaaTextReasons.None, 1);
         });
         var formation = new FormationAction(Path.GetTempPath(), modalSessions, tinyOcr: modalEngine);
-        var activeBoxMethod = typeof(FormationAction).GetMethod("FindActiveModalRowBox", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        Assert.NotNull(activeBoxMethod);
         var modalCtx = new StubUtilsOcrContext("unused", default) { SessionKey = "s-en", CachedFrame = modalFrame };
-        var boxResult = (MaaRect?)activeBoxMethod!.Invoke(formation, [modalCtx, modalFrame, "en"]);
+        var boxResult = formation.FindActiveModalRowBox(modalCtx, modalFrame, "en");
         Assert.True(boxResult.HasValue);
         Assert.Equal(FormationAction.TeamModalRowBtnRois[1], boxResult!.Value);
         Assert.Equal(0, modalCtx.UtilsOcrCallCount);
@@ -483,11 +481,11 @@ internal static class Phase4HaaTextOcrTests
     private static Task TestLiveHaaTextOcrBridgeAsync()
     {
         if (!OperatingSystem.IsWindows())
-            return Task.CompletedTask;
+            Assert.Skip("Live HaaTextOcrBridge test requires Windows.");
 
         var liveDir = ResolveLiveHaa32MultiDirectory();
         if (liveDir is null)
-            return Task.CompletedTask;
+            Assert.Skip("Live HAA32-multi directory not found on this host.");
 
         var prevLegacy = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
         var prevOcr = Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR");

@@ -15,7 +15,7 @@ Use this skill whenever an AI agent operates `HAA-engine` through its CLI (`haa`
    ```powershell
    haa serve --root <workspace-dir> --assets <assets-dir> --backend maa --adb <adb.exe> --maa-dir <maa-bin-dir>
    ```
-   `haa serve` holds the exclusive `runner.lease` and binds a current-user, path-scoped Named Pipe (`HAA_ENGINE_<hash>`, `CurrentUserOnly`). `haa mcp` and `haa rpc-stdio` automatically attach to an active pipe or run in isolated read-safe mode (`enableExecutionHost=false` when read-only).
+   `haa serve` holds the exclusive `runner.lease` and binds a current-user, path-scoped Named Pipe (`HAA_ENGINE_<hash>`, `CurrentUserOnly`). `haa mcp` and `haa rpc-stdio` attach to an active pipe or run standalone; explicit `--pipe <name>` and explicit `--backend` fail closed (`PIPE_UNREACHABLE` / `BACKEND_MISMATCH`) instead of falling back to local `dry-run`, and non-lease hosts reject new `run.submit` intents with `RUNNER_LEASE_UNAVAILABLE` while still serving read-only queries and idempotent replays.
 
 2. **Standalone Headless MCP / Simulation (`haa mcp --standalone`)**:
    ```powershell
@@ -35,7 +35,7 @@ Use this skill whenever an AI agent operates `HAA-engine` through its CLI (`haa`
 | --- | --- |
 | *(default)* or `--read-only` | Read-only tools only. Explicit `--read-only` ALWAYS overrides every `--allow-*` flag on the same command line. |
 | `--allow-run` | Unlocks `haa_run_submit` (`run.submit`) and `haa_run_cancel` (`run.cancel`). |
-| `--allow-config-write` | Unlocks `haa_inventory_import` (`inventory.import`) and state/config writes. |
+| `--allow-config-write` | Unlocks `haa_inventory_import` (`inventory.import`), `combat_config.write`/`combat_config.delete`, and state/config writes. |
 | `--allow-screen` | Unlocks `haa_device_capture_screen` (`device.capture_screen`, still blocks auth screens with `AUTH_SCREEN_BLOCKED`). |
 
 **Permanently Prohibited (cannot be unlocked by any flag):**

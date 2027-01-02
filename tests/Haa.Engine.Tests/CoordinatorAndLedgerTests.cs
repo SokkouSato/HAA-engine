@@ -1,4 +1,6 @@
+using Haa.Cli;
 using Haa.Engine.Abstractions;
+using Haa.Engine.Ipc;
 
 namespace Haa.Engine.Tests;
 
@@ -194,5 +196,101 @@ public static class CoordinatorAndLedgerTests
                 Assert.NotNull(page2.LatestReceipt);
             }
         });
+
+        runner.AddAsync("C1: CancelAsync racing with DispatchMarked is never silently dropped (force=false and force=true)", async () =>
+        {
+            using var ws = new TempWorkspace("haa_c1_race");
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+
+            for (var i = 0; i < 10; i++)
+            {
+                var force = (i % 2) == 1;
+                var backend = new ControlledBackend { IgnoreGracefulCancel = force };
+                await using var runtime = new EngineRuntime(ws.Root, assets, backend);
+                var p = runtime.Coordinator.Preview(ValidDraft(2));
+                Assert.True(p.Ok);
+
+                var submit = await runtime.Coordinator.SubmitAsync(
+                    new RunSubmitRequest(p.Commitment!.ContentDigest, $"c1-race-{i}", "test"));
+                Assert.True(submit.Ok);
+                var intentId = submit.IntentId!;
+
+                // Cancel immediately without waiting for StartedSignal, racing DispatchMarked vs ExecuteAsync.
+                var cancel = await runtime.Coordinator.CancelAsync(new RunCancelRequest(intentId, Force: force));
+                Assert.True(cancel.Ok);
+
+                var terminal = await runtime.Coordinator.WaitForTerminalAsync(intentId, TimeSpan.FromSeconds(5));
+                Assert.NotNull(terminal);
+                Assert.True(terminal!.State is RunState.Cancelled or RunState.Stopped,
+                    $"Iteration {i} (force={force}): expected Cancelled or Stopped, got {terminal.State}.");
+            }
+        });
+
+        runner.AddAsync("C3: events.read hides LatestReceipt while HasMore=true, CliEngineClient drains tail pages, and EngineEvent.Stage passes through", async () =>
+        {
+            using var ws = new TempWorkspace("haa_c3_events");
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var backend = new StageEmittingBackend();
+            await using var runtime = new EngineRuntime(ws.Root, assets, backend);
+            var pipeName = $"HAA_C3_TEST_{Guid.NewGuid():N}";
+            await using var pipeServer = new EnginePipeServer(runtime, pipeName);
+            pipeServer.Start();
+
+            var p = runtime.Coordinator.Preview(ValidDraft(1));
+            Assert.True(p.Ok);
+            var submit = await runtime.Coordinator.SubmitAsync(
+                new RunSubmitRequest(p.Commitment!.ContentDigest, "c3-events-key", "test"));
+            Assert.True(submit.Ok);
+            var intentId = submit.IntentId!;
+
+            var terminal = await runtime.Coordinator.WaitForTerminalAsync(intentId, TimeSpan.FromSeconds(5));
+            Assert.NotNull(terminal);
+            Assert.Equal(RunState.Succeeded, terminal!.State);
+
+            // Page 1 with limit=2 must have HasMore=true and LatestReceipt=null so consumers don't stop early.
+            var page1 = runtime.Coordinator.ReadEvents(new EventsReadRequest(AfterSeq: 0, Limit: 2, IntentId: intentId));
+            Assert.Equal(2, page1.Events.Count);
+            Assert.True(page1.HasMore);
+            Assert.Null(page1.LatestReceipt);
+
+            // Drain remaining pages -> last page has HasMore=false and LatestReceipt!=null, plus preserved Stage.
+            var allEvents = new List<RunEventRecord>(page1.Events);
+            var cursor = page1.NextAfterSeq;
+            EventsReadResult lastPage;
+            do
+            {
+                lastPage = runtime.Coordinator.ReadEvents(new EventsReadRequest(AfterSeq: cursor, Limit: 2, IntentId: intentId));
+                allEvents.AddRange(lastPage.Events);
+                cursor = lastPage.NextAfterSeq;
+            }
+            while (lastPage.HasMore);
+
+            Assert.False(lastPage.HasMore);
+            Assert.NotNull(lastPage.LatestReceipt);
+            Assert.True(allEvents.Any(e => e.EventType == "custom.stage" && e.Stage == "preflight"),
+                "EngineEvent.Stage must be preserved on RunEventRecord.");
+
+            // CliEngineClient.WaitForTerminalAsync over pipe must drain all pages cleanly.
+            await using var cliClient = await CliEngineClient.ConnectOrCreateStandaloneAsync(ws.Root, pipeName: pipeName);
+            var summary = await cliClient.WaitForTerminalAsync(intentId, TimeSpan.FromSeconds(5));
+            Assert.NotNull(summary);
+            Assert.Equal(RunState.Succeeded, summary!.State);
+            Assert.NotNull(summary.Receipt);
+        });
+    }
+
+    private sealed class StageEmittingBackend : IExecutionBackend
+    {
+        public Task<BackendExecutionResult> ExecuteAsync(ExecutionContextInfo context, CancellationToken gracefulCancellationToken)
+        {
+            var now = DateTimeOffset.UtcNow;
+            context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "preflight", "STAGE_1", "step 1", now));
+            context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "running", "STAGE_2", "step 2", now.AddMilliseconds(1)));
+            context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "teardown", "STAGE_3", "step 3", now.AddMilliseconds(2)));
+            return Task.FromResult(new BackendExecutionResult(true, false, "COMPLETED", "All stages done."));
+        }
+
+        public Task ForceStopAsync(string intentId, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
     }
 }

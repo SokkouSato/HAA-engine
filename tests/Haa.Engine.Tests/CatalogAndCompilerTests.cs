@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Haa.Cli;
 using Haa.Engine.Abstractions;
 
 namespace Haa.Engine.Tests;
@@ -163,9 +164,12 @@ public static class CatalogAndCompilerTests
     {
         runner.Add("Catalog: real HAA-wt-exp-lite assets cross-language load and strict compile", () =>
         {
-            const string realAssets = @"D:\agywork\HAA-wt-exp-lite\assets";
+            var legacyRoot = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
+            var realAssets = !string.IsNullOrWhiteSpace(legacyRoot)
+                ? Path.Combine(legacyRoot, "assets")
+                : @"D:\agywork\HAA-wt-exp-lite\assets";
             if (!Directory.Exists(realAssets))
-                return; // Skip gracefully on CI environments without sibling repo.
+                Assert.Skip($"Sibling assets directory not found: '{realAssets}'.");
 
             var loader = new CatalogLoader();
             var langs = new[] { "zh_cn", "en_us", "ja_jp", "zh_tw" };
@@ -345,7 +349,10 @@ public static class CatalogAndCompilerTests
         {
             using var ws = new TempWorkspace();
             var assets = CreateSyntheticAssets(ws.Root);
-            var preview = new RunPreviewService(new CatalogLoader(), assets);
+            var preview = new RunPreviewService(
+                new CatalogLoader(),
+                assets,
+                taskProjectionHook: CliEngineClient.DefaultTaskProjectionHook);
 
             var draft = new RunDraft(
                 Tasks:
@@ -388,6 +395,68 @@ public static class CatalogAndCompilerTests
             var badBudget = preview.Preview(draft with { Budget = new RunBudget(AllowPremium: true) });
             Assert.False(badBudget.Ok);
             Assert.True(badBudget.Errors.Any(e => e.Code == "PREMIUM_SPEND_FORBIDDEN"));
+        });
+
+        runner.AddAsync("GenericCatalog: minimal Panel.Open catalog previews & executes without CapabilityFileMissing, Global.AutoCombat.Budget, or data/inventory", async () =>
+        {
+            using var ws = new TempWorkspace("haa_generic_panel");
+            var assets = Path.Combine(ws.Root, "assets");
+            Directory.CreateDirectory(assets);
+            File.WriteAllText(Path.Combine(assets, "interface.json"), """
+            {
+              "interface_version": 2,
+              "name": "GenericPanelApp",
+              "version": "1.0.0",
+              "task": [
+                {
+                  "name": "Open Panel",
+                  "entry": "Panel.Open",
+                  "option": ["panel_mode"]
+                }
+              ],
+              "option": {
+                "panel_mode": {
+                  "type": "select",
+                  "default_case": "main",
+                  "cases": [
+                    {
+                      "name": "main",
+                      "pipeline_override": {
+                        "Panel.Open": { "focus": true }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            """);
+
+            await using var runtime = CliEngineClient.CreateRuntime(ws.Root, assets);
+            var described = runtime.DescribeCatalog();
+            Assert.Equal(1, described.Tasks.Count);
+            Assert.False(described.Diagnostics.Any(d => d.Code == "CapabilityFileMissing"),
+                "Generic catalog without task_capabilities.json must not emit CapabilityFileMissing warning.");
+            Assert.False(Directory.Exists(Path.Combine(ws.Root, "data", "inventory")),
+                "Inventory directory must not be eagerly created before inventory access.");
+
+            var preview = runtime.Coordinator.Preview(new RunDraft(
+                Tasks: [new TaskDraft("Panel.Open")],
+                Budget: new RunBudget(MaxRuns: 1)));
+            Assert.True(preview.Ok, string.Join("; ", preview.Errors.Select(e => e.Message)));
+            Assert.False(preview.Warnings.Any(w => w.Code == "CapabilityFileMissing"));
+            var po = preview.Commitment!.Tasks[0].PipelineOverrideJson;
+            Assert.False(po.Contains("Global.AutoCombat.Budget", StringComparison.Ordinal),
+                "Generic catalog must not receive Global.AutoCombat.Budget injection.");
+            Assert.Contains("Panel.Open", po);
+
+            var submit = await runtime.Coordinator.SubmitAsync(
+                new RunSubmitRequest(preview.Commitment.ContentDigest, "generic-panel-1", "test"));
+            Assert.True(submit.Ok, submit.Message);
+            var terminal = await runtime.Coordinator.WaitForTerminalAsync(submit.IntentId!, TimeSpan.FromSeconds(5));
+            Assert.NotNull(terminal);
+            Assert.Equal(RunState.Succeeded, terminal!.State);
+            Assert.False(Directory.Exists(Path.Combine(ws.Root, "data", "inventory")),
+                "Executing a generic catalog must not create data/inventory.");
         });
     }
 }

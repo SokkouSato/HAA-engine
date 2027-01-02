@@ -366,33 +366,36 @@ public static class PreviewPersistenceAndStandaloneSubmitTests
 
             var pipeName = $"HAA_TEST_SUBMIT_{Guid.NewGuid():N}";
             var backend = new ControlledBackend();
-            await using var runtime = new EngineRuntime(ws.Root, assets, backend);
-            await using var server = new EnginePipeServer(runtime, pipeName);
-            server.Start();
+            string digest;
+            await using (var runtime = new EngineRuntime(ws.Root, assets, backend))
+            await using (var server = new EnginePipeServer(runtime, pipeName))
+            {
+                server.Start();
 
-            var (previewCode, previewJson) = await RunCliAsync(["preview", "--root", ws.Root, "--assets", assets, "--pipe", pipeName, "--draft", draftPath]);
-            Assert.Equal(0, previewCode);
-            var previewRes = JsonSerializer.Deserialize(previewJson, EngineJsonContext.Default.RunPreviewResult)!;
-            var digest = previewRes.Commitment!.ContentDigest;
+                var (previewCode, previewJson) = await RunCliAsync(["preview", "--root", ws.Root, "--assets", assets, "--pipe", pipeName, "--draft", draftPath]);
+                Assert.Equal(0, previewCode);
+                var previewRes = JsonSerializer.Deserialize(previewJson, EngineJsonContext.Default.RunPreviewResult)!;
+                digest = previewRes.Commitment!.ContentDigest;
 
-            // Default pipe-attached submit (no --wait) returns immediately while backend is still blocked.
-            var (asyncCode, asyncJson) = await RunCliAsync([
-                "submit",
-                "--root", ws.Root,
-                "--pipe", pipeName,
-                "--digest", digest,
-                "--key", "pipe-async-key-1"
-            ]);
-            Assert.Equal(0, asyncCode);
-            var asyncRes = JsonSerializer.Deserialize(asyncJson, EngineJsonContext.Default.RunSubmitResult)!;
-            Assert.True(asyncRes.Ok);
-            Assert.Equal(RunState.Pending, asyncRes.State);
+                // Default pipe-attached submit (no --wait) returns immediately while backend is still blocked.
+                var (asyncCode, asyncJson) = await RunCliAsync([
+                    "submit",
+                    "--root", ws.Root,
+                    "--pipe", pipeName,
+                    "--digest", digest,
+                    "--key", "pipe-async-key-1"
+                ]);
+                Assert.Equal(0, asyncCode);
+                var asyncRes = JsonSerializer.Deserialize(asyncJson, EngineJsonContext.Default.RunSubmitResult)!;
+                Assert.True(asyncRes.Ok);
+                Assert.Equal(RunState.Pending, asyncRes.State);
 
-            // Release backend so first run completes, then test --wait on a second dry-run server.
-            await backend.StartedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            backend.CompleteSignal.TrySetResult(new BackendExecutionResult(true, false, "COMPLETED", "Done"));
-            var firstTerminal = await runtime.Coordinator.WaitForTerminalAsync(asyncRes.IntentId!, TimeSpan.FromSeconds(5));
-            Assert.Equal(RunState.Succeeded, firstTerminal!.State);
+                // Release backend so first run completes, then test --wait on a second dry-run server.
+                await backend.StartedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                backend.CompleteSignal.TrySetResult(new BackendExecutionResult(true, false, "COMPLETED", "Done"));
+                var firstTerminal = await runtime.Coordinator.WaitForTerminalAsync(asyncRes.IntentId!, TimeSpan.FromSeconds(5));
+                Assert.Equal(RunState.Succeeded, firstTerminal!.State);
+            }
 
             var pipeName2 = $"HAA_TEST_SUBMIT_WAIT_{Guid.NewGuid():N}";
             await using var runtime2 = new EngineRuntime(ws.Root, assets);

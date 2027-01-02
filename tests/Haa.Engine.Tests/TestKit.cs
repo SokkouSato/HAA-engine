@@ -4,6 +4,8 @@ namespace Haa.Engine.Tests;
 
 public sealed class AssertException(string message) : Exception(message);
 
+public sealed class TestSkippedException(string reason) : Exception(reason);
+
 public static class Assert
 {
     public static void True(bool condition, string? message = null)
@@ -41,6 +43,9 @@ public static class Assert
         if (value is not null)
             throw new AssertException(message ?? $"Expected null, got '{value}'.");
     }
+
+    public static void Skip(string reason)
+        => throw new TestSkippedException(reason);
 
     public static void Contains(string expectedSubstring, string? actual, string? message = null)
     {
@@ -87,6 +92,7 @@ public sealed class TestRunner
     {
         var sw = Stopwatch.StartNew();
         var passed = 0;
+        var skipped = 0;
         var failed = 0;
 
         foreach (var (name, body) in _tests)
@@ -97,6 +103,11 @@ public sealed class TestRunner
                 passed++;
                 Console.WriteLine($"  [PASS] {name}");
             }
+            catch (TestSkippedException ex)
+            {
+                skipped++;
+                Console.WriteLine($"  [SKIP] {name}: {ex.Message}");
+            }
             catch (Exception ex)
             {
                 failed++;
@@ -105,7 +116,7 @@ public sealed class TestRunner
         }
 
         sw.Stop();
-        Console.WriteLine($"Haa.Engine.Tests: {passed}/{passed + failed} passed ({sw.ElapsedMilliseconds} ms)");
+        Console.WriteLine($"Haa.Engine.Tests: {passed}/{passed + failed} passed, {skipped} skipped ({sw.ElapsedMilliseconds} ms)");
         return failed == 0 ? 0 : 1;
     }
 }

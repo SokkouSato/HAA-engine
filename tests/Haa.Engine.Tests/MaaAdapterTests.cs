@@ -360,7 +360,7 @@ public static class MaaAdapterTests
         {
             using var job = new WindowsJobObject();
             if (!OperatingSystem.IsWindows())
-                return;
+                Assert.Skip("WindowsJobObject requires Windows.");
 
             Assert.True(job.IsCreated, "Expected Windows Job Object handle to be created.");
 

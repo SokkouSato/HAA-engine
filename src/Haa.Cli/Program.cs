@@ -189,6 +189,7 @@ public static class Program
         var demoDevices = HasFlag(args, "--demo-devices");
         var compactSchemas = HasFlag(args, "--compact-schemas");
         var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var explicitBackend = HasOption(args, "--backend");
         var maaOptions = ReadMaaOptions(args, assets);
 
         // Explicit --read-only ALWAYS overrides --allow-run / --allow-config-write / --allow-screen.
@@ -202,7 +203,8 @@ public static class Program
             includeDemoDevices: demoDevices,
             backendMode: backendMode,
             maaOptions: maaOptions,
-            enableExecutionHost: policy.AllowRun);
+            enableExecutionHost: policy.AllowRun,
+            requireBackendMatch: explicitBackend);
 
         Console.Error.WriteLine(
             $"[haa-mcp] Ready (mode={client.TransportMode}, backend={backendMode}, compact={compactSchemas}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
@@ -221,6 +223,7 @@ public static class Program
         var standaloneOnly = HasFlag(args, "--standalone");
         var demoDevices = HasFlag(args, "--demo-devices");
         var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var explicitBackend = HasOption(args, "--backend");
         var maaOptions = ReadMaaOptions(args, assets);
         var policy = PermissionPolicy.FromCliArgs(args);
 
@@ -232,7 +235,8 @@ public static class Program
             includeDemoDevices: demoDevices,
             backendMode: backendMode,
             maaOptions: maaOptions,
-            enableExecutionHost: policy.AllowRun);
+            enableExecutionHost: policy.AllowRun,
+            requireBackendMatch: explicitBackend);
 
         Console.Error.WriteLine(
             $"[haa-rpc-stdio] Ready (mode={client.TransportMode}, backend={backendMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
@@ -313,6 +317,7 @@ public static class Program
         var waitFlag = HasFlag(args, "--wait");
         var standaloneOnly = HasFlag(args, "--standalone");
         var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var explicitBackend = HasOption(args, "--backend");
         var maaOptions = ReadMaaOptions(args, assets);
         if (string.IsNullOrWhiteSpace(digest) || string.IsNullOrWhiteSpace(key))
             return Fail("--digest <sha256> and --key <idempotencyKey> are required.");
@@ -337,7 +342,8 @@ public static class Program
             pipeName: pipe,
             preferPipe: !standaloneOnly,
             backendMode: backendMode,
-            maaOptions: maaOptions);
+            maaOptions: maaOptions,
+            requireBackendMatch: explicitBackend);
         var res = await client.SubmitAsync(new RunSubmitRequest(digest, key, "cli"));
         if (!res.Ok || string.IsNullOrWhiteSpace(res.IntentId))
         {
@@ -506,7 +512,7 @@ public static class Program
         if (string.IsNullOrWhiteSpace(intentId))
             return Fail("--intent <intentId> is required.");
 
-        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe);
+        await using var client = await CliEngineClient.ConnectOrCreateStandaloneAsync(root, assets, pipe, enableExecutionHost: false);
         var res = await client.CancelAsync(new RunCancelRequest(intentId, force));
         Console.WriteLine(JsonSerializer.Serialize(res, EngineJsonContext.Default.RunCancelResult));
         return res.Ok ? 0 : 2;
@@ -929,6 +935,11 @@ public static class Program
 
     private static bool HasFlag(string[] args, string name)
         => args.Any(a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase));
+
+    private static bool HasOption(string[] args, string name)
+        => args.Any(a =>
+            string.Equals(a, name, StringComparison.OrdinalIgnoreCase) ||
+            a.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase));
 
     private static int Fail(string message)
     {
