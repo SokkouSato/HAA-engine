@@ -130,6 +130,7 @@ internal static class Phase4HaaTextOcrTests
         tests.Add(("Phase4: Wave4TextOcrModule keeps auto=17 while all=18 and supports literal, regex, and UtilsOCR fallback", TestWave4ModuleAndRecognizerAsync));
         tests.Add(("Phase4: HAA32-multi two-stage multi-line OCR, detector retry, and open-text OutOfVocab retry with no MaaFramework OCR fallback", TestTwoStageMultiLineAndFallbackAsync));
         tests.Add(("Phase4: HaaTextOcr substring expected semantics, fullwidth normalization, literal override, and stem guard", TestSubstringMatchingAndNormalizationAsync));
+        tests.Add(("Phase4: HaaTextOcr fails closed on empty/whitespace expected while preserving omitted and [] unconstrained reads", TestEmptyExpectedFailClosedAsync));
         tests.Add(("Phase4: Formation, CombatDrink, QuestSelect, and SelectSupport route multi-lang & Digits head via IHaaTextOcrEngine", TestMultiLanguageAndDigitsActionRoutingAsync));
         tests.Add(("Phase4: HaaTextOcrBridge live C-ABI smoke, 5-head output, geometry guard, and SafeHandle cleanup", TestLiveHaaTextOcrBridgeAsync));
     }
@@ -678,6 +679,93 @@ internal static class Phase4HaaTextOcrTests
         Assert.Equal(8, eightBoxEngine.Calls.Count);
         foreach (var call in eightBoxEngine.Calls)
             Assert.Equal((string?)null, call.Expected);
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestEmptyExpectedFailClosedAsync()
+    {
+        const int width = 1280;
+        const int height = 720;
+        var frame = new MaaBgrFrame(new byte[width * height * 3], width, height, 3);
+        var sessions = new NativeSessionStore();
+        var singleRoi = new MaaRect(100, 120, 220, 44);
+        var multiRoi = new MaaRect(100, 100, 400, 300);
+        var detectedBox = new MaaRect(120, 160, 180, 40);
+
+        using var engine = new FakeMultiHeadOcrEngine(true, (_, _, _, _) =>
+            new HaaTextReadResult(HaaTextStatus.Accepted, "商店", 0.98f, 0.95f, HaaTextMode.Ui, HaaTextReasons.None, 1));
+        var reco = new HaaTextOcrRecognizer(sessions, () => engine);
+
+        // 1. Explicit empty / whitespace expected must fail closed with zero OCR calls
+        string[] invalidParams =
+        [
+            """{"expected":[""]}""",
+            """{"expected":""}""",
+            """{"expected":["  "]}""",
+            """{"expected":"   "}"""
+        ];
+
+        foreach (var customParam in invalidParams)
+        {
+            engine.Calls.Clear();
+            var singleCtx = new StubUtilsOcrContext("商店", singleRoi) { CachedFrame = frame };
+            var singleRes = reco.Analyze(singleCtx, new MaaRecognitionParam(
+                40, "Dungeon.Activity.Choice", HaaTextOcrRecognizer.HandlerName, customParam, frame, singleRoi));
+            Assert.False(singleRes.Matched);
+            Assert.Equal(0, engine.Calls.Count);
+            Assert.Equal(0, singleCtx.UtilsOcrCallCount);
+
+            var multiCtx = new StubUtilsOcrContext("商店", detectedBox)
+            {
+                CachedFrame = frame,
+                DetectedItems = [new MaaOcrItem("商店", detectedBox, 0.99)]
+            };
+            var multiRes = reco.Analyze(multiCtx, new MaaRecognitionParam(
+                41, "Dungeon.Activity.Choice.Multi", HaaTextOcrRecognizer.HandlerName, customParam, frame, multiRoi));
+            Assert.False(multiRes.Matched);
+            Assert.Equal(0, engine.Calls.Count);
+            Assert.Equal(0, multiCtx.UtilsOcrCallCount);
+        }
+
+        // 2. Omitted "expected" and explicit empty array [] must preserve unconstrained best read
+        string[] unconstrainedParams =
+        [
+            "{}",
+            """{"expected":[]}"""
+        ];
+
+        foreach (var customParam in unconstrainedParams)
+        {
+            engine.Calls.Clear();
+            var singleCtx = new StubUtilsOcrContext("商店", singleRoi) { CachedFrame = frame };
+            var singleRes = reco.Analyze(singleCtx, new MaaRecognitionParam(
+                42, "Unconstrained.Single", HaaTextOcrRecognizer.HandlerName, customParam, frame, singleRoi));
+            Assert.True(singleRes.Matched);
+            Assert.Equal(1, engine.Calls.Count);
+            Assert.Equal("商店", JsonNode.Parse(singleRes.DetailJson)!.AsObject()["text"]!.GetValue<string>());
+
+            engine.Calls.Clear();
+            var multiCtx = new StubUtilsOcrContext("商店", detectedBox)
+            {
+                CachedFrame = frame,
+                DetectedItems = [new MaaOcrItem("商店", detectedBox, 0.99)]
+            };
+            var multiRes = reco.Analyze(multiCtx, new MaaRecognitionParam(
+                43, "Unconstrained.Multi", HaaTextOcrRecognizer.HandlerName, customParam, frame, multiRoi));
+            Assert.True(multiRes.Matched);
+            Assert.Equal(detectedBox, multiRes.Box);
+            Assert.Equal(1, engine.Calls.Count);
+            Assert.Equal("商店", JsonNode.Parse(multiRes.DetailJson)!.AsObject()["text"]!.GetValue<string>());
+        }
+
+        // 3. Mixed array containing empty entry alongside a valid entry still matches the valid entry
+        engine.Calls.Clear();
+        var mixedCtx = new StubUtilsOcrContext("商店", singleRoi) { CachedFrame = frame };
+        var mixedRes = reco.Analyze(mixedCtx, new MaaRecognitionParam(
+            44, "Mixed.Expected", HaaTextOcrRecognizer.HandlerName, """{"expected":["","商店"]}""", frame, singleRoi));
+        Assert.True(mixedRes.Matched);
+        Assert.Equal(1, engine.Calls.Count);
 
         return Task.CompletedTask;
     }

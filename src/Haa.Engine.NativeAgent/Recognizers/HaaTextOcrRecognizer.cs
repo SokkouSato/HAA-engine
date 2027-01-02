@@ -53,7 +53,10 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
 
         var paramObj = ParseParamObject(param.CustomRecognitionParam);
         var roi = ResolveRoi(paramObj, param.Roi, param.Frame);
-        var expected = ReadExpectedList(paramObj?["expected"]);
+        var (expected, hasInvalidEmptyExpected) = ReadExpectedList(paramObj?["expected"]);
+        if (hasInvalidEmptyExpected)
+            return NoMatch();
+
         var mode = ParseMode(ReadString(paramObj?["mode"]));
         var language = ResolveLanguage(ReadString(paramObj?["lang"]), context.SessionKey);
         var minConf = ReadFloat(paramObj?["min_conf"] ?? paramObj?["threshold"], defaultValue: 0f);
@@ -615,28 +618,36 @@ public sealed class HaaTextOcrRecognizer : IMaaCustomRecognizer
         }
     }
 
-    private static IReadOnlyList<string> ReadExpectedList(JsonNode? node)
+    private static (IReadOnlyList<string> Expected, bool HasInvalidEmptyExpected) ReadExpectedList(JsonNode? node)
     {
+        if (node is null)
+            return ([], false);
+
         if (node is JsonValue jv && jv.GetValueKind() == JsonValueKind.String)
         {
             var s = jv.GetValue<string>();
-            return string.IsNullOrEmpty(s) ? [] : [s];
+            return string.IsNullOrWhiteSpace(s) ? ([], true) : ([s], false);
         }
+
         if (node is JsonArray arr)
         {
+            if (arr.Count == 0)
+                return ([], false);
+
             var items = new List<string>(arr.Count);
             foreach (var item in arr)
             {
                 if (item is JsonValue sv && sv.GetValueKind() == JsonValueKind.String)
                 {
                     var s = sv.GetValue<string>();
-                    if (!string.IsNullOrEmpty(s))
+                    if (!string.IsNullOrWhiteSpace(s))
                         items.Add(s);
                 }
             }
-            return items;
+            return items.Count == 0 ? ([], true) : (items, false);
         }
-        return [];
+
+        return ([], false);
     }
 
     private static string? ReadString(JsonNode? node)
