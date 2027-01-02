@@ -81,9 +81,13 @@ public static class CombatConfigStore
         if (!TryResolveSafePath(dir, trimmedName, out var target))
             return Fail("INVALID_NAME", "name escapes auto_combat directory.");
 
+        if (!Directory.Exists(dir))
+            return Fail("NOT_FOUND", $"No combat config named '{trimmedName}'.");
+
         using var _ = WorkspaceFileLock.Acquire(GetLockPath(dir));
         if (!File.Exists(target)) return Fail("NOT_FOUND", $"No combat config named '{trimmedName}'.");
-        AtomicFileWriter.DeleteWithRetry(target);
+        if (!AtomicFileWriter.DeleteWithRetry(target))
+            return Fail("DELETE_FAILED", $"Failed to delete combat config '{trimmedName}'.");
         return new JsonObject
         {
             ["ok"] = true,

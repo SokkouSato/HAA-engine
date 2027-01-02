@@ -6,7 +6,8 @@ public sealed record EngineEvent(
     string Stage,
     string ReasonCode,
     string Message,
-    DateTimeOffset OccurredAtUtc);
+    DateTimeOffset OccurredAtUtc,
+    int? TaskIndex = null);
 
 public sealed record ExecutionContextInfo(
     string IntentId,

@@ -290,6 +290,54 @@ internal static class Wave3ActionTests
         Assert.False(action.Run(multiDrinkCtx2, new MaaActionParam(9, "Global.AutoCombat.Drink1", "CombatDrink",
             """{"challenge_goal_mode":"consume_ap","challenge_goal_value":40}""", 0, default)));
 
+        // 11. challenge_count enforces optional target_ap alongside budget.MaxSpentAp and fails closed when stageApCost <= 0
+        sessions.BeginRun("cd-cc-ap", Path.Combine(tmp.Root, "cd_cc_ap.session.json"),
+            new BudgetV1Document("budget.v1", "cd-cc-ap", "dig", false, 100, 5, 2, 2, 2, true, false, now));
+        sessions.Update("cd-cc-ap", s =>
+        {
+            s.CurrentLang = "cn";
+            s.StageApCost = 0;
+            s.ConsumedAp = 0;
+            s.SessionConsumedAp = 0;
+            s.ApUpperLimit = 101;
+        });
+        var ccUnknownCostCtx = new ScriptedWave2ActionContext { SessionKey = "cd-cc-ap" };
+        ccUnknownCostCtx.Frames.Add(frame720);
+        Assert.False(action.Run(ccUnknownCostCtx, new MaaActionParam(10, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"challenge_goal_mode":"challenge_count","challenge_goal_value":5,"target_ap":50}""", 0, default)));
+
+        // With known stageApCost=25 and SessionConsumedAp=30, target_ap=50 blocks (30 + 25 > 50) even though budget.MaxSpentAp=100 allows
+        sessions.Update("cd-cc-ap", s =>
+        {
+            s.StageApCost = 25;
+            s.ConsumedAp = 0;
+            s.SessionConsumedAp = 30;
+        });
+        var ccCapCtx = new ScriptedWave2ActionContext { SessionKey = "cd-cc-ap" };
+        ccCapCtx.Frames.Add(frame720);
+        Assert.False(action.Run(ccCapCtx, new MaaActionParam(11, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"challenge_goal_mode":"challenge_count","challenge_goal_value":5,"target_ap":50}""", 0, default)));
+
+        // Without budget, target_ap=50 with StageApCost=25 and ConsumedAp=25 allows drinking (25 + 25 <= 50)
+        sessions.BeginRun("cd-cc-nobudget", Path.Combine(tmp.Root, "cd_cc_nb.session.json"));
+        sessions.Update("cd-cc-nobudget", s =>
+        {
+            s.CurrentLang = "cn";
+            s.StageApCost = 25;
+            s.ConsumedAp = 25;
+            s.SessionConsumedAp = 25;
+            s.ApUpperLimit = 101;
+        });
+        var ccAllowCtx = new ScriptedWave2ActionContext { SessionKey = "cd-cc-nobudget" };
+        ccAllowCtx.Frames.Add(frame720);
+        ccAllowCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry(
+            "UtilsOCR", 282, true, null,
+            [new MaaOcrItem("确定", new MaaRect(540, 460, 120, 44), 0.98)], []));
+        Assert.True(action.Run(ccAllowCtx, new MaaActionParam(12, "Global.AutoCombat.Drink1", "CombatDrink",
+            """{"challenge_goal_mode":"challenge_count","challenge_goal_value":5,"target_ap":50}""", 0, default)));
+
+        sessions.EndRun("cd-cc-nobudget");
+        sessions.EndRun("cd-cc-ap");
         sessions.EndRun("cd-multitask");
         sessions.EndRun("cd-unknown-cost");
         sessions.EndRun("cd-back");
@@ -410,6 +458,15 @@ internal static class Wave3ActionTests
         var capCtx = new ScriptedWave2ActionContext { SessionKey = "ac-cap" };
         Assert.False(action.Run(capCtx, new MaaActionParam(2, "Global.AutoCombat", "AutoCombat", "", 0, default)));
         Assert.Equal(0, capCtx.ExecutedTasks.Count);
+
+        // Pre-entry hard budget max_spent_ap with unknown StageApCost <= 0 fails closed without battle entry
+        var apBudget = new BudgetV1Document("budget.v1", "ac-ap0", "dig", false, 50, 5, 0, 0, 0, true, false, now);
+        sessions.BeginRun("ac-ap0", Path.Combine(tmp.Root, "ac_ap0.session.json"), apBudget);
+        sessions.Update("ac-ap0", s => { s.StageApCost = 0; s.ConsumedAp = 0; s.SessionConsumedAp = 0; s.CombatSet = true; });
+        var ap0Ctx = new ScriptedWave2ActionContext { SessionKey = "ac-ap0" };
+        Assert.False(action.Run(ap0Ctx, new MaaActionParam(2, "Global.AutoCombat", "AutoCombat", "", 0, default)));
+        Assert.Equal(0, ap0Ctx.ExecutedTasks.Count);
+        sessions.EndRun("ac-ap0");
 
         // 6. Default NativeTimeoutGuard uses injected clock when timeoutGuard is null
         var customNow = now;

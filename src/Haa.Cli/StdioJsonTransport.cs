@@ -6,7 +6,7 @@ using Haa.Engine.Abstractions;
 namespace Haa.Cli;
 
 /// <summary>
-/// Shared AOT-safe JSON serialization options, bounded concurrent line-delimited
+/// Shared AOT-safe JSON serialization options, concurrent line-delimited
 /// stdio read/write framing, and JSON parameter helpers for MCP and RPC-stdio hosts.
 /// </summary>
 internal static class StdioJsonTransport

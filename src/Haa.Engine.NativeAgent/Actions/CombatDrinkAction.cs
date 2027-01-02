@@ -779,12 +779,15 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         if (goalMode == CounterAction.GoalModeChallengeCount)
         {
             var targetCount = ReadNonNegInt(paramObj["challenge_goal_value"]);
+            int? optionalTargetAp = HasMeaningfulParamValue(paramObj["target_ap"])
+                ? ReadNonNegInt(paramObj["target_ap"])
+                : null;
             _sessions.Update(context.SessionKey, s =>
             {
                 s.ChallengeGoalMode = CounterAction.GoalModeChallengeCount;
                 s.ChallengeGoalValue = targetCount;
             });
-            return RunChallengeCount(context, param.NodeName, targetCount, markers, isPreDrink, lang, budget, out timedOut);
+            return RunChallengeCount(context, param.NodeName, targetCount, optionalTargetAp, paramObj, markers, isPreDrink, lang, budget, out timedOut);
         }
 
         if (goalMode == CounterAction.GoalModeConsumeAp)
@@ -1017,6 +1020,8 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         IMaaActionContext context,
         string nodeName,
         int targetCount,
+        int? optionalTargetAp,
+        JsonObject paramObj,
         (string Confirm, string Back) markers,
         bool isPreDrink,
         string lang,
@@ -1044,7 +1049,26 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
             return false;
         }
 
-        if (IsBudgetApOrRunsExhausted(context, budget, Math.Max(0, snapshot.StageApCost)))
+        var stageApCost = Math.Max(0, snapshot.StageApCost);
+        if (stageApCost <= 0)
+        {
+            var explicitCost = ReadNonNegInt(paramObj["stage_ap_cost"]);
+            if (explicitCost is >= 1 and <= MaxPlausibleStageApCost)
+                stageApCost = explicitCost;
+        }
+
+        if (optionalTargetAp is int targetAp)
+        {
+            var effectiveConsumed = GetEffectiveSessionConsumedAp(snapshot);
+            if (stageApCost <= 0 || CounterAction.ShouldStopConsumeAp(targetAp, effectiveConsumed, stageApCost))
+            {
+                _log?.Invoke($"[CombatDrink] challenge_count target_ap cap reached or unknown stage_ap_cost (consumed={effectiveConsumed}/{targetAp}, stage_cost={stageApCost}); refusing to drink.");
+                ClosePopup(context, markers, isPreDrink);
+                return false;
+            }
+        }
+
+        if (IsBudgetApOrRunsExhausted(context, budget, stageApCost))
         {
             ClosePopup(context, markers, isPreDrink);
             return false;
@@ -1612,6 +1636,20 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
                 return list;
         }
         return ApPriority;
+    }
+
+    private static bool HasMeaningfulParamValue(JsonNode? node)
+    {
+        if (node is null)
+            return false;
+        if (node is JsonValue jv)
+        {
+            if (jv.GetValueKind() == JsonValueKind.Null)
+                return false;
+            if (jv.GetValueKind() == JsonValueKind.String)
+                return !string.IsNullOrWhiteSpace(jv.GetValue<string>());
+        }
+        return true;
     }
 
     private static string ReadString(JsonNode? node)

@@ -207,7 +207,7 @@ public static class Program
             requireBackendMatch: explicitBackend);
 
         Console.Error.WriteLine(
-            $"[haa-mcp] Ready (mode={client.TransportMode}, backend={backendMode}, compact={compactSchemas}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
+            $"[haa-mcp] Ready (mode={client.TransportMode}, backend={client.BackendMode}, compact={compactSchemas}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
 
         using var signals = new SignalCancellationScope();
         var server = new McpServer(client, policy, Console.Error, compactSchemas: compactSchemas);
@@ -239,7 +239,7 @@ public static class Program
             requireBackendMatch: explicitBackend);
 
         Console.Error.WriteLine(
-            $"[haa-rpc-stdio] Ready (mode={client.TransportMode}, backend={backendMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
+            $"[haa-rpc-stdio] Ready (mode={client.TransportMode}, backend={client.BackendMode}, allowRun={policy.AllowRun}, allowConfigWrite={policy.AllowConfigWrite}, allowScreen={policy.AllowScreen}).");
 
         using var signals = new SignalCancellationScope();
         var server = new StdioRpcServer(client, policy, Console.Error);
@@ -653,6 +653,7 @@ public static class Program
         var standaloneOnly = HasFlag(args, "--standalone");
         var demoDevices = HasFlag(args, "--demo-devices");
         var backendMode = CliEngineClient.NormalizeBackendMode(GetOption(args, "--backend"));
+        var explicitBackend = HasOption(args, "--backend");
         var maaOptions = ReadMaaOptions(args, assets);
 
         var nativeHandlersSpecified = !string.IsNullOrWhiteSpace(GetOption(args, "--native-handlers"));
@@ -661,11 +662,12 @@ public static class Program
             rootDirectory: root,
             assetsDirectory: assets,
             pipeName: pipe,
-            preferPipe: !standaloneOnly && !nativeHandlersSpecified && string.Equals(backendMode, "dry-run", StringComparison.Ordinal),
+            preferPipe: !standaloneOnly && (!string.IsNullOrWhiteSpace(pipe) || (!nativeHandlersSpecified && string.Equals(backendMode, "dry-run", StringComparison.Ordinal))),
             includeDemoDevices: demoDevices,
             backendMode: backendMode,
             maaOptions: maaOptions,
-            enableExecutionHost: false);
+            enableExecutionHost: false,
+            requireBackendMatch: explicitBackend);
 
         var report = await client.InspectDiagnosticsAsync();
         Console.WriteLine(JsonSerializer.Serialize(report, EngineJsonContext.Default.DiagnosticReport));

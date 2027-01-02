@@ -74,7 +74,7 @@ public sealed class ExecutionLedger : IDisposable
                             FileShare.None);
                         _ownsInProcessRunnerLease = true;
                     }
-                    catch (IOException)
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
                         ActiveRunnerLeasePaths.Remove(normalizedLeasePath);
                         _runnerLeaseStream = null;
@@ -84,16 +84,24 @@ public sealed class ExecutionLedger : IDisposable
             }
         }
 
-        lock (_lock)
-        using (WorkspaceFileLock.Acquire(_ledgerLockPath))
+        try
         {
-            _doc = LoadOrInitialize(_installId);
-            LoadEvents();
-            if (recoverOnStartup && HasRunnerLease)
-                RecoverInterruptedRunsLocked();
-            PruneLedgerLocked();
-            _lastDiskStamp = GetFileStamp(_ledgerPath);
-            _lastEventsDiskStamp = GetFileStamp(_eventsPath);
+            lock (_lock)
+            using (WorkspaceFileLock.Acquire(_ledgerLockPath))
+            {
+                _doc = LoadOrInitialize(_installId);
+                LoadEvents();
+                if (recoverOnStartup && HasRunnerLease)
+                    RecoverInterruptedRunsLocked();
+                PruneLedgerLocked();
+                _lastDiskStamp = GetFileStamp(_ledgerPath);
+                _lastEventsDiskStamp = GetFileStamp(_eventsPath);
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 

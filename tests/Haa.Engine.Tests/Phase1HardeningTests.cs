@@ -480,6 +480,9 @@ public static class Phase1HardeningTests
                 eventTypes.IndexOf("sim.preflight.ok") < eventTypes.IndexOf("sim.task.start") &&
                 eventTypes.IndexOf("sim.task.start") < eventTypes.IndexOf("sim.task.completed"),
                 "Simulation events must appear in order: sim.preflight.ok -> sim.task.start -> sim.task.completed.");
+            Assert.Equal((int?)null, eventsRes.Events.First(e => e.EventType == "sim.preflight.ok").TaskIndex);
+            Assert.Equal((int?)0, eventsRes.Events.First(e => e.EventType == "sim.task.start").TaskIndex);
+            Assert.Equal((int?)0, eventsRes.Events.First(e => e.EventType == "sim.task.completed").TaskIndex);
         }
         finally
         {

@@ -681,5 +681,26 @@ public static class CarbonAuditHardeningTests
             Console.SetOut(prevOut);
         }
         Assert.True(hostRuntime.Ledger.HasRunnerLease);
+
+        // 6. haa doctor with explicit --pipe + --backend sim attaches to matching pipe daemon, and AgentErrorAdvisor covers new error codes.
+        var prevDoctorOut = Console.Out;
+        try
+        {
+            using var doctorOut = new StringWriter();
+            Console.SetOut(doctorOut);
+            var doctorCode = await Haa.Cli.Program.Main(["doctor", "--root", ws.Root, "--pipe", pipeName, "--backend", "sim"]);
+            Assert.Equal(0, doctorCode);
+            var doctorJson = JsonNode.Parse(doctorOut.ToString().Trim())!.AsObject();
+            Assert.Equal(true, doctorJson["ok"]!.GetValue<bool>());
+        }
+        finally
+        {
+            Console.SetOut(prevDoctorOut);
+        }
+
+        Assert.NotNull(AgentErrorAdvisor.TryGetAdvice("RUNNER_LEASE_UNAVAILABLE"));
+        Assert.NotNull(AgentErrorAdvisor.TryGetAdvice("PIPE_UNREACHABLE"));
+        Assert.NotNull(AgentErrorAdvisor.TryGetAdvice("BACKEND_MISMATCH"));
+        Assert.NotNull(AgentErrorAdvisor.TryGetAdvice("PIPE_MODE_UNSUPPORTED"));
     }
 }

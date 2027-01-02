@@ -238,7 +238,7 @@ public sealed class CatalogLoader
 
         var doc = new CatalogDocument(
             InterfaceVersion: root["interface_version"]?.GetValue<int>() ?? 2,
-            Name: root["name"]?.GetValue<string>() ?? "HAA",
+            Name: root["name"]?.GetValue<string>() ?? "",
             Version: root["version"]?.GetValue<string>() ?? "0.0.0",
             Languages: languages,
             Agent: agent,

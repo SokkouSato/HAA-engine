@@ -255,7 +255,6 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
     public const int DefaultMaxIoRetries = 6;
 
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly TimeSpan _lockTimeout;
     private readonly int _maxIoRetries;

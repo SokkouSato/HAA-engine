@@ -1223,9 +1223,9 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
         var intentId = context.IntentId;
         var commitment = context.Commitment;
 
-        void Emit(string eventType, string stage, string reasonCode, string message)
+        void Emit(string eventType, string stage, string reasonCode, string message, int? taskIndex = null)
         {
-            var evt = new EngineEvent(intentId, eventType, stage, reasonCode, message, DateTimeOffset.UtcNow);
+            var evt = new EngineEvent(intentId, eventType, stage, reasonCode, message, DateTimeOffset.UtcNow, taskIndex);
             try { context.EmitEvent?.Invoke(evt); } catch { }
             try { EventEmitted?.Invoke(evt); } catch { }
         }
@@ -1668,8 +1668,9 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
 
             // 9. Execute each compiled task sequentially with budget.v1 enforced.
             var completedCount = 0;
-            foreach (var task in commitment.Tasks)
+            for (var taskIndex = 0; taskIndex < commitment.Tasks.Count; taskIndex++)
             {
+                var task = commitment.Tasks[taskIndex];
                 if (Volatile.Read(ref handle.ForceStopFlag) != 0)
                 {
                     return new BackendExecutionResult(false, true, "FORCE_STOPPED", "Execution force-stopped.");
@@ -1684,7 +1685,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                 var pipelineOverride = string.IsNullOrWhiteSpace(task.PipelineOverrideJson)
                     ? "{}"
                     : task.PipelineOverrideJson;
-                Emit("maa.task_started", "running", "TASK_STARTED", $"Starting task '{task.Entry}' ({task.Name}).");
+                Emit("maa.task_started", "running", "TASK_STARTED", $"Starting task '{task.Entry}' ({task.Name}).", taskIndex);
 
                 using var runLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(gracefulCancellationToken, handle.ForceStopCts.Token);
                 var runTask = session.RunTaskAsync(task.Entry, pipelineOverride, runLinkedCts.Token);
@@ -1706,18 +1707,18 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                 var taskRes = await runTask.ConfigureAwait(false);
                 if (taskRes.Status == MaaStatus.Cancelled || gracefulCancellationToken.IsCancellationRequested)
                 {
-                    Emit("maa.task_stopped", "stopping", "STOPPED_GRACEFULLY", $"Task '{task.Entry}' stopped gracefully.");
+                    Emit("maa.task_stopped", "stopping", "STOPPED_GRACEFULLY", $"Task '{task.Entry}' stopped gracefully.", taskIndex);
                     return new BackendExecutionResult(false, true, "STOPPED_GRACEFULLY", $"Task '{task.Entry}' stopped gracefully.");
                 }
 
                 if (!taskRes.Succeeded)
                 {
-                    Emit("maa.task_failed", "running", "MAA_TASK_FAILED", $"Task '{task.Entry}' failed: {taskRes.Message}");
+                    Emit("maa.task_failed", "running", "MAA_TASK_FAILED", $"Task '{task.Entry}' failed: {taskRes.Message}", taskIndex);
                     return new BackendExecutionResult(false, false, "MAA_TASK_FAILED", $"Task '{task.Entry}' failed ({taskRes.Status}): {taskRes.Message}");
                 }
 
                 completedCount++;
-                Emit("maa.task_completed", "running", "TASK_COMPLETED", $"Completed task '{task.Entry}' ({completedCount}/{commitment.Tasks.Count}).");
+                Emit("maa.task_completed", "running", "TASK_COMPLETED", $"Completed task '{task.Entry}' ({completedCount}/{commitment.Tasks.Count}).", taskIndex);
             }
 
             return new BackendExecutionResult(

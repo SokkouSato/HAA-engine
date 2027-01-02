@@ -461,7 +461,8 @@ public sealed class RunCoordinator : IAsyncDisposable
                     evt.ReasonCode,
                     evt.Message,
                     evt.OccurredAtUtc,
-                    evt.Stage));
+                    evt.Stage,
+                    evt.TaskIndex));
             BackendExecutionResult result;
             try
             {

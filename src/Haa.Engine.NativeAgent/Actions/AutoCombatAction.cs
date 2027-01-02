@@ -704,11 +704,17 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             }
             if (budget.MaxSpentAp is int maxSpent)
             {
+                if (entrySnap.StageApCost <= 0)
+                {
+                    _log?.Invoke($"[AutoCombat] hard budget max_spent_ap={maxSpent} active with unknown stage_ap_cost ({entrySnap.StageApCost}); refusing battle entry.");
+                    _timeoutGuard.StopMonitoring(param.NodeName);
+                    return false;
+                }
                 var sessionConsumed = Math.Max(0, Math.Max(entrySnap.SessionConsumedAp, entrySnap.ConsumedAp));
                 if (CounterAction.ShouldStopConsumeAp(
                     maxSpent,
                     sessionConsumed,
-                    Math.Max(0, entrySnap.StageApCost)))
+                    entrySnap.StageApCost))
                 {
                     _log?.Invoke($"[AutoCombat] budget max_spent_ap reached ({sessionConsumed}/{maxSpent}, cost={entrySnap.StageApCost}); refusing battle entry.");
                     _timeoutGuard.StopMonitoring(param.NodeName);

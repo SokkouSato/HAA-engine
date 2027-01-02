@@ -11,6 +11,9 @@ internal static class CombatConfigRpcTests
         runner.AddAsync(
             "StdioRpcServer combat_config.write/list/delete: sequential roundtrip, name validation, pipe guard, permission gates",
             TestRoundtripAsync);
+        runner.Add(
+            "CombatConfigStore.Delete: empty workspace avoids creating data/auto_combat and locked file returns ok=false",
+            TestEmptyWorkspaceAndLockedDelete);
     }
 
     private static async Task TestRoundtripAsync()
@@ -83,6 +86,33 @@ internal static class CombatConfigRpcTests
             {"jsonrpc":"2.0","id":11,"method":"combat_config.list","params":{}}
             """);
         Assert.Equal("PIPE_MODE_UNSUPPORTED", pipeResp[11]["result"]!["errorCode"]!.GetValue<string>());
+    }
+
+    private static void TestEmptyWorkspaceAndLockedDelete()
+    {
+        using var emptyTmp = new TempWorkspace("haa_ccfg_empty");
+        var emptyAutoCombatDir = Path.Combine(emptyTmp.Root, "data", "auto_combat");
+        Assert.False(Directory.Exists(emptyAutoCombatDir));
+
+        var emptyRes = CombatConfigStore.Delete(emptyTmp.Root, "missing");
+        Assert.Equal(false, emptyRes["ok"]!.GetValue<bool>());
+        Assert.Equal("NOT_FOUND", emptyRes["errorCode"]!.GetValue<string>());
+        Assert.False(Directory.Exists(emptyAutoCombatDir),
+            "Delete on an empty workspace must not create data/auto_combat or .auto_combat.lock.");
+
+        using var lockedTmp = new TempWorkspace("haa_ccfg_locked");
+        var writeRes = CombatConfigStore.Write(lockedTmp.Root, "locked_cfg", new JsonObject { ["k"] = 1 });
+        Assert.Equal(true, writeRes["ok"]!.GetValue<bool>());
+        var targetPath = writeRes["path"]!.GetValue<string>();
+
+        if (OperatingSystem.IsWindows())
+        {
+            using var exclusive = new FileStream(targetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var delRes = CombatConfigStore.Delete(lockedTmp.Root, "locked_cfg");
+            Assert.Equal(false, delRes["ok"]!.GetValue<bool>());
+            Assert.Equal("DELETE_FAILED", delRes["errorCode"]!.GetValue<string>());
+            Assert.True(File.Exists(targetPath));
+        }
     }
 
     private static async Task<Dictionary<int, JsonObject>> RunAsync(

@@ -134,7 +134,7 @@ public static class AtomicFileWriter
         }
     }
 
-    public static void DeleteWithRetry(
+    public static bool DeleteWithRetry(
         string path,
         int maxAttempts = 6,
         TimeSpan? initialRetryDelay = null,
@@ -155,7 +155,7 @@ public static class AtomicFileWriter
             {
                 if (File.Exists(path))
                     File.Delete(path);
-                return;
+                return true;
             }
             catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < maxAttempts)
             {
@@ -165,7 +165,7 @@ public static class AtomicFileWriter
             catch (Exception ex)
             {
                 onError?.Invoke(ex.Message);
-                return;
+                return false;
             }
         }
     }
@@ -243,63 +243,6 @@ public sealed class WorkspaceFileLock : IDisposable
 public static class AtomicFileReader
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-
-    public static string? ReadTextWithRetry(
-        string filePath,
-        int maxAttempts = 6,
-        TimeSpan? initialRetryDelay = null,
-        TimeSpan? maxRetryDelay = null,
-        bool throwIfEmpty = false)
-    {
-        if (maxAttempts < 1)
-            throw new ArgumentOutOfRangeException(nameof(maxAttempts));
-        if (!File.Exists(filePath))
-            return null;
-
-        var delayMs = (initialRetryDelay ?? TimeSpan.FromMilliseconds(10)).TotalMilliseconds;
-        var maxDelayMs = (maxRetryDelay ?? TimeSpan.FromMilliseconds(100)).TotalMilliseconds;
-        if (maxDelayMs < delayMs)
-            maxDelayMs = delayMs;
-
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                string raw;
-                using (var fs = new FileStream(
-                    filePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
-                using (var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
-                {
-                    raw = sr.ReadToEnd();
-                }
-
-                if (throwIfEmpty && string.IsNullOrWhiteSpace(raw))
-                {
-                    throw new InvalidDataException($"Existing file '{filePath}' is empty; refusing to overwrite.");
-                }
-
-                return raw;
-            }
-            catch (FileNotFoundException)
-            {
-                return null;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return null;
-            }
-            catch (Exception ex) when (
-                attempt < maxAttempts &&
-                ex is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
-                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-            }
-        }
-    }
 
     public static T ReadWithRetry<T>(
         string filePath,

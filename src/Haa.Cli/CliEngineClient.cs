@@ -108,12 +108,13 @@ public sealed class CliEngineClient : IAsyncDisposable
             {
                 var mustVerifyBackend = requireBackendMatch || !string.Equals(normalizedBackend, "dry-run", StringComparison.Ordinal);
                 if (mustVerifyBackend &&
-                    !string.IsNullOrWhiteSpace(ping.BackendMode) &&
-                    !string.Equals(ping.BackendMode, normalizedBackend, StringComparison.OrdinalIgnoreCase))
+                    (string.IsNullOrWhiteSpace(ping.BackendMode) ||
+                     !string.Equals(ping.BackendMode, normalizedBackend, StringComparison.OrdinalIgnoreCase)))
                 {
+                    var reportedBackend = string.IsNullOrWhiteSpace(ping.BackendMode) ? "<unknown>" : ping.BackendMode;
                     throw new PipeRpcException(
                         "BACKEND_MISMATCH",
-                        $"Pipe '{effectivePipe}' is running backend '{ping.BackendMode}', which does not match requested '{normalizedBackend}'.");
+                        $"Pipe '{effectivePipe}' is running backend '{reportedBackend}', which does not match requested '{normalizedBackend}'.");
                 }
 
                 return new CliEngineClient(
@@ -211,7 +212,7 @@ public sealed class CliEngineClient : IAsyncDisposable
         IExecutionBackend? nonMaaBackend = isSim ? new DeterministicSimBackend() : null;
         return new EngineRuntime(
             fullRoot,
-            assetsDirectory,
+            effectiveAssets,
             backend: nonMaaBackend,
             deviceProvider: effectiveDevices,
             diagnosticProbeAsync: async ct =>

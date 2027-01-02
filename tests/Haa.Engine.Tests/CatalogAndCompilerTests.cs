@@ -458,5 +458,53 @@ public static class CatalogAndCompilerTests
             Assert.False(Directory.Exists(Path.Combine(ws.Root, "data", "inventory")),
                 "Executing a generic catalog must not create data/inventory.");
         });
+
+        runner.AddAsync("GenericCatalog: unnamed Panel.Open catalog via CliEngineClient.CreateRuntime does not inject Global.AutoCombat.Budget", async () =>
+        {
+            using var ws = new TempWorkspace("haa_unnamed_panel");
+            var assets = Path.Combine(ws.Root, "assets");
+            Directory.CreateDirectory(assets);
+            File.WriteAllText(Path.Combine(assets, "interface.json"), """
+            {
+              "interface_version": 2,
+              "version": "1.0.0",
+              "task": [
+                {
+                  "name": "Open Panel",
+                  "entry": "Panel.Open",
+                  "option": ["panel_mode"]
+                }
+              ],
+              "option": {
+                "panel_mode": {
+                  "type": "select",
+                  "default_case": "main",
+                  "cases": [
+                    {
+                      "name": "main",
+                      "pipeline_override": {
+                        "Panel.Open": { "focus": true }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            """);
+
+            await using var runtime = CliEngineClient.CreateRuntime(ws.Root, assets);
+            var described = runtime.DescribeCatalog();
+            Assert.Equal("", described.Name);
+            Assert.Equal(1, described.Tasks.Count);
+
+            var preview = runtime.Coordinator.Preview(new RunDraft(
+                Tasks: [new TaskDraft("Panel.Open")],
+                Budget: new RunBudget(MaxRuns: 1)));
+            Assert.True(preview.Ok, string.Join("; ", preview.Errors.Select(e => e.Message)));
+            var po = preview.Commitment!.Tasks[0].PipelineOverrideJson;
+            Assert.False(po.Contains("Global.AutoCombat.Budget", StringComparison.Ordinal),
+                "Unnamed catalog must not be misclassified as Housamo or receive Global.AutoCombat.Budget injection.");
+            Assert.Contains("Panel.Open", po);
+        });
     }
 }

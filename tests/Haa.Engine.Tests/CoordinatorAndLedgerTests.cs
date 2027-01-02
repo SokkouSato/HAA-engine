@@ -267,8 +267,8 @@ public static class CoordinatorAndLedgerTests
 
             Assert.False(lastPage.HasMore);
             Assert.NotNull(lastPage.LatestReceipt);
-            Assert.True(allEvents.Any(e => e.EventType == "custom.stage" && e.Stage == "preflight"),
-                "EngineEvent.Stage must be preserved on RunEventRecord.");
+            Assert.True(allEvents.Any(e => e.EventType == "custom.stage" && e.Stage == "preflight" && e.TaskIndex == 0),
+                "EngineEvent.Stage and EngineEvent.TaskIndex must be preserved on RunEventRecord.");
 
             // CliEngineClient.WaitForTerminalAsync over pipe must drain all pages cleanly.
             await using var cliClient = await CliEngineClient.ConnectOrCreateStandaloneAsync(ws.Root, pipeName: pipeName);
@@ -277,6 +277,31 @@ public static class CoordinatorAndLedgerTests
             Assert.Equal(RunState.Succeeded, summary!.State);
             Assert.NotNull(summary.Receipt);
         });
+
+        runner.Add("ExecutionLedger: constructor failure on corrupt ledger.json cleans up runner lease and ActiveRunnerLeasePaths", () =>
+        {
+            using var ws = new TempWorkspace("haa_ledger_ctor_cleanup");
+            var execDir = Path.Combine(ws.Root, "data", "execution");
+            Directory.CreateDirectory(execDir);
+            var ledgerPath = Path.Combine(execDir, "ledger.json");
+            File.WriteAllText(ledgerPath, "{corrupt json without backup");
+
+            var threw = false;
+            try
+            {
+                using var _ = new ExecutionLedger(ws.Root);
+            }
+            catch (Exception)
+            {
+                threw = true;
+            }
+            Assert.True(threw, "Corrupt ledger.json without .bak must throw from ExecutionLedger constructor.");
+
+            File.Delete(ledgerPath);
+            using var recovered = new ExecutionLedger(ws.Root);
+            Assert.True(recovered.HasRunnerLease,
+                "Next ExecutionLedger(root) after constructor failure must acquire runner.lease cleanly.");
+        });
     }
 
     private sealed class StageEmittingBackend : IExecutionBackend
@@ -284,8 +309,8 @@ public static class CoordinatorAndLedgerTests
         public Task<BackendExecutionResult> ExecuteAsync(ExecutionContextInfo context, CancellationToken gracefulCancellationToken)
         {
             var now = DateTimeOffset.UtcNow;
-            context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "preflight", "STAGE_1", "step 1", now));
-            context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "running", "STAGE_2", "step 2", now.AddMilliseconds(1)));
+            context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "preflight", "STAGE_1", "step 1", now, TaskIndex: 0));
+            context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "running", "STAGE_2", "step 2", now.AddMilliseconds(1), TaskIndex: 0));
             context.EmitEvent?.Invoke(new EngineEvent(context.IntentId, "custom.stage", "teardown", "STAGE_3", "step 3", now.AddMilliseconds(2)));
             return Task.FromResult(new BackendExecutionResult(true, false, "COMPLETED", "All stages done."));
         }

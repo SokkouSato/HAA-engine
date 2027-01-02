@@ -24,7 +24,7 @@ public sealed class DeterministicSimBackend : IExecutionBackend
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(gracefulCancellationToken, forceCts.Token);
         _activeRuns[context.IntentId] = forceCts;
 
-        void Emit(string eventType, string stage, string reasonCode, string message)
+        void Emit(string eventType, string stage, string reasonCode, string message, int? taskIndex = null)
         {
             var evt = new EngineEvent(
                 IntentId: context.IntentId,
@@ -32,7 +32,8 @@ public sealed class DeterministicSimBackend : IExecutionBackend
                 Stage: stage,
                 ReasonCode: reasonCode,
                 Message: message,
-                OccurredAtUtc: DateTimeOffset.UtcNow);
+                OccurredAtUtc: DateTimeOffset.UtcNow,
+                TaskIndex: taskIndex);
             try { context.EmitEvent?.Invoke(evt); } catch { }
         }
 
@@ -66,7 +67,8 @@ public sealed class DeterministicSimBackend : IExecutionBackend
                     "sim.task.start",
                     "execute",
                     "SIM_TASK_START",
-                    $"[{i + 1}/{tasks.Count}] Simulating task '{task.Entry}' ({task.Name}).");
+                    $"[{i + 1}/{tasks.Count}] Simulating task '{task.Entry}' ({task.Name}).",
+                    taskIndex: i);
 
                 if (StepDelay > TimeSpan.Zero)
                     await Task.Delay(StepDelay, ct).ConfigureAwait(false);
@@ -76,7 +78,8 @@ public sealed class DeterministicSimBackend : IExecutionBackend
                     "sim.task.completed",
                     "execute",
                     "SIM_TASK_COMPLETED",
-                    $"[{i + 1}/{tasks.Count}] Simulated task '{task.Entry}' ({task.Name}) completed.");
+                    $"[{i + 1}/{tasks.Count}] Simulated task '{task.Entry}' ({task.Name}) completed.",
+                    taskIndex: i);
             }
 
             return new BackendExecutionResult(

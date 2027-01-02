@@ -79,7 +79,27 @@ public static class AgentErrorAdvisor
         ["PERMANENTLY_FORBIDDEN"] = new(
             Retryable: false,
             SuggestedTool: null,
-            RecoveryHint: "The requested tool or argument is permanently prohibited by security policy (AuthKey, shell scripts, RunProgram, Shutdown, and allowPremium are blocked).")
+            RecoveryHint: "The requested tool or argument is permanently prohibited by security policy (AuthKey, shell scripts, RunProgram, Shutdown, and allowPremium are blocked)."),
+
+        ["RUNNER_LEASE_UNAVAILABLE"] = new(
+            Retryable: false,
+            SuggestedTool: "haa_state_snapshot",
+            RecoveryHint: "This engine instance does not hold runner.lease because another host owns the workspace. Inspect haa_state_snapshot or attach to the active daemon via --pipe instead of running standalone."),
+
+        ["PIPE_UNREACHABLE"] = new(
+            Retryable: true,
+            SuggestedTool: null,
+            RecoveryHint: "The specified Named Pipe daemon could not be reached. Verify 'haa serve' is running for this workspace and --pipe matches, or omit --pipe / pass --standalone."),
+
+        ["BACKEND_MISMATCH"] = new(
+            Retryable: false,
+            SuggestedTool: null,
+            RecoveryHint: "The running Named Pipe daemon uses a different --backend mode than requested. Restart the daemon with the matching --backend or omit --backend to use the active host."),
+
+        ["PIPE_MODE_UNSUPPORTED"] = new(
+            Retryable: false,
+            SuggestedTool: null,
+            RecoveryHint: "This local workspace operation is not supported while attached to a remote Named Pipe daemon. Re-run with --standalone (or invoke on the host workspace directly).")
     };
 
     public static AgentErrorAdvice? TryGetAdvice(string? errorCode)
