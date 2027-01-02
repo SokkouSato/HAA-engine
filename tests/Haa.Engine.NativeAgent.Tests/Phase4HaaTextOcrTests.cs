@@ -823,11 +823,63 @@ internal static class Phase4HaaTextOcrTests
             return new HaaTextReadResult(HaaTextStatus.Accepted, txt, 0.95f, 0.90f, mode, HaaTextReasons.None, 1);
         });
         var formation = new FormationAction(Path.GetTempPath(), modalSessions, tinyOcr: modalEngine);
-        var modalCtx = new StubUtilsOcrContext("unused", default) { SessionKey = "s-en", CachedFrame = modalFrame };
-        var boxResult = formation.FindActiveModalRowBox(modalCtx, modalFrame, "en");
+        var formCtx = new StubUtilsOcrContext("unused", default) { SessionKey = "s-en", CachedFrame = modalFrame };
+        var boxResult = formation.FindActiveModalRowBox(formCtx, modalFrame, "en");
         Assert.True(boxResult.HasValue);
         Assert.Equal(FormationAction.TeamModalRowBtnRois[1], boxResult!.Value);
-        Assert.Equal(0, modalCtx.UtilsOcrCallCount);
+        Assert.Equal(0, formCtx.UtilsOcrCallCount);
+
+        // 4. SelectSupportAction: auxiliary OCR (QuestTitleRoi, ActiveTabLabelRoi, InfoToggleButtonRoi, LoadingRoi)
+        //    routes to IHaaTextOcrEngine first with zero UtilsOCR calls.
+        using var tmp = new TempDir();
+        var ssSessions = new NativeSessionStore();
+        ssSessions.BeginRun("s-ss-cuda", Path.Combine(tmp.Root, "ss_cuda.session.json"));
+        using var ssEngine = new FakeMultiHeadOcrEngine(true, (crop, _, mode, _) =>
+        {
+            var questOff = modalFrame.Stride * SelectSupportAction.QuestTitleRoi.Y + SelectSupportAction.QuestTitleRoi.X * 3;
+            var tabBotOff = modalFrame.Stride * SelectSupportAction.ActiveTabBottomRoi.Y + SelectSupportAction.ActiveTabBottomRoi.X * 3;
+            var tabOff = modalFrame.Stride * SelectSupportAction.ActiveTabLabelRoi.Y + SelectSupportAction.ActiveTabLabelRoi.X * 3;
+            var infoOff = modalFrame.Stride * SelectSupportAction.InfoToggleButtonRoi.Y + SelectSupportAction.InfoToggleButtonRoi.X * 3;
+            var loadOff = modalFrame.Stride * SelectSupportAction.LoadingRoi.Y + SelectSupportAction.LoadingRoi.X * 3;
+            if (crop.OffsetBytes == questOff)
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "火属性超级", 0.96f, 0.91f, mode, HaaTextReasons.None, 1);
+            if (crop.OffsetBytes == tabBotOff)
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "水", 0.97f, 0.92f, mode, HaaTextReasons.None, 1);
+            if (crop.OffsetBytes == tabOff)
+                return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
+            if (crop.OffsetBytes == infoOff)
+            {
+                // P2-4: Auto misses the digit ('信息'); must fall through to Wide which returns '信息2'!
+                if (mode == HaaTextMode.Auto)
+                    return new HaaTextReadResult(HaaTextStatus.Accepted, "信息", 0.91f, 0.88f, mode, HaaTextReasons.None, 1);
+                return new HaaTextReadResult(HaaTextStatus.Accepted, "信息2", 0.97f, 0.92f, mode, HaaTextReasons.None, 1);
+            }
+            if (crop.OffsetBytes == loadOff)
+                return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.NonText, 1);
+            return new HaaTextReadResult(HaaTextStatus.Uncertain, "", 0f, 0f, mode, HaaTextReasons.LowConfidence, 1);
+        });
+        var ssAction = new SelectSupportAction(tmp.Root, ssSessions, tinyOcr: ssEngine, replayDumpPathOverride: "");
+        var ssCtx = new ScriptedWave2ActionContext { SessionKey = "s-ss-cuda" };
+        ssCtx.Frames.Add(modalFrame);
+        var utilsOcrCalls = 0;
+        var pageItems = Wave3ActionTests.MakeSupportPageOcr("CudaFriend", 100, 240, 80, 12000, 7500, isFriend: true);
+        ssCtx.OnRunRecognition = (entry, _, overrideJson) =>
+        {
+            if (entry == "UtilsOCR")
+            {
+                // Only SupportListOcrRoi (x=40) should call UtilsOCR; QuestTitle(920), ActiveTab(10), InfoToggle(913), Loading(1140) use HaaTextOcr!
+                if (!overrideJson.Contains("[40,", StringComparison.Ordinal))
+                    utilsOcrCalls++;
+                else if (ssCtx.ClickedPoints.All(p => p.Y <= 165))
+                    return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(40, 165, 960, 545), "{}", [], pageItems);
+            }
+            return null;
+        };
+        var ssRule = """{"rule":{"search_level":"preferred","max_pages_per_tab":1,"sort":{"mode":"atk","descending":true},"fallback":"fail"}}""";
+        Assert.True(ssAction.Run(ssCtx, new MaaActionParam(1, "SelectSupport.CudaAux", "SelectSupport", ssRule, 0, default)));
+        Assert.Equal(0, utilsOcrCalls, "SelectSupport auxiliary ROIs must route to IHaaTextOcrEngine without UtilsOCR.");
+        Assert.True(ssEngine.Calls.Count >= 3, "Expected QuestTitle, ActiveTabLabel, and InfoToggleButton calls on IHaaTextOcrEngine.");
+        ssSessions.EndRun("s-ss-cuda");
 
         return Task.CompletedTask;
     }

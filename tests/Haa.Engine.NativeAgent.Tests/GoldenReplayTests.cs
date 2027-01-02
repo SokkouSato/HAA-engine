@@ -482,6 +482,9 @@ internal static class GoldenReplayTests
                 return new MaaRecognitionDetail(1, entry, "Custom", false, null, "{}", [], []);
 
             var roiX = TryExtractRoiX(pipelineOverrideJson);
+            if (CardClicks.Count > 0 && (roiX == 10 || roiX == 40 || roiX == 1140))
+                return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+
             if (roiX == 10)
             {
                 var label = GetTabLabelText(_activeTab);

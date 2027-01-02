@@ -218,7 +218,8 @@ internal static partial class Wave2ActionHelpers
         MaaRect end,
         int? durationMs = null,
         int? endHoldMs = null,
-        bool includeActionType = false)
+        bool includeActionType = false,
+        bool disablePreWaitFreezes = false)
     {
         var paramObj = new JsonObject
         {
@@ -237,12 +238,16 @@ internal static partial class Wave2ActionHelpers
         if (includeActionType)
             actionObj["type"] = "Swipe";
 
+        var swipeNode = new JsonObject
+        {
+            ["action"] = actionObj
+        };
+        if (disablePreWaitFreezes)
+            swipeNode["pre_wait_freezes"] = 0;
+
         var root = new JsonObject
         {
-            ["UtilsSwipe"] = new JsonObject
-            {
-                ["action"] = actionObj
-            }
+            ["UtilsSwipe"] = swipeNode
         };
         return root.ToJsonString();
     }

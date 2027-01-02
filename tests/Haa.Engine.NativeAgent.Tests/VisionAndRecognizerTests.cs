@@ -821,6 +821,143 @@ internal static class VisionAndRecognizerTests
         Assert.True(arRes.Matched, "Expected the zero-loose-file AR fallback to match.");
         Assert.Equal(0, featureCalls);
 
+        // 7. Large 176x176 bordered roster card inside CharacterGridRoi & ArGridRoi (v0.5.0 fix)
+        var kyouma160 = CreatePatternFrame(160, 160, mode: 0);
+        var card176 = new MaaBgrFrame(new byte[176 * 176 * 3], 176, 176, 3);
+        BlitInPlace(card176, kyouma160, 8, 8);
+        var rosterScreen = BlitIntoFrame(1280, 720, card176, 42, 155);
+        var rosterHits = AvatarIdentifierV2.LocateCharacterInRegion(
+            rosterScreen, Actions.FormationAction.CharacterGridRoi, index, "kyouma", 2, "fire", singleTarget: true);
+        Assert.True(rosterHits.Count == 1, $"Expected 1 hit on 176x176 roster card, got {rosterHits.Count}.");
+        Assert.True(Math.Abs(rosterHits[0].Box.X - 50) <= 8 && Math.Abs(rosterHits[0].Box.Y - 163) <= 8,
+            $"Expected hit near inner portrait (50,163), got ({rosterHits[0].Box.X},{rosterHits[0].Box.Y},{rosterHits[0].Box.Width}x{rosterHits[0].Box.Height}).");
+        Assert.Equal(0, AvatarIdentifierV2.LocateCharacterInRegion(
+            rosterScreen, Actions.FormationAction.CharacterGridRoi, index, "shiva", 1, "water", singleTarget: true).Count);
+
+        var ar160 = CreatePatternFrame(160, 160, mode: 2);
+        var arCard176 = new MaaBgrFrame(new byte[176 * 176 * 3], 176, 176, 3);
+        BlitInPlace(arCard176, ar160, 8, 8);
+        var arRosterScreen = BlitIntoFrame(1280, 720, arCard176, 195, 165);
+        var arRosterBox = AvatarIdentifierV2.LocateArInRegion(arRosterScreen, Actions.FormationAction.ArGridRoi, index, "ar_alpha");
+        Assert.True(arRosterBox.HasValue, "Expected AR locate on 176x176 card inside ArGridRoi.");
+
+        return Task.CompletedTask;
+    }
+
+    public static Task TestSupportScrollStreamUnitAsync()
+    {
+        // 1. EstimateScrollDy recovers exact pixel shift on synthetic shifted 1280x720 frames
+        MaaBgrFrame BuildScrollScene(int offsetY)
+        {
+            var data = new byte[1280 * 720 * 3];
+            for (var y = 170; y < 710; y++)
+            {
+                var wy = y + offsetY;
+                var rowOff = y * 1280 * 3;
+                var stripe = (byte)(60 + 55 * Math.Sin(wy * 0.045) + 40 * Math.Cos(wy * 0.11));
+                for (var x = 100; x < 920; x++)
+                {
+                    var off = rowOff + x * 3;
+                    data[off] = stripe;
+                    data[off + 1] = (byte)Math.Clamp(stripe + ((x / 70) % 3) * 15, 0, 255);
+                    data[off + 2] = stripe;
+                }
+            }
+            return new MaaBgrFrame(data, 1280, 720, 3);
+        }
+
+        var f0 = BuildScrollScene(0);
+        var fDown = BuildScrollScene(120); // scrolled down 120px -> features moved up 120px
+        var fUp = BuildScrollScene(30);    // scrolled up 90px relative to fDown
+
+        var (dyStatic, corrStatic) = SupportScrollStream.EstimateScrollDy(f0, f0);
+        Assert.Close(0.0, dyStatic, 0.5);
+        Assert.Close(1.0, corrStatic, 0.01);
+
+        var (dyDown, corrDown) = SupportScrollStream.EstimateScrollDy(f0, fDown);
+        Assert.Close(120.0, dyDown, 2.0, $"Expected +120px down shift, got {dyDown}");
+        Assert.True(corrDown >= 0.95f, $"Expected high NCC corr, got {corrDown}");
+
+        var (dyUp, corrUp) = SupportScrollStream.EstimateScrollDy(fDown, fUp);
+        Assert.Close(-90.0, dyUp, 2.0, $"Expected -90px up shift, got {dyUp}");
+        Assert.True(corrUp >= 0.95f, $"Expected high NCC corr, got {corrUp}");
+
+        // P1-3: Full-page swipe shift (470px) recovered accurately when maxDy=520
+        var fFullSwipe = BuildScrollScene(470);
+        var (dyFull, corrFull) = SupportScrollStream.EstimateScrollDy(f0, fFullSwipe, maxDy: 520);
+        Assert.Close(470.0, dyFull, 3.0, $"Expected +470px full-page shift with maxDy=520, got {dyFull}");
+        Assert.True(corrFull >= 0.85f, $"Expected high NCC corr for 470px shift, got {corrFull}");
+
+        // P2-3: Defensive guards for narrow frames, null/invalid BuildSig inputs, and maxDy <= 0 clamping
+        var narrowFrame = new MaaBgrFrame(new byte[8 * 120 * 3], 8, 120, 3);
+        var (dyNarrow, corrNarrow) = SupportScrollStream.EstimateScrollDy(narrowFrame, narrowFrame);
+        Assert.Equal(0f, dyNarrow);
+        Assert.Equal(0f, corrNarrow);
+
+        var threwNull = false;
+        try { _ = SupportScrollStream.BuildSig(null!); } catch (ArgumentNullException) { threwNull = true; }
+        Assert.True(threwNull, "BuildSig must throw ArgumentNullException on null frame.");
+
+        var threwNarrow = false;
+        try { _ = SupportScrollStream.BuildSig(narrowFrame); } catch (ArgumentOutOfRangeException) { threwNarrow = true; }
+        Assert.True(threwNarrow, "BuildSig must reject Width < 10.");
+
+        var lowChFrame = new MaaBgrFrame(new byte[20 * 120 * 1], 20, 120, 1);
+        var threwCh = false;
+        try { _ = SupportScrollStream.BuildSig(lowChFrame); } catch (ArgumentException) { threwCh = true; }
+        Assert.True(threwCh, "BuildSig must reject Channels < 3.");
+
+        var clampedSig = SupportScrollStream.BuildSig(f0, maxDy: 0);
+        Assert.True(clampedSig.MaxS >= 1, "BuildSig must clamp maxDy <= 0 to >= 1.");
+
+        // 2. ScrollStreamCollector deduplicates overlapping rows, tracks ScrollY, triggers early brake, and fails closed
+        var avatarA = CreatePatternFrame(88, 88, mode: 0);
+        var avatarB = CreatePatternFrame(88, 88, mode: 1);
+        var avatarC = CreatePatternFrame(88, 88, mode: 2);
+
+        MaaBgrFrame BuildStreamFrame(int offsetY, (int BandY0, MaaBgrFrame Avatar, string Name)[] slots)
+        {
+            var frame = BuildScrollScene(offsetY);
+            foreach (var (bandY0, av, _) in slots)
+                BlitInPlace(frame, av, 496, bandY0 + 18);
+            return frame;
+        }
+
+        var rowMap = new Dictionary<MaaBgrFrame, List<Actions.FastLocatedSupportRow>>(ReferenceEqualityComparer.Instance);
+        Actions.FastLocatedSupportRow MakeRow(int bandY0) => new(
+            bandY0, bandY0 + 130,
+            new MaaRect(812, bandY0 + 12, 75, 20),
+            new MaaRect(812, bandY0 + 68, 75, 20),
+            new MaaRect(812, bandY0 + 96, 75, 20),
+            new MaaRect(730, bandY0 + 28, 220, 74),
+            new MaaRect(488, bandY0, 104, 130),
+            new MaaRect(611, bandY0, 104, 130));
+
+        var sf0 = BuildStreamFrame(0, [(180, avatarA, "A"), (350, avatarB, "B")]);
+        var sf1 = BuildStreamFrame(170, [(180, avatarB, "B"), (350, avatarC, "C")]); // B overlaps from sf0!
+        rowMap[sf0] = [MakeRow(180), MakeRow(350)];
+        rowMap[sf1] = [MakeRow(180), MakeRow(350)];
+
+        var collector = new ScrollStreamCollector(rowLocator: f => rowMap[f]);
+        var r0 = collector.Ingest(sf0, 0.0, (_, row) => new Rules.SupportCandidateCard { PlayerName = row.BandY0 == 180 ? "A" : "B", Atk = row.BandY0 == 180 ? 5000 : 6000 });
+        Assert.Equal(2, r0.NewCards.Count);
+        Assert.False(r0.ShouldBrake);
+
+        var r1 = collector.Ingest(sf1, 100.0,
+            (_, row) => new Rules.SupportCandidateCard { PlayerName = row.BandY0 == 180 ? "B" : "C", Atk = row.BandY0 == 180 ? 6000 : 9000 },
+            brakePredicate: c => c.Atk >= 8500);
+        Assert.Equal(1, r1.NewCards.Count); // B was deduplicated!
+        Assert.Equal("C", r1.NewCards[0].PlayerName);
+        Assert.True(r1.ShouldBrake);
+        Assert.Equal(3, collector.Cards.Count);
+
+        // Fail-closed sentinel on blank/uncorrelated frame and excessive dt
+        var blank = new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3);
+        rowMap[blank] = [];
+        var rBlank = collector.Ingest(blank, 500.0);
+        Assert.True(rBlank.NeedsFallback);
+        Assert.Contains("low_corr", rBlank.FallbackReason ?? "");
+
         return Task.CompletedTask;
     }
 

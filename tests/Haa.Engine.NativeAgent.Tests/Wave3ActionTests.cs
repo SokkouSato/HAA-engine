@@ -430,6 +430,28 @@ internal static class Wave3ActionTests
         Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, "sub_team"));
         Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, "nested/sub_team"));
 
+        // Domain-prefixed configs (formations/, supports/, combats/)
+        foreach (var (domain, body) in new[]
+        {
+            ("formations", """{"type":"formation","team":{"LEADER":{"name":"moritaka","id":5}}}"""),
+            ("supports", """{"type":"support","team":{"SUPPORT":{"rule":{"search_level":"free"}}}}"""),
+            ("combats", """{"type":"combat","combat":{"auto_skill":true,"speed_4x":true}}""")
+        })
+        {
+            var domDir = Path.Combine(acDir, domain);
+            Directory.CreateDirectory(domDir);
+            File.WriteAllText(Path.Combine(domDir, "preset_a.json"), body);
+            Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, $"{domain}/preset_a"));
+            Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, $"{domain}/preset_a.json"));
+        }
+
+        // P1-4: Explicit domain paths do not fall back across unrelated domains, and wildcards/control chars are rejected
+        File.WriteAllText(Path.Combine(acDir, "supports", "missing.json"), """{"type":"support"}""");
+        Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(tmp.Root, "formations/missing"));
+        Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(tmp.Root, "formations/*"));
+        Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(tmp.Root, "formations/preset_?"));
+        Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(tmp.Root, "formations/bad\nname"));
+
         // 4. TinyOCR settlement loot extraction & clean summary log (zero middle dots, zero emojis)
         var settleFrame = CreateSettlementFrameWithLootPixels();
         var tinyLoot = new SequentialFakeTinyOcrEngine(
@@ -1768,7 +1790,9 @@ internal static class Wave3ActionTests
         arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
         arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
         arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
-        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
         arMatchCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, true, new MaaRect(611, 178, 104, 124), [new MaaOcrItem("", new MaaRect(611, 178, 104, 124), 0.95)], [], Sticky: true));
         Assert.True(arMatchAction.Run(arMatchCtx, new MaaActionParam(3, "Global.AutoCombat.SelectSupport", "SelectSupport", arOnlyRule, 0, default)));
         Assert.Equal(1, arMatchCtx.ClickedPoints.Count);
@@ -1820,7 +1844,9 @@ internal static class Wave3ActionTests
         arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
         arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
         arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
-        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
+        arV2OnlyCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
         Assert.True(arMismatchAction.Run(arV2OnlyCtx, new MaaActionParam(6, "Global.AutoCombat.SelectSupport", "SelectSupport", arOnlyRule, 0, default)));
         Assert.Equal(1, arV2OnlyCtx.ClickedPoints.Count);
 
@@ -1832,7 +1858,7 @@ internal static class Wave3ActionTests
         legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
         legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
         legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault1));
-        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0, Sticky: true));
+        legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageDefault0));
         legacyMissCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("TraverseMatch", null, false, null, [], [], Sticky: true));
         var legacyArParam = """{"AR":"ar_coin_master","ATK":5000}""";
         Assert.True(arMatchAction.Run(legacyMissCtx, new MaaActionParam(7, "Global.AutoCombat.SelectSupport", "SelectSupport", legacyArParam, 0, default)));
@@ -2113,7 +2139,7 @@ internal static class Wave3ActionTests
         return new MaaBgrFrame(data, 1280, 720, 3);
     }
 
-    private static List<MaaOcrItem> MakeSupportPageOcr(
+    internal static List<MaaOcrItem> MakeSupportPageOcr(
         string player,
         int rank,
         int rankY,
@@ -2448,11 +2474,14 @@ internal static class Wave3ActionTests
         pageItems.AddRange(MakeSupportPageOcr("PlayerOther", 110, 440, 70, 9500, 6000, isFriend: false));
 
         int traverseCharCalls = 0;
-        var ctxStruct = new ScriptedWave2ActionContext
+        ScriptedWave2ActionContext? ctxStruct = null;
+        ctxStruct = new ScriptedWave2ActionContext
         {
             SessionKey = "sess-neg-sup",
             OnRunRecognition = (entry, _, overrideJson) =>
             {
+                if (ctxStruct!.ClickedPoints.Any(p => p.Y > 165))
+                    return null;
                 if (entry == "UtilsOCR" && overrideJson.Contains("10", StringComparison.Ordinal) && overrideJson.Contains("108", StringComparison.Ordinal))
                     return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(18, 108, 70, 32), "{}", [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)]);
                 if (entry == "UtilsOCR" && overrideJson.Contains("913", StringComparison.Ordinal))
@@ -2498,11 +2527,14 @@ internal static class Wave3ActionTests
         // 4. End-to-end SelectSupportAction with negated character + positive AR in AND mode:
         //    AND-mode AR fallback pruning must NOT prune non-cthugha slot 1!
         var traverseArCalls = 0;
-        var ctxNegCharAndAr = new ScriptedWave2ActionContext
+        ScriptedWave2ActionContext? ctxNegCharAndAr = null;
+        ctxNegCharAndAr = new ScriptedWave2ActionContext
         {
             SessionKey = "sess-neg-sup",
             OnRunRecognition = (entry, _, overrideJson) =>
             {
+                if (ctxNegCharAndAr!.ClickedPoints.Any(p => p.Y > 165))
+                    return null;
                 if (entry == "UtilsOCR" && overrideJson.Contains("10", StringComparison.Ordinal) && overrideJson.Contains("108", StringComparison.Ordinal))
                     return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(18, 108, 70, 32), "{}", [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)]);
                 if (entry == "UtilsOCR" && overrideJson.Contains("913", StringComparison.Ordinal))
@@ -2546,6 +2578,187 @@ internal static class Wave3ActionTests
         return Task.CompletedTask;
     }
 
+    public static Task TestSelectSupportV050ReliabilityAndDomainPresetsAsync()
+    {
+        using var tmp = new TempDir();
+        var now = new DateTimeOffset(2027, 1, 2, 12, 0, 0, TimeSpan.Zero);
+        var sessions = new NativeSessionStore();
+        sessions.BeginRun("ss-v050", Path.Combine(tmp.Root, "ss_v050.session.json"));
+        var guard = new NativeTimeoutGuard(() => now);
+        var nonBlank = CreateNonBlankSupportFrame();
+        var pageItems = MakeSupportPageOcr("TesterCard", 120, 240, 85, 13000, 8200, isFriend: true);
+
+        // 1. Stuck on support screen after initial click -> re-locates and retries yellow SUPPORT button (x=1195) -> leaves screen -> succeeds!
+        var retryCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        retryCtx.Frames.Add(nonBlank);
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        // Scan page 0 + 3 screen-exit polls (still showing RANK) + 1 pre-relocate support-screen check + 1 relocate scan -> then screen leaves (no RANK)!
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], pageItems));
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], []));
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], []));
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], []));
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], []));
+        retryCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], pageItems));
+
+        var action = new SelectSupportAction(tmp.Root, sessions, tinyOcr: null, guard, clock: () => now, randomInt: (min, max) => (min + max) / 2, replayDumpPathOverride: "");
+        var ruleParam = """{"rule":{"search_level":"free","max_pages_per_tab":1,"sort":{"mode":"atk","descending":true},"fallback":"fail"}}""";
+        Assert.True(action.Run(retryCtx, new MaaActionParam(1, "SelectSupport.RetryYellow", "SelectSupport", ruleParam, 0, default)));
+        Assert.Equal(2, retryCtx.ClickedPoints.Count);
+        Assert.True(retryCtx.ClickedPoints[0].X is >= 730 and <= 950);
+        Assert.Equal(SelectSupportAction.SupportButtonCenterX, retryCtx.ClickedPoints[1].X);
+        Assert.True(retryCtx.ClickedPoints[1].Y is >= 195 and <= 685);
+
+        // 1b. P1-1: RelocateSelectedBox fails while STILL on support screen -> fails closed (no stale initialBox click!)
+        var relocFailStuckCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        relocFailStuckCtx.Frames.Add(nonBlank);
+        relocFailStuckCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        relocFailStuckCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        // Scan page 0 returns card; all subsequent x=40 recognitions still see RANK but empty card list (relocate returns null)
+        relocFailStuckCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], pageItems));
+        relocFailStuckCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], [], Sticky: true));
+        Assert.False(action.Run(relocFailStuckCtx, new MaaActionParam(11, "SelectSupport.RelocFailClosed", "SelectSupport", ruleParam, 0, default)));
+        Assert.Equal(1, relocFailStuckCtx.ClickedPoints.Count);
+        Assert.True(relocFailStuckCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"));
+
+        // 1c. P1-1: RelocateSelectedBox returns null because screen transitioned off support screen during relocation -> returns true without retry click!
+        var relocTransitionCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        relocTransitionCtx.Frames.Add(nonBlank);
+        relocTransitionCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        relocTransitionCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        // Scan page 0 + 3 polls (RANK) + pre-relocate check (RANK) + 2 relocate attempts (empty) + post-relocate check (no RANK -> transitioned!)
+        relocTransitionCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], pageItems));
+        for (var i = 0; i < 4; i++)
+            relocTransitionCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], []));
+        Assert.True(action.Run(relocTransitionCtx, new MaaActionParam(12, "SelectSupport.RelocTransitioned", "SelectSupport", ruleParam, 0, default)));
+        Assert.Equal(1, relocTransitionCtx.ClickedPoints.Count);
+
+        // 2. Still stuck on support screen even after yellow SUPPORT button retry -> fails closed & goes home!
+        var stuckCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        stuckCtx.Frames.Add(nonBlank);
+        stuckCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        stuckCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        stuckCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [new MaaOcrItem("RANK", new MaaRect(60, 232, 60, 20), 0.99)], pageItems, Sticky: true));
+        Assert.False(action.Run(stuckCtx, new MaaActionParam(2, "SelectSupport.StuckFail", "SelectSupport", ruleParam, 0, default)));
+        Assert.Equal(2, stuckCtx.ClickedPoints.Count);
+        Assert.Equal(SelectSupportAction.SupportButtonCenterX, stuckCtx.ClickedPoints[1].X);
+        Assert.True(stuckCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"));
+
+        // 3. Domain-only preset JSONs (supports/<leaf> and formations/<leaf>) work seamlessly across SelectSupport & Formation
+        var supportsDir = Path.Combine(tmp.Root, "data", "auto_combat", "supports");
+        var formationsDir = Path.Combine(tmp.Root, "data", "auto_combat", "formations");
+        Directory.CreateDirectory(supportsDir);
+        Directory.CreateDirectory(formationsDir);
+        File.WriteAllText(Path.Combine(supportsDir, "event_sup.json"), """
+        {
+          "type": "support",
+          "team": {
+            "SUPPORT": {
+              "rule": {
+                "search_level": "free",
+                "max_pages_per_tab": 1,
+                "sort": { "mode": "atk", "descending": true },
+                "fallback": "fail"
+              }
+            }
+          }
+        }
+        """);
+        File.WriteAllText(Path.Combine(formationsDir, "sup_only.json"), """
+        {
+          "type": "formation",
+          "team": {
+            "SUPPORT": { "ATK": 5000 }
+          }
+        }
+        """);
+
+        var supDomainCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        supDomainCtx.Frames.Add(nonBlank);
+        supDomainCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 10, true, null, [new MaaOcrItem("FREE", new MaaRect(18, 108, 70, 32), 0.99)], [], Sticky: true));
+        supDomainCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 913, true, null, [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], [], Sticky: true));
+        supDomainCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 40, true, null, [], pageItems));
+        Assert.True(action.Run(supDomainCtx, new MaaActionParam(3, "SelectSupport.DomainPreset", "SelectSupport", "\"supports/event_sup\"", 0, default)));
+
+        var formAction = new FormationAction(tmp.Root, sessions, tinyOcr: null, guard);
+        var formCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        formCtx.Frames.Add(nonBlank);
+        // Support-only preset in formations/ skips formation cleanly
+        Assert.True(formAction.Run(formCtx, new MaaActionParam(4, "Formation.DomainPreset", "Formation", "\"formations/sup_only\"", 0, default)));
+
+        // 4. P1-2: Multi-tab stat-ranked sort & prefer_friend do NOT early-exit across tabs prematurely
+        var fireLowNonFriend = MakeSupportPageOcr("FireLow", 100, 240, 80, 10000, 6000, isFriend: false);
+        var waterHighFriend = MakeSupportPageOcr("WaterHigh", 120, 410, 90, 12000, 9500, isFriend: true);
+        static string ResolveLastTab(ScriptedWave2ActionContext c)
+        {
+            for (var i = c.ClickedPoints.Count - 1; i >= 0; i--)
+            {
+                var (x, y) = c.ClickedPoints[i];
+                if (Math.Abs(y - SelectSupportAction.ElementTabY) > 10) continue;
+                if (Math.Abs(x - SelectSupportAction.ElementTabX["fire"]) <= 12) return "fire";
+                if (Math.Abs(x - SelectSupportAction.ElementTabX["water"]) <= 12) return "water";
+                if (Math.Abs(x - SelectSupportAction.ElementTabX["wood"]) <= 12) return "wood";
+            }
+            return "default";
+        }
+
+        var custom3TabsAtkRule = """{"rule":{"search_level":"custom","search_elements":["fire","water","wood"],"max_pages_per_tab":1,"friend_mode":"prefer_friend","sort":{"mode":"atk","descending":true},"fallback":"fail"}}""";
+        var atkMultiTabCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        atkMultiTabCtx.Frames.Add(nonBlank);
+        atkMultiTabCtx.OnRunRecognition = (entry, _, overrideJson) =>
+        {
+            if (entry != "UtilsOCR") return null;
+            var curTab = ResolveLastTab(atkMultiTabCtx);
+            if (overrideJson.Contains("[10,", StringComparison.Ordinal))
+            {
+                var lbl = curTab switch { "fire" => "火", "water" => "水", "wood" => "木", _ => "FREE" };
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(18, 108, 70, 32), "{}", [new MaaOcrItem(lbl, new MaaRect(18, 108, 70, 32), 0.99)], []);
+            }
+            if (overrideJson.Contains("[913,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(1080, 104, 120, 40), "{}", [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], []);
+            if (overrideJson.Contains("[40,", StringComparison.Ordinal) && atkMultiTabCtx.ClickedPoints.All(p => p.Y <= 165))
+            {
+                var items = curTab switch { "fire" => fireLowNonFriend, "water" => waterHighFriend, _ => [] };
+                return new MaaRecognitionDetail(1, entry, "OCR", items.Count > 0, null, "{}", [], items);
+            }
+            return null;
+        };
+        Assert.True(action.Run(atkMultiTabCtx, new MaaActionParam(5, "SelectSupport.StatMultiTabNoEarlyExit", "SelectSupport", custom3TabsAtkRule, 0, default)));
+        Assert.True(atkMultiTabCtx.ClickedPoints.Any(p => Math.Abs(p.Y - SelectSupportAction.ElementTabY) <= 10 && Math.Abs(p.X - SelectSupportAction.ElementTabX["wood"]) <= 12),
+            "Stat-ranked sort must scan all configured tabs without early-exiting on fire.");
+        Assert.Equal("water", ResolveLastTab(atkMultiTabCtx), "Relocation must return to water tab where the highest-ATK card lives.");
+
+        // 4b. sort.mode="first" with friend_mode="prefer_friend" does NOT early-exit on non-friend fire card; keeps scanning to find friend on water, then early-exits before wood!
+        var firstMultiTabCtx = new ScriptedWave2ActionContext { SessionKey = "ss-v050" };
+        firstMultiTabCtx.Frames.Add(nonBlank);
+        firstMultiTabCtx.OnRunRecognition = (entry, _, overrideJson) =>
+        {
+            if (entry != "UtilsOCR") return null;
+            var curTab = ResolveLastTab(firstMultiTabCtx);
+            if (overrideJson.Contains("[10,", StringComparison.Ordinal))
+            {
+                var lbl = curTab switch { "fire" => "火", "water" => "水", "wood" => "木", _ => "FREE" };
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(18, 108, 70, 32), "{}", [new MaaOcrItem(lbl, new MaaRect(18, 108, 70, 32), 0.99)], []);
+            }
+            if (overrideJson.Contains("[913,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(1080, 104, 120, 40), "{}", [new MaaOcrItem("信息2", new MaaRect(1080, 104, 120, 40), 0.99)], []);
+            if (overrideJson.Contains("[40,", StringComparison.Ordinal) && firstMultiTabCtx.ClickedPoints.All(p => p.Y <= 165))
+            {
+                var items = curTab switch { "fire" => fireLowNonFriend, "water" => waterHighFriend, _ => [] };
+                return new MaaRecognitionDetail(1, entry, "OCR", items.Count > 0, null, "{}", [], items);
+            }
+            return null;
+        };
+        var firstPreferFriendRule = """{"rule":{"search_level":"custom","search_elements":["fire","water","wood"],"max_pages_per_tab":1,"friend_mode":"prefer_friend","sort":{"mode":"first"},"fallback":"fail"}}""";
+        Assert.True(action.Run(firstMultiTabCtx, new MaaActionParam(6, "SelectSupport.FirstPreferFriend", "SelectSupport", firstPreferFriendRule, 0, default)));
+        Assert.Equal("water", ResolveLastTab(firstMultiTabCtx));
+        Assert.False(firstMultiTabCtx.ClickedPoints.Any(p => Math.Abs(p.Y - SelectSupportAction.ElementTabY) <= 10 && Math.Abs(p.X - SelectSupportAction.ElementTabX["wood"]) <= 12),
+            "sort.mode=first with prefer_friend should early-exit once a friend match is found on water.");
+
+        sessions.EndRun("ss-v050");
+        return Task.CompletedTask;
+    }
+
     private static MaaBgrFrame CreateNonBlankSupportFrame()
     {
         var data = new byte[1280 * 720 * 3];
@@ -2554,7 +2767,7 @@ internal static class Wave3ActionTests
             for (var x = 0; x < 1280; x++)
             {
                 var idx = (y * 1280 + x) * 3;
-                var v = (byte)(((x + y) & 1) == 0 ? 40 : 80);
+                var v = (byte)(((x / 16 + y / 16) & 1) == 0 ? 40 : 120);
                 data[idx] = v;
                 data[idx + 1] = v;
                 data[idx + 2] = v;

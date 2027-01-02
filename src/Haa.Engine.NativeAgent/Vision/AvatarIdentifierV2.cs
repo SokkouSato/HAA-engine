@@ -917,7 +917,9 @@ public static class AvatarIdentifierV2
         float Score);
 
     private const float LocateCoarseMinScore = 0.72f;
+    private const float LocateLargeCardCoarseMinScore = 0.66f;
     private const int LocateScanStride = 16;
+    private const int LocateLargeCardStride = 20;
     private const int LocateMaxClusters = 24;
     private const int LocateSingleTargetClusters = 12;
     private const int LocateClusterGap = 44;
@@ -925,7 +927,7 @@ public static class AvatarIdentifierV2
     private const int LocateMinSide = 28;
     private const int LocateSmallRoiMax = 160;
     private const int LocateSmallArRoiMax = 180;
-    private const double LocateMinStdDev = 8.0;
+    private const double LocateMinLumaStdDev = 11.0;
 
     private readonly record struct PeakCandidate(float Score, MaaRect Box);
 
@@ -990,32 +992,38 @@ public static class AvatarIdentifierV2
 
             var targetSpan = targets.AsSpan(0, rowCount * AvatarIndexV2.FeatureDim);
             var maxClusters = singleTarget ? LocateSingleTargetClusters : LocateMaxClusters;
-            var peaks = ScanSquarePeaks(frame, searchRoi, targetSpan, rowCount, masked: true, maxClusters);
+            var minSide = Math.Min(searchRoi.Width, searchRoi.Height);
+            var hits = new List<DescriptorLocateHit>();
 
-            var hits = new List<DescriptorLocateHit>(peaks.Count);
-            foreach (var peak in peaks)
+            // Housamo roster grid cards on 1280x720 are ~176x176 (inner portrait ~160..168).
+            // Scan large card sizes first to avoid wasting 350ms+ on 112/96 when a 176x176 card matches.
+            if (minSide >= 160)
             {
-                var bestBox = RefinePeak(frame, searchRoi, targetSpan, rowCount, peak, masked: true);
-                if (bestBox.Width <= 0 || bestBox.Height <= 0)
-                    continue;
+                Span<int> largeSizes = stackalloc int[2];
+                var largeCount = 0;
+                if (minSide >= 176) largeSizes[largeCount++] = 176;
+                largeSizes[largeCount++] = 160;
+                var largePeaks = ScanSquarePeaks(
+                    frame, searchRoi, targetSpan, rowCount, masked: true, maxClusters,
+                    largeSizes[..largeCount], LocateLargeCardStride, LocateLargeCardCoarseMinScore);
+                CollectVerifiedCharacterHits(
+                    frame, searchRoi, targetSpan, rowCount, largePeaks,
+                    index, name, expectedId, expectedElement, refineLargeCard: true, singleTarget, hits);
+            }
 
-                var verified = VerifyCharacterBox(frame, bestBox, index, name, expectedId, expectedElement);
-                if (verified is null)
-                    continue;
-
-                var duplicate = false;
-                foreach (var existing in hits)
-                {
-                    if (BoxesWithin(existing.Box, verified.Box, LocateDedupeGap))
-                    {
-                        duplicate = true;
-                        break;
-                    }
-                }
-                if (duplicate)
-                    continue;
-
-                hits.Add(verified);
+            if (hits.Count == 0)
+            {
+                Span<int> smallSizes = stackalloc int[2];
+                var smallCount = 0;
+                if (minSide >= 112) smallSizes[smallCount++] = 112;
+                if (minSide >= 96) smallSizes[smallCount++] = 96;
+                if (smallCount == 0) smallSizes[smallCount++] = minSide;
+                var smallPeaks = ScanSquarePeaks(
+                    frame, searchRoi, targetSpan, rowCount, masked: true, maxClusters,
+                    smallSizes[..smallCount], LocateScanStride, LocateCoarseMinScore);
+                CollectVerifiedCharacterHits(
+                    frame, searchRoi, targetSpan, rowCount, smallPeaks,
+                    index, name, expectedId, expectedElement, refineLargeCard: false, singleTarget, hits);
             }
 
             hits.Sort((a, b) => b.Score.CompareTo(a.Score));
@@ -1024,6 +1032,48 @@ public static class AvatarIdentifierV2
         finally
         {
             ArrayPool<float>.Shared.Return(targets);
+        }
+    }
+
+    private static void CollectVerifiedCharacterHits(
+        MaaBgrFrame frame,
+        MaaRect searchRoi,
+        ReadOnlySpan<float> targetSpan,
+        int rowCount,
+        List<PeakCandidate> peaks,
+        AvatarIndexV2 index,
+        string name,
+        int expectedId,
+        string? expectedElement,
+        bool refineLargeCard,
+        bool singleTarget,
+        List<DescriptorLocateHit> hits)
+    {
+        foreach (var peak in peaks)
+        {
+            var bestBox = RefinePeak(frame, searchRoi, targetSpan, rowCount, peak, masked: true, refineLargeCard);
+            if (bestBox.Width <= 0 || bestBox.Height <= 0)
+                continue;
+
+            var verified = VerifyCharacterBox(frame, bestBox, index, name, expectedId, expectedElement);
+            if (verified is null)
+                continue;
+
+            var duplicate = false;
+            foreach (var existing in hits)
+            {
+                if (BoxesWithin(existing.Box, verified.Box, LocateDedupeGap))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+
+            hits.Add(verified);
+            if (singleTarget)
+                return;
         }
     }
 
@@ -1084,10 +1134,36 @@ public static class AvatarIdentifierV2
             }
 
             var targetSpan = targets.AsSpan(0, rows.Count * AvatarIndexV2.FeatureDim);
-            var peaks = ScanSquarePeaks(frame, searchRoi, targetSpan, rows.Count, masked: false, maxClusters: 8);
-            foreach (var peak in peaks)
+            var minSide = Math.Min(searchRoi.Width, searchRoi.Height);
+
+            if (minSide >= 160)
             {
-                var bestBox = RefinePeak(frame, searchRoi, targetSpan, rows.Count, peak, masked: false);
+                Span<int> largeSizes = stackalloc int[2];
+                var largeCount = 0;
+                if (minSide >= 176) largeSizes[largeCount++] = 176;
+                largeSizes[largeCount++] = 160;
+                var largePeaks = ScanSquarePeaks(
+                    frame, searchRoi, targetSpan, rows.Count, masked: false, maxClusters: 8,
+                    largeSizes[..largeCount], LocateLargeCardStride, LocateLargeCardCoarseMinScore);
+                foreach (var peak in largePeaks)
+                {
+                    var bestBox = RefinePeak(frame, searchRoi, targetSpan, rows.Count, peak, masked: false, refineLargeCard: true);
+                    if (bestBox.Width > 0 && bestBox.Height > 0 && MatchArBox(frame, bestBox, index, targetStem).HasValue)
+                        return bestBox;
+                }
+            }
+
+            Span<int> smallSizes = stackalloc int[2];
+            var smallCount = 0;
+            if (minSide >= 112) smallSizes[smallCount++] = 112;
+            if (minSide >= 96) smallSizes[smallCount++] = 96;
+            if (smallCount == 0) smallSizes[smallCount++] = minSide;
+            var smallPeaks = ScanSquarePeaks(
+                frame, searchRoi, targetSpan, rows.Count, masked: false, maxClusters: 8,
+                smallSizes[..smallCount], LocateScanStride, LocateCoarseMinScore);
+            foreach (var peak in smallPeaks)
+            {
+                var bestBox = RefinePeak(frame, searchRoi, targetSpan, rows.Count, peak, masked: false, refineLargeCard: false);
                 if (bestBox.Width <= 0 || bestBox.Height <= 0)
                     continue;
 
@@ -1237,33 +1313,29 @@ public static class AvatarIdentifierV2
         ReadOnlySpan<float> targets,
         int rowCount,
         bool masked,
-        int maxClusters)
+        int maxClusters,
+        ReadOnlySpan<int> sizes,
+        int stride,
+        float minCoarseScore)
     {
-        var minSide = Math.Min(searchRoi.Width, searchRoi.Height);
-        Span<int> sizes = stackalloc int[2];
-        var sizeCount = 0;
-        if (minSide >= 112)
-            sizes[sizeCount++] = 112;
-        if (minSide >= 96)
-            sizes[sizeCount++] = 96;
-        if (sizeCount == 0)
-            sizes[sizeCount++] = minSide;
-
         var candidates = new List<PeakCandidate>(64);
         Span<float> query = stackalloc float[AvatarIndexV2.FeatureDim];
-        for (var s = 0; s < sizeCount; s++)
+        for (var s = 0; s < sizes.Length; s++)
         {
             var window = sizes[s];
-            foreach (var wy in ScanPositions(searchRoi.Y, searchRoi.Height, window))
+            if (window < LocateMinSide || window > searchRoi.Width || window > searchRoi.Height)
+                continue;
+
+            foreach (var wy in ScanPositions(searchRoi.Y, searchRoi.Height, window, stride))
             {
-                foreach (var wx in ScanPositions(searchRoi.X, searchRoi.Width, window))
+                foreach (var wx in ScanPositions(searchRoi.X, searchRoi.Width, window, stride))
                 {
-                    if (ComputeRegionStdDev(frame, wx, wy, window, window) < LocateMinStdDev)
+                    if (ComputeRegionLumaStdDev(frame, wx, wy, window, window, step: 4) < LocateMinLumaStdDev)
                         continue;
 
                     ExtractY24C8Region(frame, wx, wy, window, window, bgrOrder: true, masked, query);
                     var score = MaxTargetScore(query, targets, rowCount);
-                    if (score < LocateCoarseMinScore)
+                    if (score < minCoarseScore)
                         continue;
 
                     candidates.Add(new PeakCandidate(score, new MaaRect(wx, wy, window, window)));
@@ -1300,17 +1372,50 @@ public static class AvatarIdentifierV2
         ReadOnlySpan<float> targets,
         int rowCount,
         PeakCandidate peak,
-        bool masked)
+        bool masked,
+        bool refineLargeCard)
     {
         Span<float> query = stackalloc float[AvatarIndexV2.FeatureDim];
         var bestScore = peak.Score;
         var bestBox = peak.Box;
-        var offsets = new[] { -8, 0, 8 };
-        var sizeDeltas = new[] { 0, -8, 8 };
 
+        if (!refineLargeCard)
+        {
+            ReadOnlySpan<int> offsets = [-8, 0, 8];
+            ReadOnlySpan<int> sizeDeltas = [0, -8, 8];
+            RefineStep(frame, searchRoi, targets, rowCount, masked, offsets, sizeDeltas, query, ref bestScore, ref bestBox);
+            return bestBox;
+        }
+
+        // Stage 1: coarse pos/size step (+/-8px, and -16..+8 size to strip ~7-8px card border from 176->160)
+        ReadOnlySpan<int> stage1Offsets = [-8, 0, 8];
+        ReadOnlySpan<int> stage1Sizes = [0, -8, -16, 8];
+        RefineStep(frame, searchRoi, targets, rowCount, masked, stage1Offsets, stage1Sizes, query, ref bestScore, ref bestBox);
+
+        // Stage 2: fine pos/size alignment (+/-4px)
+        ReadOnlySpan<int> stage2Offsets = [-4, 0, 4];
+        ReadOnlySpan<int> stage2Sizes = [0, -4, 4];
+        RefineStep(frame, searchRoi, targets, rowCount, masked, stage2Offsets, stage2Sizes, query, ref bestScore, ref bestBox);
+
+        return bestBox;
+    }
+
+    private static void RefineStep(
+        MaaBgrFrame frame,
+        MaaRect searchRoi,
+        ReadOnlySpan<float> targets,
+        int rowCount,
+        bool masked,
+        ReadOnlySpan<int> offsets,
+        ReadOnlySpan<int> sizeDeltas,
+        Span<float> query,
+        ref float bestScore,
+        ref MaaRect bestBox)
+    {
+        var anchor = bestBox;
         foreach (var sizeDelta in sizeDeltas)
         {
-            var size = peak.Box.Width + sizeDelta;
+            var size = anchor.Width + sizeDelta;
             if (size < LocateMinSide)
                 continue;
 
@@ -1318,8 +1423,8 @@ public static class AvatarIdentifierV2
             {
                 foreach (var dy in offsets)
                 {
-                    var x = peak.Box.X + dx;
-                    var y = peak.Box.Y + dy;
+                    var x = anchor.X + dx;
+                    var y = anchor.Y + dy;
                     if (x < searchRoi.X || y < searchRoi.Y)
                         continue;
                     if (x + size > searchRoi.X + searchRoi.Width || y + size > searchRoi.Y + searchRoi.Height)
@@ -1335,16 +1440,44 @@ public static class AvatarIdentifierV2
                 }
             }
         }
-
-        return bestBox;
     }
 
-    private static IEnumerable<int> ScanPositions(int start, int length, int window)
+    private static double ComputeRegionLumaStdDev(MaaBgrFrame frame, int rx, int ry, int rw, int rh, int step)
+    {
+        var inc = Math.Max(1, step);
+        var sum = 0.0;
+        var sumSq = 0.0;
+        var count = 0;
+        var data = frame.Data;
+        var stride = frame.Stride;
+        var ch = frame.Channels;
+
+        for (var y = 0; y < rh; y += inc)
+        {
+            var row = (ry + y) * stride + rx * ch;
+            for (var x = 0; x < rw; x += inc)
+            {
+                var p = row + x * ch;
+                var luma = 0.114 * data[p] + 0.587 * data[p + 1] + 0.299 * data[p + 2];
+                sum += luma;
+                sumSq += luma * luma;
+                count++;
+            }
+        }
+
+        if (count == 0)
+            return 0.0;
+        var mean = sum / count;
+        var variance = Math.Max(0.0, (sumSq / count) - mean * mean);
+        return Math.Sqrt(variance);
+    }
+
+    private static IEnumerable<int> ScanPositions(int start, int length, int window, int stride)
     {
         var max = start + length - window;
-        for (var pos = start; pos <= max; pos += LocateScanStride)
+        for (var pos = start; pos <= max; pos += stride)
             yield return pos;
-        if (max >= start && (max - start) % LocateScanStride != 0)
+        if (max >= start && (max - start) % stride != 0)
             yield return max;
     }
 

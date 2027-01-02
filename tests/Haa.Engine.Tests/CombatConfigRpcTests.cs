@@ -14,6 +14,9 @@ internal static class CombatConfigRpcTests
         runner.Add(
             "CombatConfigStore.Delete: empty workspace avoids creating data/auto_combat and locked file returns ok=false",
             TestEmptyWorkspaceAndLockedDelete);
+        runner.AddAsync(
+            "CombatConfigStore: decoupled domain prefixes (formations/, supports/, combats/) write/read/list/delete and traversal rejection",
+            TestDecoupledDomainsAsync);
     }
 
     private static async Task TestRoundtripAsync()
@@ -163,6 +166,68 @@ internal static class CombatConfigRpcTests
             Assert.Equal("DELETE_FAILED", delRes["errorCode"]!.GetValue<string>());
             Assert.True(File.Exists(targetPath));
         }
+    }
+
+    private static async Task TestDecoupledDomainsAsync()
+    {
+        using var tmp = new TempWorkspace("haa_combat_domains");
+        await using var runtime = new EngineRuntime(tmp.Root);
+        var client = CliEngineClient.FromLocalRuntime(runtime);
+        var allowWritePolicy = PermissionPolicy.FromCliArgs(["--allow-run", "--allow-config-write"]);
+        var readOnlyPolicy = PermissionPolicy.FromCliArgs(["--read-only"]);
+
+        var writeResps = await RunAsync(client, allowWritePolicy, """
+            {"jsonrpc":"2.0","id":1,"method":"combat_config.write","params":{"name":"legacy_flat","content":{"combat":{"auto_skill":true}}}}
+            {"jsonrpc":"2.0","id":2,"method":"combat_config.write","params":{"name":"Formations/team_alpha","content":{"type":"formation","team":{"LEADER":{"name":"moritaka","id":5}}}}}
+            {"jsonrpc":"2.0","id":3,"method":"combat_config.write","params":{"name":"supports/event_farm","content":{"type":"support","team":{"SUPPORT":{"rule":{"search_level":"free"}}}}}}
+            {"jsonrpc":"2.0","id":4,"method":"combat_config.write","params":{"name":"combats/fast_4x","content":{"type":"combat","combat":{"auto_skill":true,"speed_4x":true}}}}
+            """);
+        Assert.Equal(true, writeResps[1]["result"]!["ok"]!.GetValue<bool>());
+        Assert.Equal("formations/team_alpha", writeResps[2]["result"]!["name"]!.GetValue<string>());
+        Assert.Equal("supports/event_farm", writeResps[3]["result"]!["name"]!.GetValue<string>());
+        Assert.Equal("combats/fast_4x", writeResps[4]["result"]!["name"]!.GetValue<string>());
+
+        Assert.True(File.Exists(Path.Combine(tmp.Root, "data", "auto_combat", "formations", "team_alpha.json")));
+        Assert.True(File.Exists(Path.Combine(tmp.Root, "data", "auto_combat", "supports", "event_farm.json")));
+        Assert.True(File.Exists(Path.Combine(tmp.Root, "data", "auto_combat", "combats", "fast_4x.json")));
+
+        var listResp = await RunAsync(client, readOnlyPolicy, """
+            {"jsonrpc":"2.0","id":5,"method":"combat_config.list","params":{}}
+            """);
+        var listed = listResp[5]["result"]!["names"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+        Assert.Equal(4, listed.Count);
+        Assert.Equal("combats/fast_4x", listed[0]);
+        Assert.Equal("formations/team_alpha", listed[1]);
+        Assert.Equal("legacy_flat", listed[2]);
+        Assert.Equal("supports/event_farm", listed[3]);
+
+        var readResp = await RunAsync(client, readOnlyPolicy, """
+            {"jsonrpc":"2.0","id":6,"method":"combat_config.read","params":{"name":"formations/team_alpha"}}
+            """);
+        Assert.Equal(true, readResp[6]["result"]!["ok"]!.GetValue<bool>());
+        Assert.Equal("moritaka", readResp[6]["result"]!["content"]!["team"]!["LEADER"]!["name"]!.GetValue<string>());
+
+        var delResp = await RunAsync(client, allowWritePolicy, """
+            {"jsonrpc":"2.0","id":7,"method":"combat_config.delete","params":{"name":"supports/event_farm"}}
+            """);
+        Assert.Equal(true, delResp[7]["result"]!["ok"]!.GetValue<bool>());
+        Assert.False(File.Exists(Path.Combine(tmp.Root, "data", "auto_combat", "supports", "event_farm.json")));
+
+        var invalidResps = await RunAsync(client, allowWritePolicy, """
+            {"jsonrpc":"2.0","id":8,"method":"combat_config.write","params":{"name":"evil/x","content":{}}}
+            {"jsonrpc":"2.0","id":9,"method":"combat_config.write","params":{"name":"formations/a/b","content":{}}}
+            {"jsonrpc":"2.0","id":10,"method":"combat_config.write","params":{"name":"formations/../x","content":{}}}
+            {"jsonrpc":"2.0","id":11,"method":"combat_config.write","params":{"name":"formations/CON","content":{}}}
+            {"jsonrpc":"2.0","id":12,"method":"combat_config.write","params":{"name":"/formations/x","content":{}}}
+            {"jsonrpc":"2.0","id":13,"method":"combat_config.write","params":{"name":"formations/","content":{}}}
+            {"jsonrpc":"2.0","id":14,"method":"combat_config.write","params":{"name":"formations\\x","content":{}}}
+            {"jsonrpc":"2.0","id":15,"method":"combat_config.write","params":{"name":"formations/ foo","content":{}}}
+            {"jsonrpc":"2.0","id":16,"method":"combat_config.write","params":{"name":"formations/ CON","content":{}}}
+            {"jsonrpc":"2.0","id":17,"method":"combat_config.write","params":{"name":"formations/ foo ","content":{}}}
+            {"jsonrpc":"2.0","id":18,"method":"combat_config.write","params":{"name":"formations/   ","content":{}}}
+            """);
+        for (var id = 8; id <= 18; id++)
+            Assert.Equal("INVALID_NAME", invalidResps[id]["result"]!["errorCode"]!.GetValue<string>(), $"Expected INVALID_NAME for id={id}");
     }
 
     private static async Task<Dictionary<int, JsonObject>> RunAsync(

@@ -38,12 +38,17 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
     public const string ReplayEnvVar = "HAA_REPLAY_DUMP";
 
     public static readonly MaaRect SupportListOcrRoi = new(40, 165, 960, 545);
+    public static readonly MaaRect SupportRankRoi = new(40, 165, 110, 545);
     public static readonly MaaRect ActiveTabLabelRoi = new(10, 90, 95, 75);
+    public static readonly MaaRect ActiveTabBottomRoi = new(10, 125, 95, 38);
     public static readonly MaaRect InfoToggleRoi = new(913, 94, 362, 65);
+    public static readonly MaaRect InfoToggleButtonRoi = new(915, 98, 102, 58);
     public static readonly MaaRect LoadingRoi = new(1140, 680, 140, 40);
     public static readonly MaaRect QuestTitleRoi = new(920, 40, 355, 70);
     public static readonly MaaRect SupportTabBarRoi = new(110, 93, 799, 72);
     public static readonly MaaRect SwipeListBox = new(45, 190, 400, 530);
+    public const int SupportButtonCenterX = 1195;
+    private const int ScrollStreamMaxDy = 520;
 
     public static readonly MaaHandlerDependencyMetadata HandlerDependencies = new(
         RunTaskTargets: ["Global.GoBackToHomePage"],
@@ -377,7 +382,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 LvBox: lvBox,
                 HpBox: hpBox,
                 AtkBox: atkBox,
-                ClickBox: new MaaRect(730, ctop + 22, 220, Math.Max(60, Math.Min(95, cbot - ctop - 30))),
+                ClickBox: ComputeSafeClickBox(ctop, cbot),
                 AvatarRoi: new MaaRect(488, ctop, 104, cbot - ctop),
                 ArRoi: new MaaRect(611, ctop, 104, cbot - ctop)));
             if (rows.Count >= 3)
@@ -591,6 +596,8 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         var needsElement = referencedFields.Contains("element");
         var relocView = needsInfo2 ? 2 : 1;
         var dualView = needsInfo1 && needsInfo2;
+        var nonExhaustiveSort = rule.Sort.Mode is "first" or "none" || fastOverride;
+        var earlyExitAllTabs = false;
 
         foreach (var tab in tabs)
         {
@@ -608,6 +615,9 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             var scanDown = scrollDepth == 0;
             bool? lastSwipeDir = null;
             var lastFingerprint = new List<string>();
+            SupportScrollStream.ScrollFrameSig? prevTabSig = null;
+            var scrollY = 0f;
+            var seenTabCards = new List<(float YWorld, float[] AvatarFp, SupportCandidateCard Card)>();
             var pageIdx = 0;
 
             while (pageIdx < maxPages)
@@ -618,6 +628,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 PooledFrameLease currentLease = default;
                 List<SupportCandidateCard> cards;
                 List<string> curFp;
+                var hitStaticBottom = false;
 
                 try
                 {
@@ -647,64 +658,82 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                         var firstMode = verifiedMode is 1 or 2 ? verifiedMode : 2;
                         if (firstMode == 2)
                         {
-                            (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
-                            if (pageIdx == 0 && curFp.Count == 0)
+                            if (pageIdx > 0 && prevTabSig is not null && CheckStreamScrollStopOrAdvance(currentLease.Frame, ref prevTabSig, ref scrollY))
                             {
-                                currentLease.Dispose();
-                                WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
-                                if (!context.TryCaptureScreenPooled(out currentLease) || !IsRealImage(currentLease.Frame) || currentLease.Frame is null)
-                                    break;
-                                (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                                hitStaticBottom = true;
+                                cards = [];
+                                curFp = [];
                             }
-                            if (cards.Count > 0)
+                            else
                             {
-                                var (nextMode, info1Lease, detBox) = ToggleInfoViewWithFrame(context, 1, toggleBox);
-                                using (info1Lease)
+                                (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                                if (pageIdx == 0 && curFp.Count == 0)
                                 {
-                                    if (detBox.HasValue) toggleBox = detBox;
-                                    verifiedMode = nextMode;
-                                    if (nextMode == 1 && IsRealImage(info1Lease.Frame) && info1Lease.Frame is not null)
+                                    currentLease.Dispose();
+                                    WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
+                                    if (!context.TryCaptureScreenPooled(out currentLease) || !IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                                        break;
+                                    (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                                }
+                                if (cards.Count > 0)
+                                {
+                                    var (nextMode, info1Lease, detBox) = ToggleInfoViewWithFrame(context, 1, toggleBox);
+                                    using (info1Lease)
                                     {
-                                        var (info1Cards, _) = ScanInfo1Fields(context, info1Lease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
-                                        MergeInfo1OntoInfo2(cards, info1Cards);
+                                        if (detBox.HasValue) toggleBox = detBox;
+                                        verifiedMode = nextMode;
+                                        if (nextMode == 1 && IsRealImage(info1Lease.Frame) && info1Lease.Frame is not null)
+                                        {
+                                            var (info1Cards, _) = ScanInfo1Fields(context, info1Lease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
+                                            MergeInfo1OntoInfo2(cards, info1Cards);
+                                        }
                                     }
                                 }
                             }
                         }
                         else
                         {
-                            var (info1Cards, info1Fp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
-                            if (pageIdx == 0 && info1Fp.Count == 0)
+                            if (pageIdx > 0 && prevTabSig is not null && CheckStreamScrollStopOrAdvance(currentLease.Frame, ref prevTabSig, ref scrollY))
                             {
-                                currentLease.Dispose();
-                                WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
-                                if (!context.TryCaptureScreenPooled(out currentLease) || !IsRealImage(currentLease.Frame) || currentLease.Frame is null)
-                                    break;
-                                (info1Cards, info1Fp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
-                            }
-                            if (info1Cards.Count == 0)
-                            {
+                                hitStaticBottom = true;
                                 cards = [];
                                 curFp = [];
                             }
                             else
                             {
-                                currentLease.Dispose();
-                                var (nextMode, info2Lease, detBox) = ToggleInfoViewWithFrame(context, 2, toggleBox);
-                                if (detBox.HasValue) toggleBox = detBox;
-                                verifiedMode = nextMode;
-                                if (nextMode != 2 || !IsRealImage(info2Lease.Frame) || info2Lease.Frame is null)
+                                var (info1Cards, info1Fp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
+                                if (pageIdx == 0 && info1Fp.Count == 0)
                                 {
-                                    info2Lease.Dispose();
+                                    currentLease.Dispose();
+                                    WaitSupportReady(context, minDelayMs: 300, maxWaitMs: 3000);
+                                    if (!context.TryCaptureScreenPooled(out currentLease) || !IsRealImage(currentLease.Frame) || currentLease.Frame is null)
+                                        break;
+                                    (info1Cards, info1Fp) = ScanInfo1Fields(context, currentLease.Frame, tab, pageIdx * 3, 0, requireOcr: false, readLevel: false);
+                                }
+                                if (info1Cards.Count == 0)
+                                {
                                     cards = [];
                                     curFp = [];
                                 }
                                 else
                                 {
-                                    currentLease = info2Lease;
-                                    (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
-                                    if (cards.Count > 0)
-                                        MergeInfo1OntoInfo2(cards, info1Cards);
+                                    currentLease.Dispose();
+                                    var (nextMode, info2Lease, detBox) = ToggleInfoViewWithFrame(context, 2, toggleBox);
+                                    if (detBox.HasValue) toggleBox = detBox;
+                                    verifiedMode = nextMode;
+                                    if (nextMode != 2 || !IsRealImage(info2Lease.Frame) || info2Lease.Frame is null)
+                                    {
+                                        info2Lease.Dispose();
+                                        cards = [];
+                                        curFp = [];
+                                    }
+                                    else
+                                    {
+                                        currentLease = info2Lease;
+                                        (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
+                                        if (cards.Count > 0)
+                                            MergeInfo1OntoInfo2(cards, info1Cards);
+                                    }
                                 }
                             }
                         }
@@ -725,7 +754,13 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                         if (!IsRealImage(currentLease.Frame) || currentLease.Frame is null)
                             break;
 
-                        if (needsInfo2)
+                        if (pageIdx > 0 && prevTabSig is not null && CheckStreamScrollStopOrAdvance(currentLease.Frame, ref prevTabSig, ref scrollY))
+                        {
+                            hitStaticBottom = true;
+                            cards = [];
+                            curFp = [];
+                        }
+                        else if (needsInfo2)
                         {
                             (cards, curFp) = ScanLivePageCards(context, currentLease.Frame, needsSeed, needsFullOcr, null, tab, pageIdx * 3, allCandidates.Count);
                             if (pageIdx == 0 && curFp.Count == 0)
@@ -762,7 +797,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                         }
                     }
 
-                    if (!IfBottom(lastFingerprint, curFp))
+                    if (hitStaticBottom || !IfBottom(lastFingerprint, curFp))
                     {
                         if (lastSwipeDir == true)
                             scrollDepth = Math.Max(0, scrollDepth - 1);
@@ -770,6 +805,9 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                             scrollDepth = 0;
                         break;
                     }
+
+                    if (prevTabSig is null && currentLease.Frame.IsStandard720pBgr && LocateCardRowsFast(currentLease.Frame).Count > 0)
+                        prevTabSig = SupportScrollStream.BuildSig(currentLease.Frame, ScrollStreamMaxDy);
 
                     for (var ci = 0; ci < cards.Count; ci++)
                     {
@@ -783,6 +821,8 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                             c.BandY1 = Math.Min(715, c.Box.Y + c.Box.Height + 15);
                         }
                     }
+
+                    cards = DeduplicateScrolledCards(currentLease.Frame!, cards, scrollY, seenTabCards);
 
                     EnrichCardsWithCharacterAndAr(
                         context,
@@ -805,13 +845,27 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 pageIdx++;
                 pagesScanned++;
 
+                if (nonExhaustiveSort)
+                {
+                    var probeSel = SupportRuleEngine.SelectBestByRule(allCandidates, rule, metadata);
+                    if (probeSel.MatchedCount > 0 &&
+                        (rule.FriendMode != "prefer_friend" || probeSel.Best?.IsFriend == true))
+                    {
+                        earlyExitAllTabs = true;
+                        break;
+                    }
+                }
+
                 if (pageIdx < maxPages)
                 {
-                    SwipeSupportList(context, down: scanDown);
+                    SwipeSupportList(context, down: scanDown, prevSig: prevTabSig);
                     lastSwipeDir = scanDown;
                     scrollDepth = scanDown ? scrollDepth + 1 : Math.Max(0, scrollDepth - 1);
                 }
             }
+
+            if (earlyExitAllTabs)
+                break;
         }
 
         var selection = SupportRuleEngine.SelectBestByRule(allCandidates, rule, metadata);
@@ -922,7 +976,11 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             return false;
 
         IdentifyWinnerCardIfNeeded(context, best, rawBox);
-        ClickSupportCardBox(context, rawBox);
+        if (!ClickSupportCardWithVerify(context, best, rawBox, relocView))
+        {
+            _log?.Invoke("[SelectSupport] failed to leave support selection screen after click & SUPPORT button retry.");
+            return false;
+        }
 
         RecordSupportDecision(
             replayPath,
@@ -1013,6 +1071,9 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
             var tabCandidates = new List<SupportCandidateCard>();
             var lastFp = new List<string>();
+            SupportScrollStream.ScrollFrameSig? prevTabSig = null;
+            var scrollY = 0f;
+            var seenTabCards = new List<(float YWorld, float[] AvatarFp, SupportCandidateCard Card)>();
             for (var p = 0; p < pageLimit; p++)
             {
                 if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
@@ -1023,19 +1084,33 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
 
                 List<SupportCandidateCard> cards;
                 List<string> fp;
+                var hitStaticBottom = false;
                 using (frameLease)
                 {
                     var frame = frameLease.Frame;
                     if (!IsRealImage(frame) || frame is null)
                         break;
 
-                    (cards, fp) = ScanLivePageCards(context, frame, useSeed, false, string.IsNullOrEmpty(arName) ? null : arName, tab, p * 3, tabCandidates.Count);
-                    _log?.Invoke($"[SelectSupport] legacy scan tab={tab} page={p} cards={cards.Count} fingerprint={fp.Count}");
-                    if (!IfBottom(lastFp, fp))
+                    if (p > 0 && prevTabSig is not null && CheckStreamScrollStopOrAdvance(frame, ref prevTabSig, ref scrollY))
+                    {
+                        hitStaticBottom = true;
+                        cards = [];
+                        fp = [];
+                    }
+                    else
+                    {
+                        (cards, fp) = ScanLivePageCards(context, frame, useSeed, false, string.IsNullOrEmpty(arName) ? null : arName, tab, p * 3, tabCandidates.Count);
+                        _log?.Invoke($"[SelectSupport] legacy scan tab={tab} page={p} cards={cards.Count} fingerprint={fp.Count}");
+                    }
+
+                    if (hitStaticBottom || !IfBottom(lastFp, fp))
                     {
                         if (p > 0) finalScrollDepth = Math.Max(0, finalScrollDepth - 1);
                         break;
                     }
+
+                    if (prevTabSig is null && frame.IsStandard720pBgr && LocateCardRowsFast(frame).Count > 0)
+                        prevTabSig = SupportScrollStream.BuildSig(frame, ScrollStreamMaxDy);
 
                     for (var ci = 0; ci < cards.Count; ci++)
                     {
@@ -1043,6 +1118,8 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                         cards[ci].ScanPage = p;
                         cards[ci].SlotIndex = ci;
                     }
+
+                    cards = DeduplicateScrolledCards(frame, cards, scrollY, seenTabCards);
 
                     if (hasCharFilter)
                     {
@@ -1066,9 +1143,15 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 lastFp = fp;
                 pagesScanned++;
 
+                if (selectMode == "first" &&
+                    cards.Any(c => LegacyCardMatchesAllKeywords(c, keywords, !string.IsNullOrEmpty(arName))))
+                {
+                    break;
+                }
+
                 if (p + 1 < pageLimit)
                 {
-                    SwipeSupportList(context, down: true);
+                    SwipeSupportList(context, down: true, prevSig: prevTabSig);
                     finalScrollDepth++;
                 }
             }
@@ -1119,7 +1202,11 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             return false;
 
         IdentifyWinnerCardIfNeeded(context, winner, box);
-        ClickSupportCardBox(context, box);
+        if (!ClickSupportCardWithVerify(context, winner, box, relocView: 2))
+        {
+            _log?.Invoke("[SelectSupport] legacy mode failed to leave support selection screen after click & SUPPORT button retry.");
+            return false;
+        }
         return true;
     }
 
@@ -1269,17 +1356,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 {
                     var img = imgLease.Frame;
                     if (IsRealImage(img) && img is not null)
-                    {
-                        var ocr = context.RunRecognition("UtilsOCR", img, Wave2ActionHelpers.BuildUtilsOcrOverride(QuestTitleRoi, [""]));
-                        if (ocr is not null)
-                        {
-                            var items = ocr.AllResults.Count > 0 ? ocr.AllResults : ocr.FilteredResults;
-                            var sb = new StringBuilder();
-                            foreach (var it in items)
-                                sb.Append(it.Text).Append(' ');
-                            questText = sb.ToString().ToLowerInvariant();
-                        }
-                    }
+                        questText = ReadQuestTitle(context, img);
                 }
             }
         }
@@ -1393,8 +1470,43 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         return false;
     }
 
+    private string ReadQuestTitle(IMaaActionContext context, MaaBgrFrame image)
+    {
+        if (image.Channels == 3 &&
+            _tinyOcrProvider?.Invoke() is IHaaTextOcrEngine { IsAvailable: true } haaOcr &&
+            TryReadHaaTextRoi(haaOcr, image, QuestTitleRoi, HaaTextLanguage.Any, HaaTextMode.Wide, out var fastText))
+        {
+            return fastText.ToLowerInvariant();
+        }
+
+        var ocr = context.RunRecognition("UtilsOCR", image, Wave2ActionHelpers.BuildUtilsOcrOverride(QuestTitleRoi, [""]));
+        if (ocr is null)
+            return "";
+        var items = ocr.AllResults.Count > 0 ? ocr.AllResults : ocr.FilteredResults;
+        var sb = new StringBuilder();
+        foreach (var it in items)
+            sb.Append(it.Text).Append(' ');
+        return sb.ToString().ToLowerInvariant();
+    }
+
     private string ReadActiveTabLabel(IMaaActionContext context, MaaBgrFrame image)
     {
+        if (image.Channels == 3 && _tinyOcrProvider?.Invoke() is IHaaTextOcrEngine { IsAvailable: true } haaOcr)
+        {
+            if (TryReadHaaTextRoi(haaOcr, image, ActiveTabBottomRoi, HaaTextLanguage.Any, HaaTextMode.Auto, out var botText))
+            {
+                var low = botText.ToLowerInvariant();
+                if (DetectTabFromLabel(low) is not null)
+                    return low;
+            }
+            if (TryReadHaaTextRoi(haaOcr, image, ActiveTabLabelRoi, HaaTextLanguage.Any, HaaTextMode.Auto, out var fullText))
+            {
+                var low = fullText.ToLowerInvariant();
+                if (DetectTabFromLabel(low) is not null)
+                    return low;
+            }
+        }
+
         var res = context.RunRecognition("UtilsOCR", image, Wave2ActionHelpers.BuildUtilsOcrOverride(ActiveTabLabelRoi, [""]));
         if (res is null) return "";
         var items = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
@@ -1425,7 +1537,39 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         return null;
     }
 
-    private static void WaitSupportReady(IMaaActionContext context, int minDelayMs, int maxWaitMs)
+    private bool IsLoadingIndicatorVisible(IMaaActionContext context, MaaBgrFrame image)
+    {
+        if (image.Channels == 3 &&
+            _tinyOcrProvider?.Invoke() is IHaaTextOcrEngine { IsAvailable: true } haaOcr)
+        {
+            try
+            {
+                var crop = TinyOcrBridge.SliceFrameRoi(image, LoadingRoi);
+                var read = haaOcr.ReadLineBgr(in crop, HaaTextLanguage.En, HaaTextMode.Auto);
+                if (read.Accepted)
+                    return read.Text.Contains("loading", StringComparison.OrdinalIgnoreCase);
+                if (read.Reasons.HasFlag(HaaTextReasons.NonText))
+                    return false;
+            }
+            catch
+            {
+                // Fall back to UtilsOCR.
+            }
+        }
+
+        var res = context.RunRecognition("UtilsOCR", image, Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, [""]));
+        if (res is null)
+            return false;
+        var items = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
+        foreach (var it in items)
+        {
+            if ((it.Text ?? "").Contains("loading", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private void WaitSupportReady(IMaaActionContext context, int minDelayMs, int maxWaitMs)
     {
         if (minDelayMs > 0)
             context.SleepMs(minDelayMs);
@@ -1434,25 +1578,13 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         {
             if (!context.TryCaptureScreenPooled(out var imgLease))
                 return;
-            var loading = false;
+            bool loading;
             using (imgLease)
             {
                 var img = imgLease.Frame;
                 if (!IsRealImage(img) || img is null)
                     return;
-                var res = context.RunRecognition("UtilsOCR", img, Wave2ActionHelpers.BuildUtilsOcrOverride(LoadingRoi, [""]));
-                if (res is not null)
-                {
-                    var items = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
-                    foreach (var it in items)
-                    {
-                        if ((it.Text ?? "").Contains("loading", StringComparison.OrdinalIgnoreCase))
-                        {
-                            loading = true;
-                            break;
-                        }
-                    }
-                }
+                loading = IsLoadingIndicatorVisible(context, img);
             }
             if (!loading)
                 return;
@@ -1461,25 +1593,50 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         }
     }
 
-    private static (int Mode, MaaRect? ButtonBox) DetectInfoViewOnFrame(IMaaActionContext context, MaaBgrFrame img)
+    private static int ParseInfoViewMode(string? text)
     {
+        if (string.IsNullOrEmpty(text))
+            return 0;
+        var has1 = text.Contains('1', StringComparison.Ordinal);
+        var has2 = text.Contains('2', StringComparison.Ordinal);
+        if (has1 && !has2) return 1;
+        if (has2 && !has1) return 2;
+        return 0;
+    }
+
+    private (int Mode, MaaRect? ButtonBox) DetectInfoViewOnFrame(IMaaActionContext context, MaaBgrFrame img)
+    {
+        if (img.Channels == 3 &&
+            _tinyOcrProvider?.Invoke() is IHaaTextOcrEngine { IsAvailable: true } haaOcr)
+        {
+            if (TryReadHaaTextRoi(haaOcr, img, InfoToggleButtonRoi, HaaTextLanguage.Any, HaaTextMode.Auto, out var autoTxt))
+            {
+                var mode = ParseInfoViewMode(autoTxt);
+                if (mode is 1 or 2)
+                    return (mode, InfoToggleButtonRoi);
+            }
+            if (TryReadHaaTextRoi(haaOcr, img, InfoToggleButtonRoi, HaaTextLanguage.Any, HaaTextMode.Wide, out var wideTxt))
+            {
+                var mode = ParseInfoViewMode(wideTxt);
+                if (mode is 1 or 2)
+                    return (mode, InfoToggleButtonRoi);
+            }
+        }
+
         var res = context.RunRecognition("UtilsOCR", img, Wave2ActionHelpers.BuildUtilsOcrOverride(InfoToggleRoi, [""]));
         if (res is null)
             return (0, null);
         var items = res.AllResults.Count > 0 ? res.AllResults : res.FilteredResults;
         foreach (var it in items)
         {
-            var txt = it.Text ?? "";
-            MaaRect? btn = Wave2ActionHelpers.IsPositiveRect(it.Box) ? it.Box : null;
-            if (txt.Contains('1') && !txt.Contains('2'))
-                return (1, btn);
-            if (txt.Contains('2') && !txt.Contains('1'))
-                return (2, btn);
+            var mode = ParseInfoViewMode(it.Text);
+            if (mode is 1 or 2)
+                return (mode, Wave2ActionHelpers.IsPositiveRect(it.Box) ? it.Box : null);
         }
         return (0, null);
     }
 
-    private static (int VerifiedMode, PooledFrameLease FrameLease, MaaRect? ToggleBox) EnsureInfoViewWithFrame(
+    private (int VerifiedMode, PooledFrameLease FrameLease, MaaRect? ToggleBox) EnsureInfoViewWithFrame(
         IMaaActionContext context,
         int targetMode)
     {
@@ -1533,7 +1690,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         }
     }
 
-    private static (int VerifiedMode, PooledFrameLease FrameLease, MaaRect? ToggleBox) ToggleInfoViewWithFrame(
+    private (int VerifiedMode, PooledFrameLease FrameLease, MaaRect? ToggleBox) ToggleInfoViewWithFrame(
         IMaaActionContext context,
         int targetMode,
         MaaRect? toggleBox)
@@ -1998,7 +2155,7 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
                 IsFriend = isFriend,
                 ArName = arName ?? "",
                 ArMatched = string.IsNullOrEmpty(arName),
-                Box = new MaaRect(730, cardTop + 22, 220, Math.Max(60, Math.Min(95, cardBottom - cardTop - 30))),
+                Box = ComputeSafeClickBox(cardTop, cardBottom),
                 BandY0 = cardTop,
                 BandY1 = cardBottom,
                 Pos = pageOffset + (idx - globalIdxStart),
@@ -2580,15 +2737,286 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
         }
     }
 
-    private static void SwipeSupportList(IMaaActionContext context, bool down)
+    private static void SwipeSupportList(IMaaActionContext context, bool down, SupportScrollStream.ScrollFrameSig? prevSig = null)
     {
         var begin = down ? new MaaRect(500, 640, 5, 5) : new MaaRect(500, 180, 5, 5);
         var end = down ? new MaaRect(500, 180, 5, 5) : new MaaRect(500, 660, 5, 5);
-        context.RunAction("UtilsSwipe", SwipeListBox, "", Wave2ActionHelpers.BuildUtilsSwipeOverride(begin, end));
+        context.RunAction(
+            "UtilsSwipe",
+            SwipeListBox,
+            "",
+            Wave2ActionHelpers.BuildUtilsSwipeOverride(
+                begin,
+                end,
+                durationMs: 280,
+                endHoldMs: 220,
+                disablePreWaitFreezes: true));
+
+        if (!Wave2ActionHelpers.SleepStoppableMs(context, 120) || prevSig is null)
+            return;
+
+        bool TryCaptureSettleSig(out SupportScrollStream.ScrollFrameSig? sig, out float diff)
+        {
+            sig = null;
+            diff = 0f;
+            if (!context.TryCaptureScreenPooled(out var lease))
+                return false;
+            using (lease)
+            {
+                var frame = lease.Frame;
+                if (frame is null || !frame.IsStandard720pBgr || ComputeFrameStdSampled(frame) < 5.0 || LocateCardRowsFast(frame).Count == 0)
+                    return false;
+                _ = SupportScrollStream.EstimateScrollDy(prevSig, frame, out sig, out diff, maxDy: ScrollStreamMaxDy);
+                return true;
+            }
+        }
+
+        if (!TryCaptureSettleSig(out var sig1, out var diffFromPrev))
+            return;
+
+        if (diffFromPrev < 1.5f)
+        {
+            if (!Wave2ActionHelpers.SleepStoppableMs(context, 120) ||
+                !TryCaptureSettleSig(out sig1, out diffFromPrev) ||
+                diffFromPrev < 1.5f)
+            {
+                return;
+            }
+        }
+
+        if (!Wave2ActionHelpers.SleepStoppableMs(context, 60) || sig1 is null)
+            return;
+
+        if (!context.TryCaptureScreenPooled(out var settleLease2))
+            return;
+        var stillMoving = false;
+        using (settleLease2)
+        {
+            var f2 = settleLease2.Frame;
+            if (f2 is null || !f2.IsStandard720pBgr || ComputeFrameStdSampled(f2) < 5.0)
+                return;
+            var (dy2, _) = SupportScrollStream.EstimateScrollDy(sig1, f2, out _, out var diff2, maxDy: ScrollStreamMaxDy);
+            stillMoving = diff2 >= 1.5f && MathF.Abs(dy2) >= 2.0f;
+        }
+
+        if (stillMoving)
+            Wave2ActionHelpers.SleepStoppableMs(context, 60);
     }
 
-    private void ClickSupportCardBox(IMaaActionContext context, MaaRect rawBox)
+    private static MaaRect ComputeSafeClickBox(int bandTop, int bandBottom)
     {
+        var yMin = Math.Clamp(bandTop + 28, 195, 685);
+        var yMax = Math.Clamp(bandBottom - 28, 195, 685);
+        if (yMax - yMin < 20)
+        {
+            var mid = Math.Clamp((bandTop + bandBottom) / 2, 205, 675);
+            return new MaaRect(730, mid - 10, 220, 20);
+        }
+        return new MaaRect(730, yMin, 220, Math.Min(95, yMax - yMin));
+    }
+
+    private static bool TryReadHaaTextRoi(
+        IHaaTextOcrEngine haaOcr,
+        MaaBgrFrame frame,
+        MaaRect roi,
+        HaaTextLanguage lang,
+        HaaTextMode mode,
+        out string text)
+    {
+        text = "";
+        try
+        {
+            var crop = TinyOcrBridge.SliceFrameRoi(frame, roi);
+            var read = haaOcr.ReadLineBgr(in crop, lang, mode);
+            if (read.Accepted && read.Confidence >= 0.75f && !string.IsNullOrWhiteSpace(read.Text))
+            {
+                text = read.Text.Trim();
+                return true;
+            }
+        }
+        catch
+        {
+            // Fall through to UtilsOCR.
+        }
+        return false;
+    }
+
+    private static bool CheckStreamScrollStopOrAdvance(
+        MaaBgrFrame frame,
+        ref SupportScrollStream.ScrollFrameSig? prevSig,
+        ref float scrollY)
+    {
+        if (prevSig is null || !frame.IsStandard720pBgr || ComputeFrameStdSampled(frame) < 5.0 || LocateCardRowsFast(frame).Count == 0)
+            return false;
+
+        var (dy, corr) = SupportScrollStream.EstimateScrollDy(prevSig, frame, out var nextSig, out var staticDiff, maxDy: ScrollStreamMaxDy);
+        if (staticDiff < 1.2f && corr >= 0.99f && MathF.Abs(dy) < 2.0f)
+            return true;
+
+        prevSig = nextSig;
+        if (corr >= 0.75f)
+            scrollY += dy;
+        return false;
+    }
+
+    private static List<SupportCandidateCard> DeduplicateScrolledCards(
+        MaaBgrFrame frame,
+        List<SupportCandidateCard> cards,
+        float scrollY,
+        List<(float YWorld, float[] AvatarFp, SupportCandidateCard Card)> seen)
+    {
+        if (cards.Count == 0 || !frame.IsStandard720pBgr || ComputeFrameStdSampled(frame) < 5.0 || LocateCardRowsFast(frame).Count == 0)
+            return cards;
+
+        var kept = new List<SupportCandidateCard>(cards.Count);
+        foreach (var card in cards)
+        {
+            if (card.BandY1 <= card.BandY0)
+            {
+                kept.Add(card);
+                continue;
+            }
+
+            var avRoi = new MaaRect(488, card.BandY0, 104, card.BandY1 - card.BandY0);
+            var fp = SupportScrollStream.ExtractAvatarFingerprint(frame, avRoi);
+            var yc = 0.5f * (card.BandY0 + card.BandY1);
+            var yWorld = yc + scrollY;
+
+            var duplicate = false;
+            foreach (var prev in seen)
+            {
+                if (MathF.Abs(yWorld - prev.YWorld) <= 55.0f &&
+                    SupportScrollStream.DotFingerprint(fp, prev.AvatarFp) >= 0.88f &&
+                    card.Level == prev.Card.Level &&
+                    card.Hp == prev.Card.Hp &&
+                    card.Atk == prev.Card.Atk)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+
+            if (!duplicate)
+            {
+                seen.Add((yWorld, fp, card));
+                kept.Add(card);
+            }
+        }
+        return kept;
+    }
+
+    private static bool LegacyCardMatchesAllKeywords(
+        SupportCandidateCard card,
+        List<(string Key, int Threshold)> keywords,
+        bool requireAr)
+    {
+        if (requireAr && !card.ArMatched)
+            return false;
+        foreach (var (k, thr) in keywords)
+        {
+            if (ReadMetricInt(card, k) < thr)
+                return false;
+        }
+        return true;
+    }
+
+    private bool IsStillOnSupportScreenAndNotLoading(IMaaActionContext context)
+    {
+        if (!context.TryCaptureScreenPooled(out var frameLease))
+            return false;
+
+        using (frameLease)
+        {
+            var frame = frameLease.Frame;
+            if (!IsRealImage(frame) || frame is null || ComputeFrameStdSampled(frame) < 5.0)
+                return false;
+
+            if (IsLoadingIndicatorVisible(context, frame))
+                return false;
+
+            return IsStillOnSupportScreen(context, frame);
+        }
+    }
+
+    private bool ClickSupportCardWithVerify(
+        IMaaActionContext context,
+        SupportCandidateCard target,
+        MaaRect initialBox,
+        int relocView)
+    {
+        ClickSupportCardBox(context, initialBox, preferSupportButton: false);
+        if (VerifyLeftSupportScreen(context))
+            return true;
+
+        if (!IsStillOnSupportScreenAndNotLoading(context))
+            return true;
+
+        _log?.Invoke("[SelectSupport] still on support screen after initial click; re-locating and retrying yellow SUPPORT button.");
+        var retryBox = RelocateSelectedBox(context, target, relocView);
+        if (!retryBox.HasValue)
+        {
+            if (!IsStillOnSupportScreenAndNotLoading(context))
+                return true;
+
+            _log?.Invoke("[SelectSupport] unable to relocate target card while still on support screen; failing closed instead of clicking stale box.");
+            return false;
+        }
+
+        ClickSupportCardBox(context, retryBox.Value, preferSupportButton: true);
+        return VerifyLeftSupportScreen(context);
+    }
+
+    private bool VerifyLeftSupportScreen(IMaaActionContext context)
+    {
+        for (var poll = 0; poll < 3; poll++)
+        {
+            if (!Wave2ActionHelpers.SleepStoppableMs(context, 400))
+                return false;
+
+            if (!context.TryCaptureScreenPooled(out var frameLease))
+                return true;
+
+            using (frameLease)
+            {
+                var frame = frameLease.Frame;
+                if (!IsRealImage(frame) || frame is null || ComputeFrameStdSampled(frame) < 5.0)
+                    return true;
+
+                if (IsLoadingIndicatorVisible(context, frame))
+                    return true;
+
+                if (!IsStillOnSupportScreen(context, frame))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsStillOnSupportScreen(IMaaActionContext context, MaaBgrFrame frame)
+    {
+        if (frame.IsStandard720pBgr && LocateCardRowsFast(frame).Count > 0)
+            return true;
+
+        var rankRes = context.RunRecognition(
+            "UtilsOCR",
+            frame,
+            Wave2ActionHelpers.BuildUtilsOcrOverride(SupportRankRoi, ["RANK", "Rank"]));
+        if (Wave2ActionHelpers.IsRecognitionHit(rankRes))
+            return true;
+
+        return false;
+    }
+
+    private void ClickSupportCardBox(IMaaActionContext context, MaaRect rawBox, bool preferSupportButton = false)
+    {
+        if (preferSupportButton)
+        {
+            var cy = Math.Clamp(rawBox.Y + rawBox.Height / 2, 195, 685);
+            context.Click(SupportButtonCenterX, cy);
+            return;
+        }
+
         var rng = _randomInt ?? ((min, max) => Random.Shared.Next(min, max + 1));
         int x1;
         int y1;
@@ -2597,17 +3025,17 @@ public sealed class SelectSupportAction : IMaaCustomAction, IMaaCustomHandlerDep
             var padX = Math.Max(1, rawBox.Width / 5);
             var padY = Math.Max(1, rawBox.Height / 5);
             x1 = Math.Max(0, rawBox.X + rng(padX, Math.Max(padX, rawBox.Width - padX)));
-            y1 = Math.Max(0, rawBox.Y + rng(padY, Math.Max(padY, rawBox.Height - padY)));
+            y1 = Math.Clamp(rawBox.Y + rng(padY, Math.Max(padY, rawBox.Height - padY)), 195, 685);
         }
         else if (rawBox.Width >= 60)
         {
             x1 = Math.Min(940, Math.Max(730, rawBox.X + rawBox.Width + 150));
-            y1 = Math.Min(690, Math.Max(190, rawBox.Y + rawBox.Height / 2));
+            y1 = Math.Clamp(rawBox.Y + rawBox.Height / 2, 195, 685);
         }
         else
         {
             x1 = Math.Max(0, rawBox.X + rng(0, Math.Max(1, rawBox.Width)));
-            y1 = Math.Max(0, rawBox.Y + rng(0, Math.Max(1, rawBox.Height)));
+            y1 = Math.Clamp(rawBox.Y + rng(0, Math.Max(1, rawBox.Height)), 195, 685);
         }
         context.Click(x1, y1);
     }

@@ -705,9 +705,16 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                         "UtilsSwipe",
                         CharacterGridRoi,
                         "",
-                        Wave2ActionHelpers.BuildUtilsSwipeOverride(new MaaRect(530, 560, 10, 10), new MaaRect(530, 180, 10, 10), includeActionType: true));
+                        Wave2ActionHelpers.BuildUtilsSwipeOverride(
+                            new MaaRect(530, 560, 10, 10),
+                            new MaaRect(530, 180, 10, 10),
+                            durationMs: 280,
+                            endHoldMs: 220,
+                            includeActionType: true,
+                            disablePreWaitFreezes: true));
                     if (!swiped)
                         break;
+                    Wave2ActionHelpers.SleepStoppableMs(context, 120);
                 }
             }
 
@@ -887,7 +894,13 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                             "UtilsSwipe",
                             TeamModalStatusRoi,
                             "",
-                            Wave2ActionHelpers.BuildUtilsSwipeOverride(new MaaRect(450, 560, 10, 10), new MaaRect(450, 220, 10, 10), includeActionType: true));
+                            Wave2ActionHelpers.BuildUtilsSwipeOverride(
+                                new MaaRect(450, 560, 10, 10),
+                                new MaaRect(450, 220, 10, 10),
+                                durationMs: 280,
+                                endHoldMs: 220,
+                                includeActionType: true,
+                                disablePreWaitFreezes: true));
                         if (!Wave2ActionHelpers.SleepProbe(context, 0, FastWaitScheduleMs))
                             return false;
                     }
@@ -1679,7 +1692,14 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                     "UtilsSwipe",
                     new MaaRect(783, 74, 140, 500),
                     "",
-                    Wave2ActionHelpers.BuildUtilsSwipeOverride(new MaaRect(803, 418, 10, 10), new MaaRect(803, 74, 10, 10), includeActionType: true));
+                    Wave2ActionHelpers.BuildUtilsSwipeOverride(
+                        new MaaRect(803, 418, 10, 10),
+                        new MaaRect(803, 74, 10, 10),
+                        durationMs: 280,
+                        endHoldMs: 220,
+                        includeActionType: true,
+                        disablePreWaitFreezes: true));
+                Wave2ActionHelpers.SleepStoppableMs(context, 120);
 
                 if (retries == 19)
                 {

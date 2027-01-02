@@ -621,6 +621,8 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         if (Path.IsPathRooted(targetClean) ||
             targetClean.StartsWith('/') ||
             targetClean.Contains(':') ||
+            targetClean.IndexOfAny(['*', '?']) >= 0 ||
+            targetClean.Any(char.IsControl) ||
             targetClean.Split('/').Any(seg => seg == ".."))
         {
             return null;
@@ -658,6 +660,9 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             if (matchedPath is not null)
                 break;
 
+            if (targetClean.Contains('/', StringComparison.Ordinal))
+                continue;
+
             foreach (var candidate in candidates)
             {
                 var candidateFileName = Path.GetFileName(candidate);
@@ -693,6 +698,9 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             }
             if (matchedPath is not null)
                 break;
+
+            if (targetClean.Contains('/', StringComparison.Ordinal))
+                continue;
         }
 
         if (matchedPath is null)
