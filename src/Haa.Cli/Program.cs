@@ -73,6 +73,7 @@ public static class Program
         if (!string.IsNullOrWhiteSpace(baseDir))
         {
             if (File.Exists(Path.Combine(baseDir, "assets", "interface.json")) ||
+                File.Exists(Path.Combine(baseDir, "game", "interface.json")) ||
                 File.Exists(Path.Combine(baseDir, "data", "config.json")) ||
                 Directory.Exists(Path.Combine(baseDir, "data", "execution")))
             {

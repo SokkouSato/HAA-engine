@@ -33,7 +33,9 @@ public sealed record MaaBackendOptions(
     bool AutoLaunchEmulator = false,
     bool WaitForDevice = false,
     string? AdbConnectTarget = null,
-    TimeSpan? BootTimeout = null)
+    TimeSpan? BootTimeout = null,
+    string? TaskFailureRecoveryEntry = null,
+    string? TaskFailureRecoveryPipelineOverride = "{}")
 {
     public static string NormalizeAgentMode(string? raw)
     {
@@ -1156,6 +1158,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
     }
 
     public static readonly TimeSpan DefaultForceStopDrainTimeout = TimeSpan.FromMilliseconds(1500);
+    public static readonly TimeSpan DefaultTaskFailureRecoveryTimeout = TimeSpan.FromSeconds(35);
 
     private readonly MaaBackendOptions _options;
     private readonly IDeviceProvider _deviceProvider;
@@ -1396,7 +1399,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
         // 5. Resolve resource bundles & optional agent script before allocating native handles.
         var assetsDir = !string.IsNullOrWhiteSpace(_options.AssetsDirectory)
             ? Path.GetFullPath(_options.AssetsDirectory)
-            : Path.Combine(context.WorkspaceRoot, "assets");
+            : EngineRuntime.ResolveDefaultAssetsDirectory(context.WorkspaceRoot);
         var bundleResolution = ResolveResourceBundles(assetsDir, commitment.LanguageCode, _options.ResourceName);
         if (!string.IsNullOrWhiteSpace(bundleResolution.ErrorMessage))
         {
@@ -1405,7 +1408,18 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
         }
 
         var agentMode = MaaBackendOptions.NormalizeAgentMode(_options.AgentMode);
-        var coverage = MaaPipelineHandlerAnalyzer.Analyze(bundleResolution.BundlePaths, commitment.Tasks, _customHandlers);
+        var recoveryEntry = string.IsNullOrWhiteSpace(_options.TaskFailureRecoveryEntry)
+            ? null
+            : _options.TaskFailureRecoveryEntry.Trim();
+        var recoveryOverride = string.IsNullOrWhiteSpace(_options.TaskFailureRecoveryPipelineOverride)
+            ? "{}"
+            : _options.TaskFailureRecoveryPipelineOverride;
+        var coverage = MaaPipelineHandlerAnalyzer.Analyze(
+            bundleResolution.BundlePaths,
+            commitment.Tasks,
+            _customHandlers,
+            recoveryEntry,
+            recoveryOverride);
 
         string? agentScript = null;
         string? pythonExe = null;
@@ -1668,6 +1682,7 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
 
             // 9. Execute each compiled task sequentially with budget.v1 enforced.
             var completedCount = 0;
+            var failedTasks = new List<string>();
             for (var taskIndex = 0; taskIndex < commitment.Tasks.Count; taskIndex++)
             {
                 var task = commitment.Tasks[taskIndex];
@@ -1678,6 +1693,10 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                 if (gracefulCancellationToken.IsCancellationRequested)
                 {
                     return new BackendExecutionResult(false, true, "STOPPED_GRACEFULLY", "Execution stopped gracefully before next task.");
+                }
+                if (taskIndex > 0)
+                {
+                    _sessionLifecycle?.OnTaskBoundary(intentId);
                 }
 
                 // Single compilation truth: RunPreviewService (plus optional domain projection)
@@ -1714,11 +1733,76 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                 if (!taskRes.Succeeded)
                 {
                     Emit("maa.task_failed", "running", "MAA_TASK_FAILED", $"Task '{task.Entry}' failed: {taskRes.Message}", taskIndex);
-                    return new BackendExecutionResult(false, false, "MAA_TASK_FAILED", $"Task '{task.Entry}' failed ({taskRes.Status}): {taskRes.Message}");
+                    failedTasks.Add(task.Entry);
+
+                    if (taskIndex + 1 < commitment.Tasks.Count)
+                    {
+                        if (!string.IsNullOrEmpty(recoveryEntry) &&
+                            Volatile.Read(ref handle.ForceStopFlag) == 0 &&
+                            !gracefulCancellationToken.IsCancellationRequested)
+                        {
+                            Emit("maa.task_recovery", "running", "TASK_RECOVERY", $"Attempting task-failure recovery '{recoveryEntry}' before continuing remaining tasks.", taskIndex);
+                            try
+                            {
+                                using var recoveryCts = CancellationTokenSource.CreateLinkedTokenSource(
+                                    gracefulCancellationToken,
+                                    handle.ForceStopCts.Token);
+                                recoveryCts.CancelAfter(DefaultTaskFailureRecoveryTimeout);
+                                var recoveryTask = session.RunTaskAsync(recoveryEntry, recoveryOverride, recoveryCts.Token);
+                                var recoveryWinner = await Task.WhenAny(recoveryTask, handle.ForceStopSignal.Task).ConfigureAwait(false);
+                                if (recoveryWinner == handle.ForceStopSignal.Task || Volatile.Read(ref handle.ForceStopFlag) != 0)
+                                {
+                                    if (!recoveryTask.IsCompleted)
+                                    {
+                                        try
+                                        {
+                                            await Task.WhenAny(recoveryTask, Task.Delay(_forceStopDrainTimeout)).ConfigureAwait(false);
+                                        }
+                                        catch { }
+                                    }
+                                    return new BackendExecutionResult(false, true, "FORCE_STOPPED", $"Force-stopped during recovery after task '{task.Entry}'.");
+                                }
+
+                                var recoveryRes = await recoveryTask.ConfigureAwait(false);
+                                if (gracefulCancellationToken.IsCancellationRequested)
+                                {
+                                    Emit("maa.task_stopped", "stopping", "STOPPED_GRACEFULLY", $"Task recovery after '{task.Entry}' stopped gracefully.", taskIndex);
+                                    return new BackendExecutionResult(false, true, "STOPPED_GRACEFULLY", $"Task recovery after '{task.Entry}' stopped gracefully.");
+                                }
+                                if (recoveryRes.Status == MaaStatus.Cancelled && !recoveryCts.IsCancellationRequested)
+                                {
+                                    Emit("maa.task_stopped", "stopping", "STOPPED_GRACEFULLY", $"Task recovery after '{task.Entry}' stopped gracefully.", taskIndex);
+                                    return new BackendExecutionResult(false, true, "STOPPED_GRACEFULLY", $"Task recovery after '{task.Entry}' stopped gracefully.");
+                                }
+                            }
+                            catch (OperationCanceledException) when (gracefulCancellationToken.IsCancellationRequested || Volatile.Read(ref handle.ForceStopFlag) != 0)
+                            {
+                                throw;
+                            }
+                            catch
+                            {
+                                // Best-effort recovery: ignore failure or timeout if recovery entry fails or is absent.
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (failedTasks.Count == 1)
+                        return new BackendExecutionResult(false, false, "MAA_TASK_FAILED", $"Task '{task.Entry}' failed ({taskRes.Status}): {taskRes.Message}");
+                    continue;
                 }
 
                 completedCount++;
                 Emit("maa.task_completed", "running", "TASK_COMPLETED", $"Completed task '{task.Entry}' ({completedCount}/{commitment.Tasks.Count}).", taskIndex);
+            }
+
+            if (failedTasks.Count > 0)
+            {
+                return new BackendExecutionResult(
+                    Succeeded: false,
+                    Stopped: false,
+                    ReasonCode: "MAA_TASK_FAILED",
+                    Message: $"Completed {completedCount}/{commitment.Tasks.Count} task(s); failed: {string.Join(", ", failedTasks)}.");
             }
 
             return new BackendExecutionResult(

@@ -143,7 +143,7 @@ public sealed class CliEngineClient : IAsyncDisposable
         var effectiveAssets = !string.IsNullOrWhiteSpace(maaOptions?.AssetsDirectory)
             ? Path.GetFullPath(maaOptions.AssetsDirectory)
             : string.IsNullOrWhiteSpace(assetsDirectory)
-                ? Path.Combine(fullRoot, "assets")
+                ? ResolveDefaultAssetsDirectory(fullRoot)
                 : Path.GetFullPath(assetsDirectory);
 
         if (string.Equals(normalizedBackend, "maa", StringComparison.Ordinal))
@@ -159,11 +159,21 @@ public sealed class CliEngineClient : IAsyncDisposable
                 fullRoot,
                 assetsDirectory: effectiveAssets);
 
+            var hasCustomRecoveryEntry = maaOptions?.TaskFailureRecoveryEntry is not null;
             var resolvedMaaOptions = (maaOptions ?? new MaaBackendOptions()) with
             {
                 AssetsDirectory = effectiveAssets,
                 AgentMode = MaaBackendOptions.NormalizeAgentMode(maaOptions?.AgentMode),
-                NativeHandlersMode = normalizedNativeMode
+                NativeHandlersMode = normalizedNativeMode,
+                TaskFailureRecoveryEntry = hasCustomRecoveryEntry
+                    ? maaOptions!.TaskFailureRecoveryEntry
+                    : "Global.GoBackToHomePage",
+                TaskFailureRecoveryPipelineOverride = hasCustomRecoveryEntry
+                    ? (maaOptions!.TaskFailureRecoveryPipelineOverride ?? "{}")
+                    : (string.IsNullOrWhiteSpace(maaOptions?.TaskFailureRecoveryPipelineOverride) ||
+                       string.Equals(maaOptions!.TaskFailureRecoveryPipelineOverride.Trim(), "{}", StringComparison.Ordinal)
+                        ? "{\"Global.GoBackToHomePage\":{\"on_error\":[]},\"Global.RecoverToHomePage\":{\"on_error\":[]}}"
+                        : maaOptions.TaskFailureRecoveryPipelineOverride)
             };
 
             var adbDevices = new AdbDeviceProvider(new AdbDeviceProviderOptions(
@@ -308,6 +318,9 @@ public sealed class CliEngineClient : IAsyncDisposable
             }
         };
     }
+
+    public static string ResolveDefaultAssetsDirectory(string rootDirectory)
+        => EngineRuntime.ResolveDefaultAssetsDirectory(rootDirectory);
 
     public static string NormalizeBackendMode(string? raw)
     {

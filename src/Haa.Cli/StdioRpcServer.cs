@@ -80,6 +80,7 @@ public sealed class StdioRpcServer
             "inventory.import" => "haa_inventory_import",
             "plan.ap" => "haa_plan_ap",
             "combat_config.write" => "haa_combat_config_write",
+            "combat_config.read" => "haa_combat_config_read",
             "combat_config.list" => "haa_combat_config_list",
             "combat_config.delete" => "haa_combat_config_delete",
             "run.preview" => "haa_run_preview",
@@ -146,6 +147,7 @@ public sealed class StdioRpcServer
                     await ApPlanFacade.PlanFromJsonAsync(_engine, paramsObj, ct).ConfigureAwait(false),
                     PlannerJsonContext.Default.ApPlanResult),
                 "combat_config.write" => HandleCombatConfigWrite(paramsObj),
+                "combat_config.read" => HandleCombatConfigRead(paramsObj),
                 "combat_config.list" => HandleCombatConfigList(),
                 "combat_config.delete" => HandleCombatConfigDelete(paramsObj),
                 "run.preview" => await HandlePreviewAsync(paramsObj, ct).ConfigureAwait(false),
@@ -213,6 +215,14 @@ public sealed class StdioRpcServer
         if (string.IsNullOrWhiteSpace(root))
             return CombatConfigStore.Fail("PIPE_MODE_UNSUPPORTED", "combat_config.write requires a standalone engine process with a local workspace root.");
         return CombatConfigStore.Write(root, GetString(paramsObj, "name"), paramsObj["content"]?.DeepClone());
+    }
+
+    private JsonNode HandleCombatConfigRead(JsonObject paramsObj)
+    {
+        var root = _engine.RootDirectory;
+        if (string.IsNullOrWhiteSpace(root))
+            return CombatConfigStore.Fail("PIPE_MODE_UNSUPPORTED", "combat_config.read requires a standalone engine process with a local workspace root.");
+        return CombatConfigStore.Read(root, GetString(paramsObj, "name"));
     }
 
     private JsonNode HandleCombatConfigList()

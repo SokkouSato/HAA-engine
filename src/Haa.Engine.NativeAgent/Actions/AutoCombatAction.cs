@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -26,6 +27,11 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
     public const double MenuBrightMeanMin = 115.0;
     public const double MenuBrightP90Min = 175.0;
     public const int MenuBrightPadPx = 4;
+    public const double MenuPatchMadMax = 28.0;
+    public const int MenuFastHitsMax = 20;
+    public const double MenuGlyphContrastMin = 40.0;
+    private const string SafeGoBackPipelineOverrideJson =
+        """{"Global.GoBackToHomePage":{"on_error":[]},"Global.RecoverToHomePage":{"on_error":[]}}""";
 
     public static readonly MaaRect ToolbarRoi = new(0, 0, 640, 66);
     public static readonly MaaRect FightRoi = new(643, 0, 636, 719);
@@ -47,7 +53,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
     public static readonly MaaRect[] SettlementItemCellRois = BuildSettlementItemCellRois();
 
     public static readonly MaaHandlerDependencyMetadata HandlerDependencies = new(
-        RunTaskTargets: ["Global.AutoCombat.Enable"]);
+        RunTaskTargets: ["Global.AutoCombat.Enable", "Global.GoBackToHomePage"]);
 
     public MaaHandlerDependencyMetadata Dependencies => HandlerDependencies;
 
@@ -163,6 +169,11 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         public int ExitConfirmHits;
         public int MenuVisibleTicks;
         public string CapturedLoot = "";
+        public MaaRect? CachedMenuBox;
+        public byte[]? CachedMenuLumaPatch;
+        public int CachedFrameWidth;
+        public int CachedFrameHeight;
+        public int FastMenuHits;
     }
 
     private readonly string _workspaceRoot;
@@ -387,11 +398,64 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             return false;
 
         var pixelCount = (x2 - x1) * (y2 - y1);
-        var lum = new double[pixelCount];
+        var lum = ArrayPool<double>.Shared.Rent(pixelCount);
+        try
+        {
+            var data = frame.Data;
+            var stride = frame.Stride;
+            var ch = frame.Channels;
+            var sum = 0.0;
+            var idx = 0;
+
+            for (var y = y1; y < y2; y++)
+            {
+                var row = y * stride;
+                for (var x = x1; x < x2; x++)
+                {
+                    var off = row + x * ch;
+                    var l = 0.114 * data[off] + 0.587 * data[off + 1] + 0.299 * data[off + 2];
+                    lum[idx++] = l;
+                    sum += l;
+                }
+            }
+
+            if (idx == 0)
+                return false;
+
+            Array.Sort(lum, 0, idx);
+            var meanLum = sum / idx;
+            var pos = 0.9 * (idx - 1);
+            var lo = (int)Math.Floor(pos);
+            var hi = (int)Math.Ceiling(pos);
+            var frac = pos - lo;
+            var p90Lum = lo == hi ? lum[lo] : lum[lo] + frac * (lum[hi] - lum[lo]);
+
+            return meanLum >= MenuBrightMeanMin && p90Lum >= MenuBrightP90Min;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(lum);
+        }
+    }
+
+    private static bool TryGetClampedBox(MaaBgrFrame frame, MaaRect box, out int x1, out int y1, out int x2, out int y2)
+    {
+        x1 = Math.Max(0, box.X);
+        y1 = Math.Max(0, box.Y);
+        x2 = Math.Min(frame.Width, box.X + box.Width);
+        y2 = Math.Min(frame.Height, box.Y + box.Height);
+        return box.Width > 0 && box.Height > 0 && x2 > x1 && y2 > y1;
+    }
+
+    private static byte[]? CaptureMenuLumaPatch(MaaBgrFrame frame, MaaRect box)
+    {
+        if (!IsRealImage(frame) || !TryGetClampedBox(frame, box, out var x1, out var y1, out var x2, out var y2))
+            return null;
+
+        var patch = new byte[(x2 - x1) * (y2 - y1)];
         var data = frame.Data;
         var stride = frame.Stride;
         var ch = frame.Channels;
-        var sum = 0.0;
         var idx = 0;
 
         for (var y = y1; y < y2; y++)
@@ -400,24 +464,128 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             for (var x = x1; x < x2; x++)
             {
                 var off = row + x * ch;
-                var l = 0.114 * data[off] + 0.587 * data[off + 1] + 0.299 * data[off + 2];
-                lum[idx++] = l;
-                sum += l;
+                var luma = (29 * data[off] + 150 * data[off + 1] + 77 * data[off + 2] + 128) >> 8;
+                patch[idx++] = (byte)Math.Clamp(luma, 0, 255);
             }
         }
 
-        if (idx == 0)
+        return patch;
+    }
+
+    private static bool HasMenuGlyphContrast(byte[] patch, out byte darkCutoff, out byte brightFloor)
+    {
+        darkCutoff = 0;
+        brightFloor = 0;
+        if (patch.Length == 0)
             return false;
 
-        Array.Sort(lum);
-        var meanLum = sum / idx;
-        var pos = 0.9 * (idx - 1);
-        var lo = (int)Math.Floor(pos);
-        var hi = (int)Math.Ceiling(pos);
-        var frac = pos - lo;
-        var p90Lum = lo == hi ? lum[lo] : lum[lo] + frac * (lum[hi] - lum[lo]);
+        Span<int> hist = stackalloc int[256];
+        foreach (var v in patch)
+            hist[v]++;
 
-        return meanLum >= MenuBrightMeanMin && p90Lum >= MenuBrightP90Min;
+        var targetRank = (int)(0.9 * (patch.Length - 1));
+        var seen = 0;
+        var p90 = 255;
+        for (var v = 0; v < 256; v++)
+        {
+            seen += hist[v];
+            if (seen > targetRank)
+            {
+                p90 = v;
+                break;
+            }
+        }
+
+        if (p90 < MenuBrightP90Min)
+            return false;
+
+        var cutoff = Math.Min(150, p90 - 45);
+        if (cutoff <= 0)
+            return false;
+
+        var floor = Math.Max(0, p90 - 25);
+        var minDarkPixels = Math.Max(8, patch.Length / 100);
+        var darkCount = 0;
+        var brightCount = 0;
+        foreach (var v in patch)
+        {
+            if (v <= cutoff)
+                darkCount++;
+            else if (v >= floor)
+                brightCount++;
+        }
+
+        darkCutoff = (byte)cutoff;
+        brightFloor = (byte)floor;
+        return darkCount >= minDarkPixels && brightCount > 0;
+    }
+
+    private static bool MatchesMenuLumaPatch(MaaBgrFrame frame, MaaRect box, byte[] refPatch)
+    {
+        if (!TryGetClampedBox(frame, box, out var x1, out var y1, out var x2, out var y2))
+            return false;
+
+        var expectedCount = (x2 - x1) * (y2 - y1);
+        if (expectedCount <= 0 || expectedCount != refPatch.Length)
+            return false;
+
+        if (!HasMenuGlyphContrast(refPatch, out var darkCutoff, out var brightFloor))
+            return false;
+
+        var data = frame.Data;
+        var stride = frame.Stride;
+        var ch = frame.Channels;
+        long sumAbs = 0;
+        long darkAbs = 0;
+        long darkCurSum = 0;
+        long brightCurSum = 0;
+        var darkCount = 0;
+        var brightCount = 0;
+        var idx = 0;
+
+        for (var y = y1; y < y2; y++)
+        {
+            var row = y * stride;
+            for (var x = x1; x < x2; x++)
+            {
+                var off = row + x * ch;
+                var luma = (29 * data[off] + 150 * data[off + 1] + 77 * data[off + 2] + 128) >> 8;
+                var refVal = refPatch[idx++];
+                var diff = Math.Abs(luma - refVal);
+                sumAbs += diff;
+
+                if (refVal <= darkCutoff)
+                {
+                    darkAbs += diff;
+                    darkCurSum += luma;
+                    darkCount++;
+                }
+                else if (refVal >= brightFloor)
+                {
+                    brightCurSum += luma;
+                    brightCount++;
+                }
+            }
+        }
+
+        if (darkCount == 0 || brightCount == 0)
+            return false;
+
+        var overallMad = (double)sumAbs / expectedCount;
+        var darkMad = (double)darkAbs / darkCount;
+        var contrast = ((double)brightCurSum / brightCount) - ((double)darkCurSum / darkCount);
+        return overallMad <= MenuPatchMadMax &&
+               darkMad <= MenuPatchMadMax &&
+               contrast >= MenuGlyphContrastMin;
+    }
+
+    private static void ClearMenuCache(CombatRunState runState)
+    {
+        runState.CachedMenuBox = null;
+        runState.CachedMenuLumaPatch = null;
+        runState.CachedFrameWidth = 0;
+        runState.CachedFrameHeight = 0;
+        runState.FastMenuHits = 0;
     }
 
     public static AutoCombatOptions ParseCombatOptions(JsonObject? rawData)
@@ -465,6 +633,10 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             return null;
         }
 
+        var candidates = targetClean.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+            ? new[] { targetClean }
+            : new[] { targetClean, targetClean + ".json" };
+
         var roots = new NativeAssetLocator(workspaceRoot, assetsDirectory).GetCombatConfigRoots();
 
         string? matchedPath = null;
@@ -474,42 +646,53 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                 continue;
 
             var resolvedRoot = Path.GetFullPath(root);
-            var direct = Path.Combine(resolvedRoot, targetClean.Replace('/', Path.DirectorySeparatorChar));
-            if (IsContainedFile(direct, resolvedRoot))
+            foreach (var candidate in candidates)
             {
-                matchedPath = Path.GetFullPath(direct);
-                break;
-            }
-
-            try
-            {
-                var found = Directory.GetFiles(resolvedRoot, fileName, SearchOption.AllDirectories)
-                    .Where(p => IsContainedFile(p, resolvedRoot))
-                    .ToList();
-                if (found.Count == 1)
+                var direct = Path.Combine(resolvedRoot, candidate.Replace('/', Path.DirectorySeparatorChar));
+                if (IsContainedFile(direct, resolvedRoot))
                 {
-                    matchedPath = Path.GetFullPath(found[0]);
+                    matchedPath = Path.GetFullPath(direct);
                     break;
                 }
-                if (found.Count > 1)
+            }
+            if (matchedPath is not null)
+                break;
+
+            foreach (var candidate in candidates)
+            {
+                var candidateFileName = Path.GetFileName(candidate);
+                try
                 {
-                    foreach (var cand in found)
+                    var found = Directory.GetFiles(resolvedRoot, candidateFileName, SearchOption.AllDirectories)
+                        .Where(p => IsContainedFile(p, resolvedRoot))
+                        .ToList();
+                    if (found.Count == 1)
                     {
-                        var rel = Path.GetRelativePath(resolvedRoot, cand).Replace('\\', '/');
-                        if (string.Equals(rel, targetClean, StringComparison.OrdinalIgnoreCase))
-                        {
-                            matchedPath = Path.GetFullPath(cand);
-                            break;
-                        }
-                    }
-                    if (matchedPath is not null)
+                        matchedPath = Path.GetFullPath(found[0]);
                         break;
+                    }
+                    if (found.Count > 1)
+                    {
+                        foreach (var cand in found)
+                        {
+                            var rel = Path.GetRelativePath(resolvedRoot, cand).Replace('\\', '/');
+                            if (string.Equals(rel, candidate, StringComparison.OrdinalIgnoreCase))
+                            {
+                                matchedPath = Path.GetFullPath(cand);
+                                break;
+                            }
+                        }
+                        if (matchedPath is not null)
+                            break;
+                    }
+                }
+                catch
+                {
+                    // Ignore directory scan errors and try next candidate/root.
                 }
             }
-            catch
-            {
-                // Ignore directory scan errors and try next root.
-            }
+            if (matchedPath is not null)
+                break;
         }
 
         if (matchedPath is null)
@@ -761,7 +944,24 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             var mainOk = ExecuteMainBattle(context, param, runState, out timedOut);
 
             if (runState.DefeatDetected && !context.IsStopping)
-                HandleDefeatRetreat(context, param.NodeName);
+            {
+                var retreatConfirmed = HandleDefeatRetreat(context, param.NodeName);
+                if (retreatConfirmed && !context.IsStopping)
+                {
+                    try
+                    {
+                        context.RunTask("Global.GoBackToHomePage", SafeGoBackPipelineOverrideJson);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke($"[AutoCombat] Best-effort Global.GoBackToHomePage after defeat failed: {ex.Message}");
+                    }
+                }
+                else if (!retreatConfirmed)
+                {
+                    _log?.Invoke("[AutoCombat] Defeat retreat not confirmed; skipping Global.GoBackToHomePage to avoid revive/startup escalation.");
+                }
+            }
 
             var succeeded = mainOk && !runState.IsFailed && !runState.DetectCompleteError && !context.IsStopping;
             if (succeeded && runState.IsComplete)
@@ -832,6 +1032,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         var autoMode = fightData is null || fightData.Count == 0 || options.Mode == "official";
 
         var combatSet = _sessions.Read(context.SessionKey, s => s.CombatSet);
+        var menuGraceExit = false;
         if (!combatSet)
         {
             if (options.AutoSkill)
@@ -839,7 +1040,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                 var isAutoOn = _sessions.Read(context.SessionKey, s => s.AutoCombatMode);
                 if (isAutoOn && !DisableAutoCombat(context))
                     return false;
-                if (!EnableOptions(context, param.NodeName, runState, out timedOut))
+                if (!EnableOptions(context, param.NodeName, runState, out timedOut, out menuGraceExit))
                     return false;
                 if (runState.IsComplete)
                     return true;
@@ -847,7 +1048,8 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             if (options.Speed4x)
                 EnsureSpeed4x(context);
 
-            _sessions.Update(context.SessionKey, s => s.CombatSet = true);
+            if (!menuGraceExit)
+                _sessions.Update(context.SessionKey, s => s.CombatSet = true);
         }
 
         if (autoMode)
@@ -1154,14 +1356,26 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         return runState.IsComplete && !runState.IsFailed && !runState.DetectCompleteError && !context.IsStopping;
     }
 
-    private bool EnableOptions(IMaaActionContext context, string nodeName, CombatRunState runState, out bool timedOut)
+    private bool EnableOptions(
+        IMaaActionContext context,
+        string nodeName,
+        CombatRunState runState,
+        out bool timedOut,
+        out bool usedMenuGraceExit)
     {
         timedOut = false;
+        usedMenuGraceExit = false;
         const double OptionRetryCooldownSec = 1.5;
+        const int MaxMenuClicksWithoutSettings = 4;
+        const double MaxMenuWaitSecWithoutSettings = 6.0;
         var deadline = _clock().AddSeconds(_optionsDeadlineSec);
         var closing = false;
+        var settingsOpened = false;
         var clickedOptionsAt = new Dictionary<int, DateTimeOffset>();
         var probeAttempt = 0;
+        var menuClicks = 0;
+        DateTimeOffset? firstMenuSeenAt = null;
+        DateTimeOffset? lastMenuClickAt = null;
 
         bool Running()
         {
@@ -1217,6 +1431,8 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
 
                 if (settings.Count > 0 && back.Count > 0)
                 {
+                    settingsOpened = true;
+                    firstMenuSeenAt = null;
                     if (closing)
                     {
                         if (!ClickOptionBox(back[0].Box))
@@ -1284,8 +1500,31 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                     {
                         if (closing)
                             return Running();
-                        if (!ClickOptionBox(brightMenu[0].Box))
-                            return false;
+
+                        var now = _clock();
+                        firstMenuSeenAt ??= now;
+                        if (menuClicks >= MaxMenuClicksWithoutSettings ||
+                            (now - firstMenuSeenAt.Value).TotalSeconds >= MaxMenuWaitSecWithoutSettings)
+                        {
+                            if (DetectComplete(context, runState))
+                            {
+                                if (runState.DetectCompleteError || runState.IsFailed || context.IsStopping)
+                                    return false;
+                                return true;
+                            }
+                            _log?.Invoke("[AutoCombat] MENU did not open; continuing battle with current in-game options.");
+                            usedMenuGraceExit = true;
+                            return true;
+                        }
+
+                        if (!lastMenuClickAt.HasValue ||
+                            (now - lastMenuClickAt.Value).TotalSeconds >= OptionRetryCooldownSec)
+                        {
+                            if (!ClickOptionBox(brightMenu[0].Box))
+                                return false;
+                            lastMenuClickAt = now;
+                            menuClicks++;
+                        }
                     }
                     else if (!closing)
                     {
@@ -1307,8 +1546,52 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         }
 
         if (_timeoutGuard.CheckTimeout(nodeName))
+        {
             timedOut = true;
+            return false;
+        }
+        if (context.IsStopping || runState.IsFailed || runState.DetectCompleteError)
+            return false;
+        if (runState.IsComplete)
+            return true;
+        if (!settingsOpened && firstMenuSeenAt.HasValue)
+        {
+            ClearMenuCache(runState);
+            if (DetectComplete(context, runState))
+            {
+                if (runState.DetectCompleteError || runState.IsFailed || context.IsStopping)
+                    return false;
+                return true;
+            }
+            if (runState.MenuVisibleTicks > 0 && !IsSettingsScreenOpen(context))
+            {
+                _log?.Invoke("[AutoCombat] MENU did not open; continuing battle with current in-game options.");
+                usedMenuGraceExit = true;
+                return true;
+            }
+        }
         return false;
+    }
+
+    private static bool IsSettingsScreenOpen(IMaaActionContext context)
+    {
+        PooledFrameLease lease = default;
+        if (!context.TryGetCachedImagePooled(out lease) &&
+            !Wave2ActionHelpers.TryCaptureScreenOrCachedPooled(context, out lease))
+        {
+            return true;
+        }
+        using (lease)
+        {
+            var frame = lease.Frame;
+            if (frame is null)
+                return true;
+            var settingsRes = RunOcr(context, frame, SettingsTabRoi, SettingsExpected);
+            var backRes = RunOcr(context, frame, SettingsBackRoi, TopBackExpected);
+            if (settingsRes is null || backRes is null)
+                return true;
+            return settingsRes.FilteredResults.Count > 0 && backRes.FilteredResults.Count > 0;
+        }
     }
 
     private static void EnsureSpeed4x(IMaaActionContext context)
@@ -1381,7 +1664,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                     return true;
                 }
 
-                if (IsMenuVisible(context, image))
+                if (IsMenuVisible(context, image, runState))
                 {
                     runState.ExitConfirmHits = 0;
                     runState.MenuVisibleTicks++;
@@ -1437,17 +1720,45 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         }
     }
 
-    private bool IsMenuVisible(IMaaActionContext context, MaaBgrFrame image)
+    private bool IsMenuVisible(IMaaActionContext context, MaaBgrFrame image, CombatRunState runState)
     {
+        if (runState.CachedMenuBox is { } box &&
+            runState.CachedMenuLumaPatch is { } refPatch &&
+            IsRealImage(image) &&
+            runState.CachedFrameWidth == image.Width &&
+            runState.CachedFrameHeight == image.Height &&
+            runState.FastMenuHits < MenuFastHitsMax &&
+            IsMenuRegionBright(image, box) &&
+            MatchesMenuLumaPatch(image, box, refPatch))
+        {
+            runState.FastMenuHits++;
+            return true;
+        }
+
         var menuRes = RunOcr(context, image, ToolbarRoi, ["^MENU$"]);
         if (menuRes is null)
             throw new InvalidOperationException("MENU recognition returned null.");
         var best = Wave2ActionHelpers.GetBestResult(menuRes);
-        if (best is null)
-            return false;
-        if (!IsMenuRegionBright(image, best.Box))
-            return false;
-        return true;
+        if (best is not null && IsMenuRegionBright(image, best.Box))
+        {
+            var patch = CaptureMenuLumaPatch(image, best.Box);
+            if (patch is not null && HasMenuGlyphContrast(patch, out _, out _))
+            {
+                runState.CachedMenuBox = best.Box;
+                runState.CachedMenuLumaPatch = patch;
+                runState.CachedFrameWidth = image.Width;
+                runState.CachedFrameHeight = image.Height;
+                runState.FastMenuHits = 0;
+            }
+            else
+            {
+                ClearMenuCache(runState);
+            }
+            return true;
+        }
+
+        ClearMenuCache(runState);
+        return false;
     }
 
     private bool DetectDefeat(IMaaActionContext context, MaaBgrFrame image, CombatRunState runState)
@@ -1470,7 +1781,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         if (DetectDefeat(context, image, runState))
             return true;
 
-        if (!menuAbsent && IsMenuVisible(context, image))
+        if (!menuAbsent && IsMenuVisible(context, image, runState))
         {
             runState.ExitConfirmHits = 0;
             return false;
@@ -1510,7 +1821,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
         if (context.IsStopping)
             return false;
 
-        var retreated = false;
+        var clickedAction = false;
         for (var step = 0; step < maxSteps; step++)
         {
             if (context.IsStopping || _timeoutGuard.CheckTimeout(nodeName))
@@ -1520,7 +1831,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                 break;
 
             MaaOcrItem? bestRetreat;
-            bool backHit = false;
+            var verifiedSafeExit = false;
             MaaOcrItem? bestExit = null;
             using (imgLease)
             {
@@ -1535,19 +1846,25 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                 {
                     bestRetreat = null;
 
-                    // 2. Check if already back on quest select / previous screen
+                    var reviveCheck = RunOcr(context, img, ReviveCheckRoi, ReviveCheckExpected);
+                    var hasRevivePrompt = reviveCheck is null || Wave2ActionHelpers.GetBestResult(reviveCheck) is not null;
+
+                    // 2. Check if already back on quest select / non-revive screen
                     var topBack = RunOcr(context, img, TopBackRoi, TopBackExpected);
-                    if (Wave2ActionHelpers.GetBestResult(topBack) is not null)
+                    if (!hasRevivePrompt && Wave2ActionHelpers.GetBestResult(topBack) is not null)
                     {
-                        backHit = true;
+                        verifiedSafeExit = true;
+                    }
+                    else if (!hasRevivePrompt &&
+                        (GoBackAction.IsHomepageFrame(img) ||
+                         Wave2ActionHelpers.GetBestResult(RunOcr(context, img, SettlementBackRoi, SettlementBackExpected)) is not null))
+                    {
+                        verifiedSafeExit = true;
                     }
                     else
                     {
                         // 3. Secondary exit / settlement return buttons (strictly gated when revive modal is present)
-                        var reviveCheck = RunOcr(context, img, ReviveCheckRoi, ReviveCheckExpected);
-                        var hasRevivePrompt = Wave2ActionHelpers.GetBestResult(reviveCheck) is not null;
-
-                        IReadOnlyList<string> exitExpected = (!hasRevivePrompt && retreated)
+                        IReadOnlyList<string> exitExpected = (!hasRevivePrompt && clickedAction)
                             ? [.. DefeatExitBaseExpected, .. DefeatExitConfirmExpected]
                             : DefeatExitBaseExpected;
 
@@ -1562,19 +1879,19 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
             if (bestRetreat is not null)
             {
                 Wave2ActionHelpers.ClickBox(context, bestRetreat.Box);
-                retreated = true;
+                clickedAction = true;
                 if (!Wave2ActionHelpers.SleepProbe(context, 0, RetreatClickScheduleMs))
                     break;
                 continue;
             }
 
-            if (backHit)
+            if (verifiedSafeExit)
                 return true;
 
             if (bestExit is not null)
             {
                 Wave2ActionHelpers.ClickBox(context, bestExit.Box);
-                retreated = true;
+                clickedAction = true;
                 if (!Wave2ActionHelpers.SleepProbe(context, 0, RetreatClickScheduleMs))
                     break;
                 continue;
@@ -1584,7 +1901,7 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                 break;
         }
 
-        return retreated;
+        return false;
     }
 
     private static bool ContainsReviveKeyword(string? text)

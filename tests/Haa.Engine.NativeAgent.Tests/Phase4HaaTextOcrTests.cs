@@ -132,6 +132,7 @@ internal static class Phase4HaaTextOcrTests
         tests.Add(("Phase4: HaaTextOcr substring expected semantics, fullwidth normalization, literal override, and stem guard", TestSubstringMatchingAndNormalizationAsync));
         tests.Add(("Phase4: HaaTextOcr fails closed on empty/whitespace expected while preserving omitted and [] unconstrained reads", TestEmptyExpectedFailClosedAsync));
         tests.Add(("Phase4: Formation, CombatDrink, QuestSelect, and SelectSupport route multi-lang & Digits head via IHaaTextOcrEngine", TestMultiLanguageAndDigitsActionRoutingAsync));
+        tests.Add(("Phase4: HaaTextOcrBridge.IsCudaEnvEnabled parses HAA_OCR_CUDA unconditionally", TestCudaEnvFlagParsingAsync));
         tests.Add(("Phase4: HaaTextOcrBridge live C-ABI smoke, 5-head output, geometry guard, and SafeHandle cleanup", TestLiveHaaTextOcrBridgeAsync));
     }
 
@@ -150,8 +151,20 @@ internal static class Phase4HaaTextOcrTests
             var assetsDir = Path.Combine(tmp.Root, "ext_assets");
             var extOcrDir = Path.Combine(assetsDir, "model", "ocr_tiny");
             var wsOcrDir = Path.Combine(ws, "assets", "model", "ocr_tiny");
+            var wsGameOcrDir = Path.Combine(ws, "game", "model", "ocr_tiny");
             Directory.CreateDirectory(extOcrDir);
             Directory.CreateDirectory(wsOcrDir);
+            Directory.CreateDirectory(wsGameOcrDir);
+
+            // game/model/ocr_tiny fallback resolves when neither explicit nor assets/ has model files
+            var gameOnlyWs = Path.Combine(tmp.Root, "game_only_ws");
+            var gameOnlyOcrDir = Path.Combine(gameOnlyWs, "game", "model", "ocr_tiny");
+            Directory.CreateDirectory(gameOnlyOcrDir);
+            File.WriteAllText(Path.Combine(gameOnlyOcrDir, HaaTextOcrBridge.DllFileName), "multi");
+            File.WriteAllText(Path.Combine(gameOnlyOcrDir, HaaTextOcrBridge.ModelFileName), "HAMT");
+            var gameResolved = new NativeAssetLocator(gameOnlyWs).ResolveTinyOcrAssets();
+            Assert.True(gameResolved.Found);
+            Assert.Equal(Path.GetFullPath(Path.Combine(gameOnlyOcrDir, HaaTextOcrBridge.DllFileName)), gameResolved.DllPath);
 
             // Both variants in same directory -> haa32_multi wins
             File.WriteAllText(Path.Combine(extOcrDir, TinyOcrBridge.DllFileName), "legacy");
@@ -819,6 +832,30 @@ internal static class Phase4HaaTextOcrTests
         return Task.CompletedTask;
     }
 
+    private static Task TestCudaEnvFlagParsingAsync()
+    {
+        var prevCuda = Environment.GetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar, null);
+            Assert.True(HaaTextOcrBridge.IsCudaEnvEnabled(), "Expected HAA_OCR_CUDA unset to default to true.");
+            Environment.SetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar, "");
+            Assert.True(HaaTextOcrBridge.IsCudaEnvEnabled(), "Expected empty HAA_OCR_CUDA to default to true.");
+            foreach (var offVal in new[] { "0", "false", "FALSE", "off", "no", "cpu" })
+            {
+                Environment.SetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar, offVal);
+                Assert.False(HaaTextOcrBridge.IsCudaEnvEnabled(), $"Expected HAA_OCR_CUDA='{offVal}' to disable CUDA.");
+            }
+            Environment.SetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar, "1");
+            Assert.True(HaaTextOcrBridge.IsCudaEnvEnabled());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar, prevCuda);
+        }
+        return Task.CompletedTask;
+    }
+
     private static Task TestLiveHaaTextOcrBridgeAsync()
     {
         if (!OperatingSystem.IsWindows())
@@ -830,14 +867,38 @@ internal static class Phase4HaaTextOcrTests
 
         var prevLegacy = Environment.GetEnvironmentVariable("HAA_LEGACY_REPO_DIR");
         var prevOcr = Environment.GetEnvironmentVariable("HAA_OCR_TINY_DIR");
+        var prevCuda = Environment.GetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar);
         Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", null);
         Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", null);
         try
         {
+            Environment.SetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar, null);
+
             using var bridge = new HaaTextOcrBridge(Directory.GetCurrentDirectory(), explicitDirectory: liveDir);
             Assert.True(bridge.IsAvailable, $"Expected haa_text.dll to load from '{liveDir}': {bridge.StatusDetail}");
             Assert.Contains(TinyOcrBridge.VariantHaa32Multi, bridge.StatusDetail);
-            Assert.Contains("CPU", bridge.DeviceInfo);
+            Assert.True(
+                bridge.DeviceInfo.Contains("CUDA", StringComparison.OrdinalIgnoreCase) ||
+                bridge.DeviceInfo.Contains("CPU", StringComparison.OrdinalIgnoreCase),
+                $"Expected DeviceInfo to report CUDA or CPU, got '{bridge.DeviceInfo}'.");
+            Console.WriteLine($"  [HAA32-multi] Default open device='{bridge.DeviceInfo}', status='{bridge.StatusDetail}'");
+
+            using var cpuBridge = new HaaTextOcrBridge(Directory.GetCurrentDirectory(), explicitDirectory: liveDir, preferCuda: false);
+            Assert.True(cpuBridge.IsAvailable);
+            Assert.Contains("CPU", cpuBridge.DeviceInfo);
+
+            // Verify NativeAgentCatalog logs StatusDetail (including device=...) when initializing HaaTextOcrBridge
+            var regLogs = new List<string>();
+            using var reg = NativeAgentCatalog.Default.CreateRegistry(
+                Directory.GetCurrentDirectory(),
+                "all",
+                new NativeAgentOptions(TinyOcrDirectory: liveDir, Log: msg => regLogs.Add(msg)));
+            Assert.True(reg.TryGetRecognition(HaaTextOcrRecognizer.HandlerName, out var reco));
+            reco!.Analyze(
+                new StubUtilsOcrContext("unused", new MaaRect(0, 0, 160, 36)),
+                new MaaRecognitionParam(1, "Log.Check", HaaTextOcrRecognizer.HandlerName, "{}", new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3), new MaaRect(0, 0, 160, 36)));
+            Assert.True(regLogs.Any(l => l.Contains("device=", StringComparison.Ordinal) && l.Contains(bridge.DeviceInfo, StringComparison.Ordinal)),
+                $"Expected NativeAgentCatalog log to include device='{bridge.DeviceInfo}'. Logs: {string.Join(" | ", regLogs)}");
 
             // BestAvailable factory picks HaaTextOcrBridge cleanly
             using var best = TinyOcrBridge.CreateBestAvailable(Directory.GetCurrentDirectory(), explicitDirectory: liveDir);
@@ -872,6 +933,7 @@ internal static class Phase4HaaTextOcrTests
         {
             Environment.SetEnvironmentVariable("HAA_LEGACY_REPO_DIR", prevLegacy);
             Environment.SetEnvironmentVariable("HAA_OCR_TINY_DIR", prevOcr);
+            Environment.SetEnvironmentVariable(HaaTextOcrBridge.CudaEnvVar, prevCuda);
         }
 
         return Task.CompletedTask;

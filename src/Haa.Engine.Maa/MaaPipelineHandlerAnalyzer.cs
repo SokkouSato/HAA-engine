@@ -54,9 +54,36 @@ public static class MaaPipelineHandlerAnalyzer
         IReadOnlyList<string> bundlePaths,
         IReadOnlyList<CompiledTaskCommitment> tasks,
         MaaCustomHandlerRegistry? registry)
+        => Analyze(bundlePaths, tasks, registry, taskFailureRecoveryEntry: null, taskFailureRecoveryPipelineOverride: null);
+
+    public static MaaPipelineCoverageReport Analyze(
+        IReadOnlyList<string> bundlePaths,
+        IReadOnlyList<CompiledTaskCommitment> tasks,
+        MaaCustomHandlerRegistry? registry,
+        string? taskFailureRecoveryEntry,
+        string? taskFailureRecoveryPipelineOverride = null)
     {
         ArgumentNullException.ThrowIfNull(bundlePaths);
         ArgumentNullException.ThrowIfNull(tasks);
+
+        IReadOnlyList<CompiledTaskCommitment> effectiveTasks = tasks;
+        if (tasks.Count > 1 && !string.IsNullOrWhiteSpace(taskFailureRecoveryEntry))
+        {
+            var recoveryEntry = taskFailureRecoveryEntry.Trim();
+            var recoveryOverride = string.IsNullOrWhiteSpace(taskFailureRecoveryPipelineOverride)
+                ? "{}"
+                : taskFailureRecoveryPipelineOverride;
+            effectiveTasks =
+            [
+                .. tasks,
+                new CompiledTaskCommitment(
+                    Entry: recoveryEntry,
+                    StableId: null,
+                    Name: recoveryEntry,
+                    ResolvedSelections: new Dictionary<string, string>(),
+                    PipelineOverrideJson: recoveryOverride)
+            ];
+        }
 
         var diagnostics = new List<string>();
         var hasUncertain = false;
@@ -101,7 +128,7 @@ public static class MaaPipelineHandlerAnalyzer
             }
         }
 
-        if (tasks.Count > 0 && parsedFileCount == 0 && baseNodes.Count == 0)
+        if (effectiveTasks.Count > 0 && parsedFileCount == 0 && baseNodes.Count == 0)
         {
             hasUncertain = true;
             diagnostics.Add("No pipeline JSON files were found in the resolved resource bundles.");
@@ -110,7 +137,7 @@ public static class MaaPipelineHandlerAnalyzer
         var requiredActions = new SortedSet<string>(StringComparer.Ordinal);
         var requiredRecognizers = new SortedSet<string>(StringComparer.Ordinal);
 
-        foreach (var task in tasks)
+        foreach (var task in effectiveTasks)
         {
             if (string.IsNullOrWhiteSpace(task.Entry))
                 continue;

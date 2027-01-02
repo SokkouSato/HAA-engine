@@ -89,6 +89,7 @@ public sealed record PermissionPolicy(
             "haa_inventory_query" or
             "haa_diagnose_inspect" or
             "haa_plan_ap" => (true, null, null),
+            "haa_combat_config_read" or
             "haa_combat_config_list" => (true, null, null),
 
             "haa_device_capture_screen" => AllowScreen

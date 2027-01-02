@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Haa.Engine;
 
@@ -51,6 +52,74 @@ public static class CombatConfigStore
             ["ok"] = true,
             ["name"] = trimmedName,
             ["path"] = target,
+        };
+    }
+
+    public static JsonObject Read(string root, string? name)
+    {
+        var nameError = ValidateName(name);
+        if (nameError is not null) return Fail("INVALID_NAME", nameError);
+
+        var trimmedName = name!.Trim();
+        var dir = GetAutoCombatDirectory(root);
+        if (!TryResolveSafePath(dir, trimmedName, out var target))
+            return Fail("INVALID_NAME", "name escapes auto_combat directory.");
+
+        if (!Directory.Exists(dir))
+            return Fail("NOT_FOUND", $"No combat config named '{trimmedName}'.");
+
+        using var _ = WorkspaceFileLock.Acquire(GetLockPath(dir));
+
+        var buffer = new byte[MaxContentBytes + 1];
+        var totalRead = 0;
+        try
+        {
+            using var stream = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+            while (totalRead < buffer.Length)
+            {
+                var read = stream.Read(buffer, totalRead, buffer.Length - totalRead);
+                if (read == 0)
+                    break;
+                totalRead += read;
+            }
+        }
+        catch (FileNotFoundException)
+        {
+            return Fail("NOT_FOUND", $"No combat config named '{trimmedName}'.");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return Fail("NOT_FOUND", $"No combat config named '{trimmedName}'.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Fail("READ_FAILED", $"Failed to read combat config '{trimmedName}': {ex.Message}");
+        }
+
+        if (totalRead > MaxContentBytes)
+            return Fail("CONTENT_TOO_LARGE", $"Combat config '{trimmedName}' exceeds {MaxContentBytes} bytes.");
+
+        JsonNode? parsed;
+        try
+        {
+            var raw = Encoding.UTF8.GetString(buffer, 0, totalRead);
+            if (raw.Length > 0 && raw[0] == '\uFEFF')
+                raw = raw[1..];
+            parsed = JsonNode.Parse(raw);
+        }
+        catch (JsonException ex)
+        {
+            return Fail("INVALID_JSON", $"Failed to parse combat config '{trimmedName}': {ex.Message}");
+        }
+
+        if (parsed is not JsonObject obj)
+            return Fail("INVALID_JSON", $"Combat config '{trimmedName}' root must be a JSON object.");
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["name"] = trimmedName,
+            ["content"] = obj,
         };
     }
 

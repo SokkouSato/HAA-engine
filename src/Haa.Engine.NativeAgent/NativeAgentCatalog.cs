@@ -343,6 +343,7 @@ public sealed class NativeAgentCatalog
                 var created = tinyOcrFactory is not null
                     ? tinyOcrFactory()
                     : TinyOcrBridge.CreateBestAvailable(workspaceRoot, opts.TinyOcrDirectory, assetsDirectory: opts.AssetsDirectory);
+                opts.Log?.Invoke($"[{(created is IHaaTextOcrEngine ? "HaaTextOCR" : "TinyOCR")}] {created.StatusDetail}");
                 try
                 {
                     registry.RegisterOwnedResource(created);

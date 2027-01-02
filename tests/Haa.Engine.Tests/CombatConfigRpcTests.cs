@@ -46,6 +46,15 @@ internal static class CombatConfigRpcTests
         Assert.Equal(1, names.Count);
         Assert.Equal("日常队A", names[0]!.GetValue<string>());
 
+        // 2b. Read -> verify read-only permission succeeds and returns exact content
+        var readOnlyPolicy = PermissionPolicy.FromCliArgs(["--read-only"]);
+        var readResp = await RunAsync(client, readOnlyPolicy, """
+            {"jsonrpc":"2.0","id":21,"method":"combat_config.read","params":{"name":"日常队A"}}
+            """);
+        Assert.Equal(true, readResp[21]["result"]!["ok"]!.GetValue<bool>());
+        Assert.Equal("日常队A", readResp[21]["result"]!["name"]!.GetValue<string>());
+        Assert.Equal(4, readResp[21]["result"]!["content"]!["team"]!["SUPPORT"]!["rule"]!["max_pages_per_tab"]!.GetValue<int>());
+
         // 3. Delete -> verify file removed and subsequent list is empty
         var deleteResp = await RunAsync(client, allowWritePolicy, """
             {"jsonrpc":"2.0","id":3,"method":"combat_config.delete","params":{"name":"日常队A"}}
@@ -66,6 +75,9 @@ internal static class CombatConfigRpcTests
             {"jsonrpc":"2.0","id":8,"method":"combat_config.write","params":{"name":"bad\nname","content":{}}}
             {"jsonrpc":"2.0","id":9,"method":"combat_config.write","params":{"name":"x","content":"not an object"}}
             {"jsonrpc":"2.0","id":10,"method":"combat_config.delete","params":{"name":"missing_preset"}}
+            {"jsonrpc":"2.0","id":12,"method":"combat_config.read","params":{"name":"../nope"}}
+            {"jsonrpc":"2.0","id":13,"method":"combat_config.read","params":{"name":"CON"}}
+            {"jsonrpc":"2.0","id":14,"method":"combat_config.read","params":{"name":"missing_preset"}}
             """);
         Assert.Equal("INVALID_NAME", validationResps[5]["result"]!["errorCode"]!.GetValue<string>());
         Assert.Equal("INVALID_NAME", validationResps[6]["result"]!["errorCode"]!.GetValue<string>());
@@ -73,6 +85,39 @@ internal static class CombatConfigRpcTests
         Assert.Equal("INVALID_NAME", validationResps[8]["result"]!["errorCode"]!.GetValue<string>());
         Assert.Equal("INVALID_CONTENT", validationResps[9]["result"]!["errorCode"]!.GetValue<string>());
         Assert.Equal("NOT_FOUND", validationResps[10]["result"]!["errorCode"]!.GetValue<string>());
+        Assert.Equal("INVALID_NAME", validationResps[12]["result"]!["errorCode"]!.GetValue<string>());
+        Assert.Equal("INVALID_NAME", validationResps[13]["result"]!["errorCode"]!.GetValue<string>());
+        Assert.Equal("NOT_FOUND", validationResps[14]["result"]!["errorCode"]!.GetValue<string>());
+
+        // Corrupt JSON on disk returns INVALID_JSON
+        Directory.CreateDirectory(Path.Combine(tmp.Root, "data", "auto_combat"));
+        File.WriteAllText(Path.Combine(tmp.Root, "data", "auto_combat", "corrupt.json"), "{bad json");
+        var corruptResp = await RunAsync(client, readOnlyPolicy, """
+            {"jsonrpc":"2.0","id":15,"method":"combat_config.read","params":{"name":"corrupt"}}
+            """);
+        Assert.Equal("INVALID_JSON", corruptResp[15]["result"]!["errorCode"]!.GetValue<string>());
+
+        // Non-object JSON root ([1,2,3]) returns INVALID_JSON
+        File.WriteAllText(Path.Combine(tmp.Root, "data", "auto_combat", "array_root.json"), "[1,2,3]");
+        var arrayRootResp = await RunAsync(client, readOnlyPolicy, """
+            {"jsonrpc":"2.0","id":17,"method":"combat_config.read","params":{"name":"array_root"}}
+            """);
+        Assert.Equal("INVALID_JSON", arrayRootResp[17]["result"]!["errorCode"]!.GetValue<string>());
+
+        // Oversized file (> 256 KB) returns CONTENT_TOO_LARGE
+        var oversizedPayload = "{\"big\":\"" + new string('a', 256 * 1024) + "\"}";
+        File.WriteAllText(Path.Combine(tmp.Root, "data", "auto_combat", "oversized.json"), oversizedPayload);
+        var oversizedResp = await RunAsync(client, readOnlyPolicy, """
+            {"jsonrpc":"2.0","id":18,"method":"combat_config.read","params":{"name":"oversized"}}
+            """);
+        Assert.Equal("CONTENT_TOO_LARGE", oversizedResp[18]["result"]!["errorCode"]!.GetValue<string>());
+
+        // Valid object JSON read succeeds directly via CombatConfigStore.Read
+        File.WriteAllText(Path.Combine(tmp.Root, "data", "auto_combat", "valid_obj.json"), """{"combat":{"auto_skill":true}}""");
+        var directRead = CombatConfigStore.Read(tmp.Root, "valid_obj");
+        Assert.Equal(true, directRead["ok"]!.GetValue<bool>());
+        Assert.Equal("valid_obj", directRead["name"]!.GetValue<string>());
+        Assert.Equal(true, directRead["content"]!["combat"]!["auto_skill"]!.GetValue<bool>());
 
         // 5. Pipe-attached client rejects local workspace combat_config operations
         var pipeName = $"HAA_TEST_CCFG_{Guid.NewGuid():N}";
@@ -84,8 +129,10 @@ internal static class CombatConfigRpcTests
             preferPipe: true);
         var pipeResp = await RunAsync(pipeClient, allowWritePolicy, """
             {"jsonrpc":"2.0","id":11,"method":"combat_config.list","params":{}}
+            {"jsonrpc":"2.0","id":16,"method":"combat_config.read","params":{"name":"x"}}
             """);
         Assert.Equal("PIPE_MODE_UNSUPPORTED", pipeResp[11]["result"]!["errorCode"]!.GetValue<string>());
+        Assert.Equal("PIPE_MODE_UNSUPPORTED", pipeResp[16]["result"]!["errorCode"]!.GetValue<string>());
     }
 
     private static void TestEmptyWorkspaceAndLockedDelete()
@@ -94,11 +141,14 @@ internal static class CombatConfigRpcTests
         var emptyAutoCombatDir = Path.Combine(emptyTmp.Root, "data", "auto_combat");
         Assert.False(Directory.Exists(emptyAutoCombatDir));
 
-        var emptyRes = CombatConfigStore.Delete(emptyTmp.Root, "missing");
-        Assert.Equal(false, emptyRes["ok"]!.GetValue<bool>());
-        Assert.Equal("NOT_FOUND", emptyRes["errorCode"]!.GetValue<string>());
+        var emptyDelRes = CombatConfigStore.Delete(emptyTmp.Root, "missing");
+        Assert.Equal(false, emptyDelRes["ok"]!.GetValue<bool>());
+        Assert.Equal("NOT_FOUND", emptyDelRes["errorCode"]!.GetValue<string>());
+        var emptyReadRes = CombatConfigStore.Read(emptyTmp.Root, "missing");
+        Assert.Equal(false, emptyReadRes["ok"]!.GetValue<bool>());
+        Assert.Equal("NOT_FOUND", emptyReadRes["errorCode"]!.GetValue<string>());
         Assert.False(Directory.Exists(emptyAutoCombatDir),
-            "Delete on an empty workspace must not create data/auto_combat or .auto_combat.lock.");
+            "Delete/Read on an empty workspace must not create data/auto_combat or .auto_combat.lock.");
 
         using var lockedTmp = new TempWorkspace("haa_ccfg_locked");
         var writeRes = CombatConfigStore.Write(lockedTmp.Root, "locked_cfg", new JsonObject { ["k"] = 1 });

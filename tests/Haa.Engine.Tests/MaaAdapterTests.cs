@@ -175,7 +175,7 @@ public static class MaaAdapterTests
         public void Dispose() => Interlocked.Increment(ref DisposeCount);
     }
 
-    private sealed class FakeMaaSessionFactory(MaaRuntimeProbeResult probe, FakeMaaSession? session = null) : IMaaNativeSessionFactory
+    private sealed class FakeMaaSessionFactory(MaaRuntimeProbeResult probe, IMaaNativeSession? session = null) : IMaaNativeSessionFactory
     {
         public MaaRuntimeProbeResult ProbeRuntime(string? configuredRuntimeDir, string workspaceRoot) => probe;
         public IMaaNativeSession CreateSession(string runtimeDirectory)
@@ -3115,6 +3115,277 @@ os.replace(tmp, p)
             Assert.Equal(1, exhaustedCalls.Count);
             Assert.Contains("sys.boot_completed", exhaustedCalls[0]);
         });
+
+        runner.AddAsync("Haa.Engine.Maa: MaaExecutionBackend multi-task failure triggers recovery and continues remaining tasks", async () =>
+        {
+            using var ws = new TempWorkspace();
+            var assets = CatalogAndCompilerTests.CreateSyntheticAssets(ws.Root);
+            var previewSvc = new RunPreviewService(new CatalogLoader(), assets);
+            var draft = new RunDraft(
+                Tasks:
+                [
+                    new TaskDraft("Startup.Entry"),
+                    new TaskDraft("Combat.Entry"),
+                    new TaskDraft("Reward.Entry")
+                ],
+                Budget: new RunBudget(MaxSpentAp: 60, MaxRuns: 2, AllowPremium: false),
+                DeviceId: "127.0.0.1:16384");
+            // Create minimal pipeline nodes matching Startup.Entry, Combat.Entry, Reward.Entry
+            var pipeDir = Path.Combine(assets, "resource", "base", "pipeline");
+            Directory.CreateDirectory(pipeDir);
+            File.WriteAllText(Path.Combine(pipeDir, "multi.json"), """
+            {
+              "Startup.Entry": { "action": "DoNothing" },
+              "Combat.Entry": { "action": "DoNothing" },
+              "Reward.Entry": { "action": "DoNothing" },
+              "Global.GoBackToHomePage": { "action": "DoNothing" }
+            }
+            """);
+            File.WriteAllText(Path.Combine(assets, "interface.json"), """
+            {
+              "interface_version": 2,
+              "resource": [ { "name": "Official_CN", "path": ["resource/base"] } ],
+              "task": [
+                { "name": "Startup", "entry": "Startup.Entry" },
+                { "name": "Combat", "entry": "Combat.Entry" },
+                { "name": "Reward", "entry": "Reward.Entry" }
+              ]
+            }
+            """);
+            var commitment = previewSvc.Preview(draft).Commitment!;
+
+            var multiSession = new ScriptedMultiTaskMaaSession(entry => entry switch
+            {
+                "Startup.Entry" => new MaaNativeTaskResult(false, MaaStatus.Failed, "Startup failed"),
+                "Global.GoBackToHomePage" => new MaaNativeTaskResult(false, MaaStatus.Failed, "Recovery best-effort failed"),
+                "Combat.Entry" => new MaaNativeTaskResult(true, MaaStatus.Succeeded, "OK"),
+                "Reward.Entry" => new MaaNativeTaskResult(false, MaaStatus.Failed, "Reward failed"),
+                _ => new MaaNativeTaskResult(true, MaaStatus.Succeeded, "OK")
+            });
+
+            var adbRunner = new FakeAdbCommandRunner
+            {
+                OnText = (_, args) =>
+                {
+                    var cmd = string.Join(" ", args);
+                    if (cmd == "devices -l")
+                        return new AdbTextCommandResult(0, "List of devices attached\n127.0.0.1:16384 device model:MuMu_12\n", "", false);
+                    if (cmd.EndsWith("shell wm size", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "Physical size: 1280x720\n", "", false);
+                    return new AdbTextCommandResult(0, "", "", false);
+                }
+            };
+
+            var events = new List<EngineEvent>();
+            var sessionStore = new NativeSessionStore();
+            var lifecycle = new CapturingSessionLifecycle(sessionStore);
+            const string recoveryOverrideJson = "{\"Global.GoBackToHomePage\":{\"on_error\":[]},\"Global.RecoverToHomePage\":{\"on_error\":[]}}";
+            var backend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(
+                    AssetsDirectory: assets,
+                    AgentMode: "disabled",
+                    TaskFailureRecoveryEntry: "Global.GoBackToHomePage",
+                    TaskFailureRecoveryPipelineOverride: recoveryOverrideJson),
+                deviceProvider: new AdbDeviceProvider(env: new FakeAdbEnvironment(@"C:\mock\adb.exe"), runner: adbRunner),
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), multiSession),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                sessionLifecycle: lifecycle);
+
+            var res = await backend.ExecuteAsync(
+                new ExecutionContextInfo("run_multi_fail", commitment, ws.Root, evt => events.Add(evt)),
+                CancellationToken.None);
+
+            Assert.False(res.Succeeded);
+            Assert.False(res.Stopped);
+            Assert.Equal("MAA_TASK_FAILED", res.ReasonCode);
+            Assert.Equal("Completed 1/3 task(s); failed: Startup.Entry, Reward.Entry.", res.Message);
+            Assert.Equal(4, multiSession.ExecutedEntries.Count);
+            Assert.Equal("Startup.Entry", multiSession.ExecutedEntries[0]);
+            Assert.Equal("Global.GoBackToHomePage", multiSession.ExecutedEntries[1]);
+            Assert.Equal(recoveryOverrideJson, multiSession.ExecutedTaskCalls[1].OverrideJson);
+            Assert.Equal("Combat.Entry", multiSession.ExecutedEntries[2]);
+            Assert.Equal("Reward.Entry", multiSession.ExecutedEntries[3]);
+            Assert.Equal(2, lifecycle.TaskBoundaryCalls.Count);
+            Assert.True(events.Any(e => e.EventType == "maa.task_recovery" && e.ReasonCode == "TASK_RECOVERY"));
+            Assert.True(events.Any(e => e.EventType == "maa.task_completed" && e.TaskIndex == 1));
+
+            // Default MaaBackendOptions (TaskFailureRecoveryEntry == null) is game-agnostic and does NOT hardcode Global.GoBackToHomePage
+            var noRecoverySession = new ScriptedMultiTaskMaaSession(entry => entry switch
+            {
+                "Startup.Entry" => new MaaNativeTaskResult(false, MaaStatus.Failed, "Startup failed"),
+                "Combat.Entry" => new MaaNativeTaskResult(true, MaaStatus.Succeeded, "OK"),
+                "Reward.Entry" => new MaaNativeTaskResult(true, MaaStatus.Succeeded, "OK"),
+                _ => new MaaNativeTaskResult(true, MaaStatus.Succeeded, "OK")
+            });
+            var noRecLifecycle = new CapturingSessionLifecycle(sessionStore);
+            var noRecBackend = new MaaExecutionBackend(
+                options: new MaaBackendOptions(AssetsDirectory: assets, AgentMode: "disabled"),
+                deviceProvider: new AdbDeviceProvider(env: new FakeAdbEnvironment(@"C:\mock\adb.exe"), runner: adbRunner),
+                sessionFactory: new FakeMaaSessionFactory(new MaaRuntimeProbeResult(true, ws.Root, "MaaFramework.dll", null, [ws.Root]), noRecoverySession),
+                adbPathResolver: () => @"C:\mock\adb.exe",
+                sessionLifecycle: noRecLifecycle);
+            var resNoRec = await noRecBackend.ExecuteAsync(
+                new ExecutionContextInfo("run_multi_norec", commitment, ws.Root),
+                CancellationToken.None);
+            Assert.False(resNoRec.Succeeded);
+            Assert.Equal(3, noRecoverySession.ExecutedEntries.Count);
+            Assert.False(noRecoverySession.ExecutedEntries.Contains("Global.GoBackToHomePage"));
+            Assert.Equal(2, noRecLifecycle.TaskBoundaryCalls.Count);
+        });
+
+        runner.Add("Haa.Engine.Maa: MaaPipelineHandlerAnalyzer includes TaskFailureRecoveryEntry only when Tasks.Count > 1", () =>
+        {
+            using var ws = new TempWorkspace();
+            var bundle = Path.Combine(ws.Root, "bundle");
+            var pipeDir = Path.Combine(bundle, "pipeline");
+            Directory.CreateDirectory(pipeDir);
+            File.WriteAllText(Path.Combine(pipeDir, "recovery_cov.json"), """
+            {
+              "Task.One": { "action": "DoNothing" },
+              "Task.Two": { "action": "DoNothing" },
+              "Global.GoBackToHomePage": {
+                "action": { "type": "Custom", "param": { "custom_action": "GoBack" } },
+                "on_error": ["Startup.BadEscalation"]
+              },
+              "Startup.BadEscalation": {
+                "action": { "type": "Custom", "param": { "custom_action": "EscalatedAction" } }
+              }
+            }
+            """);
+
+            var reg = new MaaCustomHandlerRegistry();
+            reg.RegisterAction(new StubAction("GoBack"));
+
+            static CompiledTaskCommitment MakeTask(string entry) =>
+                new(entry, null, entry, new Dictionary<string, string>(), "{}");
+
+            // Single-task run: TaskFailureRecoveryEntry is NOT included
+            var singleCov = MaaPipelineHandlerAnalyzer.Analyze(
+                [bundle],
+                [MakeTask("Task.One")],
+                reg,
+                taskFailureRecoveryEntry: "Global.GoBackToHomePage",
+                taskFailureRecoveryPipelineOverride: "{\"Global.GoBackToHomePage\":{\"on_error\":[]}}");
+            Assert.True(singleCov.IsComplete);
+            Assert.False(singleCov.RequiredActions.Contains("GoBack"));
+
+            // Multi-task run: TaskFailureRecoveryEntry IS included, and its pipeline override disables on_error escalation
+            var multiCovOverride = MaaPipelineHandlerAnalyzer.Analyze(
+                [bundle],
+                [MakeTask("Task.One"), MakeTask("Task.Two")],
+                reg,
+                taskFailureRecoveryEntry: "Global.GoBackToHomePage",
+                taskFailureRecoveryPipelineOverride: "{\"Global.GoBackToHomePage\":{\"on_error\":[]}}");
+            Assert.True(multiCovOverride.IsComplete);
+            Assert.True(multiCovOverride.RequiredActions.Contains("GoBack"));
+            Assert.False(multiCovOverride.RequiredActions.Contains("EscalatedAction"));
+
+            // Multi-task run without GoBack registered -> reports GoBack missing
+            var emptyReg = new MaaCustomHandlerRegistry();
+            var multiCovMissing = MaaPipelineHandlerAnalyzer.Analyze(
+                [bundle],
+                [MakeTask("Task.One"), MakeTask("Task.Two")],
+                emptyReg,
+                taskFailureRecoveryEntry: "Global.GoBackToHomePage",
+                taskFailureRecoveryPipelineOverride: "{\"Global.GoBackToHomePage\":{\"on_error\":[]}}");
+            Assert.False(multiCovMissing.IsComplete);
+            Assert.True(multiCovMissing.MissingActions.Contains("GoBack"));
+        });
+
+        runner.AddAsync("Haa.Engine.Maa: AdbDeviceProvider retries once on empty/timeout and breaks on first online ADB path", async () =>
+        {
+            var env = new FakeAdbEnvironment(@"C:\adb1\adb.exe", @"C:\adb2\adb.exe");
+            var callsByExe = new List<(string Exe, string Cmd)>();
+            var pass = 0;
+            var runnerMock = new FakeAdbCommandRunner
+            {
+                OnText = (exe, args) =>
+                {
+                    var cmd = string.Join(" ", args);
+                    callsByExe.Add((exe, cmd));
+                    if (cmd == "devices -l")
+                    {
+                        if (exe.Contains("adb1", StringComparison.OrdinalIgnoreCase))
+                        {
+                            pass++;
+                            return pass == 1
+                                ? new AdbTextCommandResult(-1, "", "timeout", true)
+                                : new AdbTextCommandResult(0, "List of devices attached\n127.0.0.1:16384 device model:MuMu\n", "", false);
+                        }
+                        return new AdbTextCommandResult(0, "List of devices attached\n", "", false);
+                    }
+                    if (cmd.EndsWith("shell wm size", StringComparison.Ordinal))
+                        return new AdbTextCommandResult(0, "Physical size: 1280x720\n", "", false);
+                    return new AdbTextCommandResult(0, "", "", false);
+                }
+            };
+
+            var provider = new AdbDeviceProvider(env: env, runner: runnerMock);
+            var disc = await provider.DiscoverAsync();
+            Assert.Equal(1, disc.Devices.Count);
+            Assert.True(disc.Devices[0].Online);
+            Assert.Equal("127.0.0.1:16384", disc.Devices[0].DeviceId);
+            // Pass 1: adb1 (timeout) + adb2 (empty). Pass 2: adb1 (online) -> breaks before adb2!
+            Assert.Equal(2, callsByExe.Count(c => c.Exe.Contains("adb1", StringComparison.OrdinalIgnoreCase) && c.Cmd == "devices -l"));
+            Assert.Equal(1, callsByExe.Count(c => c.Exe.Contains("adb2", StringComparison.OrdinalIgnoreCase) && c.Cmd == "devices -l"));
+        });
+
+        runner.Add("Haa.Cli: ResolveRootDirectory and ResolveDefaultAssetsDirectory support game/interface.json", () =>
+        {
+            using var tmp = new TempWorkspace("haa_game_dir");
+            var gameAssets = Path.Combine(tmp.Root, "game");
+            Directory.CreateDirectory(gameAssets);
+            File.WriteAllText(Path.Combine(gameAssets, "interface.json"), """{"interface_version":2,"task":[]}""");
+
+            Assert.Equal(Path.GetFullPath(tmp.Root), global::Haa.Cli.Program.ResolveRootDirectory([], baseDirectoryOverride: tmp.Root, currentDirectoryOverride: Path.GetTempPath()));
+            Assert.Equal(Path.GetFullPath(gameAssets), EngineRuntime.ResolveDefaultAssetsDirectory(tmp.Root));
+            Assert.Equal(Path.GetFullPath(gameAssets), CliEngineClient.ResolveDefaultAssetsDirectory(tmp.Root));
+
+            // When assets/interface.json is also present, assets/ takes precedence over game/
+            var stdAssets = Path.Combine(tmp.Root, "assets");
+            Directory.CreateDirectory(stdAssets);
+            File.WriteAllText(Path.Combine(stdAssets, "interface.json"), """{"interface_version":2,"task":[]}""");
+            Assert.Equal(Path.GetFullPath(stdAssets), EngineRuntime.ResolveDefaultAssetsDirectory(tmp.Root));
+        });
+    }
+
+    private sealed class ScriptedMultiTaskMaaSession(Func<string, MaaNativeTaskResult> onTask) : IMaaNativeSession
+    {
+        public string FrameworkVersion => "v6.0.0-test";
+        public bool IsConnected { get; private set; }
+        public bool IsResourceLoaded { get; private set; }
+        public bool IsTaskerInited => true;
+        public bool IsAgentConnected => false;
+        public event Action<MaaNativeEvent>? TaskerEvent;
+        public List<string> ExecutedEntries { get; } = [];
+        public List<(string Entry, string OverrideJson)> ExecutedTaskCalls { get; } = [];
+        public void ConfigureGlobal(string logDir) { }
+        public int RegisterCustomHandlers(MaaCustomHandlerRegistry registry) => registry.Count;
+        public Task<bool> LoadResourcesAsync(IReadOnlyList<string> bundlePaths, CancellationToken ct)
+        {
+            IsResourceLoaded = true;
+            return Task.FromResult(true);
+        }
+        public Task<bool> ConnectControllerAsync(string adbPath, string deviceAddress, int displayShortSide, TimeSpan timeout, CancellationToken ct, string? agentBinaryPath = null)
+        {
+            IsConnected = true;
+            return Task.FromResult(true);
+        }
+        public Task<MaaCapturedFrameInfo?> CaptureScreenAsync(TimeSpan timeout, CancellationToken ct) => Task.FromResult<MaaCapturedFrameInfo?>(null);
+        public (int Width, int Height)? GetResolution() => (1280, 720);
+        public string? GetDeviceUuid() => "fake-uuid";
+        public string PrepareAgentClient(int timeoutMs, bool useTcp = true, string? preferredIdentifier = null) => "";
+        public Task<bool> ConnectAgentAsync(TimeSpan timeout, CancellationToken ct) => Task.FromResult(false);
+        public void DisconnectAgent() { }
+        public Task<MaaNativeTaskResult> RunTaskAsync(string entry, string pipelineOverrideJson, CancellationToken ct)
+        {
+            ExecutedEntries.Add(entry);
+            ExecutedTaskCalls.Add((entry, pipelineOverrideJson));
+            TaskerEvent?.Invoke(new MaaNativeEvent("Task.Starting", "{}"));
+            return Task.FromResult(onTask(entry));
+        }
+        public void PostStop() { }
+        public void Dispose() { }
     }
 
     private sealed class DelayedTimeoutRecordingAdbRunner(
@@ -3208,6 +3479,7 @@ os.replace(tmp, p)
         public BudgetV1Document? LastBudget { get; private set; }
         public string? LastBudgetFilePath { get; private set; }
         public string? LastSessionStateFilePath { get; private set; }
+        public List<string> TaskBoundaryCalls { get; } = [];
 
         public void BeginRun(string sessionKey, string? sessionStateFilePath)
         {
@@ -3221,6 +3493,12 @@ os.replace(tmp, p)
             LastBudget = budget;
             LastBudgetFilePath = budgetFilePath;
             inner.BeginRun(sessionKey, sessionStateFilePath, budget, budgetFilePath);
+        }
+
+        public void OnTaskBoundary(string sessionKey)
+        {
+            TaskBoundaryCalls.Add(sessionKey);
+            inner.OnTaskBoundary(sessionKey);
         }
 
         public void EndRun(string sessionKey) => inner.EndRun(sessionKey);

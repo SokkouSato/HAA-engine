@@ -192,6 +192,7 @@ public interface IMaaRunSessionLifecycle
     void BeginRun(string sessionKey, string? sessionStateFilePath);
     void BeginRun(string sessionKey, string? sessionStateFilePath, BudgetV1Document? budget, string? budgetFilePath = null)
         => BeginRun(sessionKey, sessionStateFilePath);
+    void OnTaskBoundary(string sessionKey) { }
     void EndRun(string sessionKey);
 }
 

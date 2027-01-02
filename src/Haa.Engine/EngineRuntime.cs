@@ -42,7 +42,7 @@ public sealed class EngineRuntime : IAsyncDisposable
         Directory.CreateDirectory(RootDirectory);
 
         AssetsDirectory = string.IsNullOrWhiteSpace(assetsDirectory)
-            ? Path.Combine(RootDirectory, "assets")
+            ? ResolveDefaultAssetsDirectory(RootDirectory)
             : Path.GetFullPath(assetsDirectory);
 
         InstallHash = PathHashing.ComputeInstallPathHash(RootDirectory);
@@ -98,6 +98,20 @@ public sealed class EngineRuntime : IAsyncDisposable
             RecentIntents: recent,
             LastEventSeq: Ledger.LastEventSeq,
             Inventory: invSummary);
+    }
+
+    public static string ResolveDefaultAssetsDirectory(string rootDirectory)
+    {
+        var fullRoot = Path.GetFullPath(rootDirectory);
+        var assetsDir = Path.Combine(fullRoot, "assets");
+        if (File.Exists(Path.Combine(assetsDir, "interface.json")))
+            return assetsDir;
+
+        var gameDir = Path.Combine(fullRoot, "game");
+        if (File.Exists(Path.Combine(gameDir, "interface.json")))
+            return gameDir;
+
+        return assetsDir;
     }
 
     public async ValueTask DisposeAsync()

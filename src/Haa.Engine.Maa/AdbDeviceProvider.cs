@@ -60,7 +60,7 @@ public sealed class AdbDeviceProvider : IDeviceProvider
         _options = options ?? new AdbDeviceProviderOptions();
         _runner = runner ?? new DefaultAdbCommandRunner();
         _env = env ?? new DefaultAdbEnvironment();
-        _commandTimeout = _options.CommandTimeout ?? TimeSpan.FromSeconds(3);
+        _commandTimeout = _options.CommandTimeout ?? TimeSpan.FromSeconds(8);
         _screencapTimeout = _options.ScreencapTimeout ?? TimeSpan.FromSeconds(10);
     }
 
@@ -80,6 +80,27 @@ public sealed class AdbDeviceProvider : IDeviceProvider
 
         var discovered = new Dictionary<string, DeviceInfo>(StringComparer.OrdinalIgnoreCase);
 
+        await DiscoverPassAsync(adbPaths, discovered, cancellationToken).ConfigureAwait(false);
+
+        if (!discovered.Values.Any(d => d.Online) && !cancellationToken.IsCancellationRequested)
+        {
+            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            await DiscoverPassAsync(adbPaths, discovered, cancellationToken).ConfigureAwait(false);
+        }
+
+        var ordered = discovered.Values
+            .OrderByDescending(d => d.Online)
+            .ThenBy(d => d.DeviceId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return new DeviceDiscoverResult(ordered, now);
+    }
+
+    private async Task DiscoverPassAsync(
+        IReadOnlyList<string> adbPaths,
+        Dictionary<string, DeviceInfo> discovered,
+        CancellationToken cancellationToken)
+    {
         foreach (var adbPath in adbPaths)
         {
             var res = await _runner.RunTextAsync(adbPath, ["devices", "-l"], _commandTimeout, cancellationToken)
@@ -87,10 +108,14 @@ public sealed class AdbDeviceProvider : IDeviceProvider
             if (res.TimedOut || res.ExitCode != 0 || string.IsNullOrWhiteSpace(res.StdOut))
                 continue;
 
+            var foundOnlineForPath = false;
             var parsed = ParseAdbDevicesOutput(res.StdOut);
             foreach (var entry in parsed)
             {
                 var online = string.Equals(entry.State, "device", StringComparison.OrdinalIgnoreCase);
+                if (online)
+                    foundOnlineForPath = true;
+
                 if (discovered.TryGetValue(entry.Serial, out var existing) && existing.Online && !online)
                     continue;
 
@@ -119,14 +144,10 @@ public sealed class AdbDeviceProvider : IDeviceProvider
                     Resolution: resolution,
                     CurrentScreenTag: null);
             }
+
+            if (foundOnlineForPath)
+                break;
         }
-
-        var ordered = discovered.Values
-            .OrderByDescending(d => d.Online)
-            .ThenBy(d => d.DeviceId, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        return new DeviceDiscoverResult(ordered, now);
     }
 
     public async Task<ScreenCaptureResult> CaptureScreenAsync(

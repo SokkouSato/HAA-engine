@@ -252,6 +252,7 @@ public static class Program
             ("Wave2A: WeeklyMission, QuestSelect, and TeamSelect in-loop and cross-retry timeout guard enforcement", Wave2ActionTests.TestWave2TimeoutGuardInLoopAndCrossRetryAsync),
             ("SupportRuleVm: negative/leading-dot numeric literals and RegexMatchTimeoutException fail-closed handling", TestSupportRuleVmFilterHardeningAsync),
             ("RuntimeHardening: NativeTimeoutGuard session isolation, MaaActionContext scope, and EndRun cleanup", TestTimeoutGuardSessionIsolationAndCleanupAsync),
+            ("RuntimeHardening: NativeSessionStore.OnTaskBoundary resets per-task state and timeout guards while preserving session totals", TestSessionStoreOnTaskBoundaryAsync),
             ("RuntimeHardening: NativeSessionStore in-memory BeginRun binds budget/state without disk I/O", TestInMemorySessionStoreLifecycleAsync),
             ("RuntimeHardening: TinyOcrBridge 64-bit crop bounds, InitializedMaxWidth, and SafeHandle disposal/finalization", TestTinyOcrBridgeSafetyAndSafeHandleAsync),
             ("RuntimeHardening: NativeAgentCatalog lazy TinyOcrBridge disposal via EngineRuntime and dry-run zero-instantiation", TestLazyTinyOcrDisposalAndDryRunDiagnosticsAsync),
@@ -1270,6 +1271,81 @@ public static class Program
         sessions.EndRun("intent-b");
         guard.ClearAll();
         Assert.Equal(0, guard.ActiveEntryCount);
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSessionStoreOnTaskBoundaryAsync()
+    {
+        using var tmp = new TempDir();
+        var now = new DateTimeOffset(2026, 2, 1, 0, 0, 0, TimeSpan.Zero);
+        var guard = new NativeTimeoutGuard(clock: () => now);
+        var store = new NativeSessionStore();
+        store.AttachTimeoutGuard(guard);
+
+        var sessionPath = Path.Combine(tmp.Root, "boundary.session.json");
+        store.BeginRun("run-boundary-1", sessionPath);
+        store.BeginRun("run-other", sessionStateFilePath: null);
+
+        store.Update("run-boundary-1", s =>
+        {
+            s.IsFirstRun = false;
+            s.CurrentLang = "jp";
+            s.ShowSupport = true;
+            s.CombatSet = true;
+            s.AutoCombatMode = true;
+            s.CompletedRuns = 3;
+            s.StageApCost = 25;
+            s.ConsumedAp = 75;
+            s.RemainingAp = 45;
+            s.ApUpperLimit = 120;
+            s.LastLootSummary = "金币 +1000";
+            s.LastLootRunIndex = 3;
+            s.ChallengeGoalMode = "consume_ap";
+            s.ChallengeGoalValue = 100;
+            s.LeaderPos = [100, 200];
+            s.DrinkTimes["Half"] = 2;
+            s.SessionCompletedRuns = 3;
+            s.SessionConsumedAp = 75;
+            s.SessionDrinkTimes["Half"] = 2;
+        });
+
+        Assert.False(guard.CheckTimeout("run-boundary-1", "Combat.Node"));
+        Assert.False(guard.CheckTimeout("run-other", "Combat.Node"));
+        now = now.AddSeconds(305);
+        Assert.True(guard.CheckTimeout("run-boundary-1", "Combat.Node"));
+        Assert.True(guard.CheckTimeout("run-other", "Combat.Node"));
+
+        store.OnTaskBoundary("run-boundary-1");
+
+        var after = store.GetSnapshot("run-boundary-1");
+        Assert.False(after.CombatSet);
+        Assert.False(after.AutoCombatMode);
+        Assert.Equal(0, after.CompletedRuns);
+        Assert.Equal(0, after.StageApCost);
+        Assert.Equal(0, after.ConsumedAp);
+        Assert.Equal((int?)null, after.RemainingAp);
+        Assert.Equal(0, after.ApUpperLimit);
+        Assert.Equal("", after.LastLootSummary);
+        Assert.Equal(0, after.LastLootRunIndex);
+        Assert.Equal("", after.ChallengeGoalMode);
+        Assert.Equal(0, after.ChallengeGoalValue);
+        Assert.Equal(0, after.LeaderPos.Count);
+        Assert.Equal(0, after.DrinkTimes["Half"]);
+
+        // Session-wide totals and session metadata remain intact
+        Assert.Equal(3, after.SessionCompletedRuns);
+        Assert.Equal(75, after.SessionConsumedAp);
+        Assert.Equal(2, after.SessionDrinkTimes["Half"]);
+        Assert.Equal("jp", after.CurrentLang);
+        Assert.False(after.IsFirstRun);
+        Assert.True(after.ShowSupport);
+
+        // Timeout guard for run-boundary-1 was cleared, while run-other remains intact
+        Assert.False(guard.CheckTimeout("run-boundary-1", "Combat.Node"));
+        Assert.True(guard.CheckTimeout("run-other", "Combat.Node"));
+
+        store.EndRun("run-other");
+        store.EndRun("run-boundary-1");
         return Task.CompletedTask;
     }
 

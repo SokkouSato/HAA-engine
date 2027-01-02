@@ -374,6 +374,48 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
         }
     }
 
+    public void OnTaskBoundary(string sessionKey)
+    {
+        if (SingleSessionMode)
+        {
+            lock (_singleSessionLock)
+                _singleSession.ResetBattleState();
+            foreach (var guard in _attachedTimeoutGuards.Keys)
+            {
+                try { guard.ClearSession(string.IsNullOrWhiteSpace(sessionKey) ? null : sessionKey.Trim()); } catch { }
+            }
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(sessionKey))
+            return;
+
+        var key = sessionKey.Trim();
+        var sessionLock = GetSessionLock(key);
+        lock (sessionLock)
+        {
+            if (_sessions.TryGetValue(key, out var state))
+            {
+                if (_sessionFilePaths.TryGetValue(key, out var path))
+                {
+                    using var crossProcessLock = AcquireCrossProcessLock(path);
+                    LoadFromFileUnsafe(path, state);
+                    state.ResetBattleState();
+                    PersistAtomicUnsafe(path, state);
+                }
+                else
+                {
+                    state.ResetBattleState();
+                }
+            }
+        }
+
+        foreach (var guard in _attachedTimeoutGuards.Keys)
+        {
+            try { guard.ClearSession(key); } catch { }
+        }
+    }
+
     public void EndRun(string sessionKey)
     {
         if (string.IsNullOrWhiteSpace(sessionKey))

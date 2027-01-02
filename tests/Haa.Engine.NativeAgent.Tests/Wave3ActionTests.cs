@@ -10,21 +10,38 @@ namespace Haa.Engine.NativeAgent.Tests;
 
 internal static class Wave3ActionTests
 {
-    public static MaaBgrFrame CreateBrightMenuFrame()
+    public static MaaBgrFrame CreateBrightMenuFrame(int width = 1280, int height = 720, bool includeDarkGlyphs = true)
     {
-        var data = new byte[1280 * 720 * 3];
+        var data = new byte[width * height * 3];
+        var boxW = Math.Min(160, width);
+        var boxH = Math.Min(66, height);
         // Fill top-left MENU toolbar region [0..160, 0..66] with bright BGR=(210, 210, 210)
-        for (var y = 0; y < 66; y++)
+        for (var y = 0; y < boxH; y++)
         {
-            for (var x = 0; x < 160; x++)
+            for (var x = 0; x < boxW; x++)
             {
-                var idx = (y * 1280 + x) * 3;
+                var idx = (y * width + x) * 3;
                 data[idx] = 210;
                 data[idx + 1] = 210;
                 data[idx + 2] = 210;
             }
         }
-        return new MaaBgrFrame(data, 1280, 720, 3);
+        if (includeDarkGlyphs && width >= 100 && height >= 44)
+        {
+            // Paint crisp dark "MENU" glyph strokes inside (20, 12, 80, 32) -> 256 dark pixels (~10% of box)
+            // so mean ~191 >= 115, p90 = 210 >= 175, and dark-glyph contrast = 190 >= 40.
+            for (var y = 22; y < 26; y++)
+            {
+                for (var x = 28; x < 92; x++)
+                {
+                    var idx = (y * width + x) * 3;
+                    data[idx] = 20;
+                    data[idx + 1] = 20;
+                    data[idx + 2] = 20;
+                }
+            }
+        }
+        return new MaaBgrFrame(data, width, height, 3);
     }
 
     public static MaaBgrFrame CreateDimMenuFrame()
@@ -403,6 +420,15 @@ internal static class Wave3ActionTests
         Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(tmp.Root, "../escape.json"));
         Assert.Equal((JsonObject?)null, AutoCombatAction.FindCombatConfig(tmp.Root, @"C:\Windows\win.ini"));
         Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, "quest_script.json"));
+        // P0-3: extensionless lookup resolves data/auto_combat/<name>.json (direct & subdirectory)
+        File.WriteAllText(Path.Combine(acDir, "my_team.json"), """{"combat":{"auto_skill":true}}""");
+        var subAcDir = Path.Combine(acDir, "nested");
+        Directory.CreateDirectory(subAcDir);
+        File.WriteAllText(Path.Combine(subAcDir, "sub_team.json"), """{"combat":{"auto_skill":false}}""");
+        Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, "my_team.json"));
+        Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, "my_team"));
+        Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, "sub_team"));
+        Assert.NotNull(AutoCombatAction.FindCombatConfig(tmp.Root, "nested/sub_team"));
 
         // 4. TinyOCR settlement loot extraction & clean summary log (zero middle dots, zero emojis)
         var settleFrame = CreateSettlementFrameWithLootPixels();
@@ -428,7 +454,7 @@ internal static class Wave3ActionTests
         var deps = ((IMaaCustomHandlerDependencyProvider)action).Dependencies;
         Assert.True(deps.EffectiveRunTaskTargets.Contains("Global.AutoCombat.Enable"));
 
-        // Defeat retreat MUST NEVER click revive prompt
+        // P0-1a: Unconfirmed defeat retreat (only revive button exists) MUST NOT click revive AND MUST NOT invoke Global.GoBackToHomePage
         sessions.Update("ac-1", s =>
         {
             s.CombatSet = true;
@@ -450,6 +476,51 @@ internal static class Wave3ActionTests
         Assert.False(action.Run(defeatCtx, new MaaActionParam(1, "Global.AutoCombat", "AutoCombat", "", 0, default)));
         Assert.Equal(0, defeatCtx.ClickedBoxes.Count);
         Assert.Equal(0, sessions.GetSnapshot("ac-1").CompletedRuns);
+        Assert.False(defeatCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"),
+            "Unconfirmed defeat retreat must NOT invoke Global.GoBackToHomePage (risks Startup escalation clicking OK on revive modal).");
+
+        // P0-1b: Retreat button clicked without subsequent transition confirmation -> returns false and skips Global.GoBackToHomePage
+        var stuckRetreatCtx = new ScriptedWave2ActionContext { SessionKey = "ac-1" };
+        stuckRetreatCtx.Frames.Add(dimFrame);
+        stuckRetreatCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 0, true, null,
+            [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.95)], []));
+        stuckRetreatCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 120, true, null,
+            [new MaaOcrItem("全队已被打倒", new MaaRect(400, 180, 260, 40), 0.97)], []));
+        stuckRetreatCtx.ScriptedRecognitions.Add(new ScriptedRecognitionEntry("UtilsOCR", 160, true, null,
+            [new MaaOcrItem("撤退", new MaaRect(300, 460, 120, 44), 0.97)], [], Sticky: true));
+        Assert.False(action.Run(stuckRetreatCtx, new MaaActionParam(1, "Global.AutoCombat", "AutoCombat", "", 0, default)));
+        Assert.True(stuckRetreatCtx.ClickedBoxes.Count >= 1);
+        Assert.False(stuckRetreatCtx.ExecutedTasks.Contains("Global.GoBackToHomePage"),
+            "Clicking retreat without confirming exit transition must NOT invoke Global.GoBackToHomePage.");
+
+        // P0-1c: Confirmed defeat retreat (clicks 撤退 then confirms TopBack 返回 without revive prompt) invokes Global.GoBackToHomePage WITH on_error=[] override
+        var confirmedRetreatCtx = new ScriptedWave2ActionContext { SessionKey = "ac-1" };
+        confirmedRetreatCtx.Frames.Add(dimFrame);
+        var retreatClicked = false;
+        confirmedRetreatCtx.OnRunAction = act =>
+        {
+            if (act == "UtilsClick")
+                retreatClicked = true;
+        };
+        confirmedRetreatCtx.OnRunRecognition = (entry, _, ov) =>
+        {
+            if (entry != "UtilsOCR")
+                return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+            if (!retreatClicked && ov.Contains("[120,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(400, 180, 260, 40), "{}", [new MaaOcrItem("全队已被打倒", new MaaRect(400, 180, 260, 40), 0.97)], []);
+            if (!retreatClicked && ov.Contains("[160,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(300, 460, 120, 44), "{}", [new MaaOcrItem("撤退", new MaaRect(300, 460, 120, 44), 0.97)], []);
+            if (retreatClicked && ov.Contains("[4,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 20, 80, 40), "{}", [new MaaOcrItem("返回", new MaaRect(20, 20, 80, 40), 0.98)], []);
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.False(action.Run(confirmedRetreatCtx, new MaaActionParam(1, "Global.AutoCombat", "AutoCombat", "", 0, default)));
+        Assert.Equal(1, confirmedRetreatCtx.ClickedBoxes.Count);
+        Assert.Equal(1, confirmedRetreatCtx.ExecutedTaskCalls.Count);
+        Assert.Equal("Global.GoBackToHomePage", confirmedRetreatCtx.ExecutedTaskCalls[0].Entry);
+        var goBackOverride = JsonNode.Parse(confirmedRetreatCtx.ExecutedTaskCalls[0].OverrideJson)!.AsObject();
+        Assert.Equal(0, goBackOverride["Global.GoBackToHomePage"]!["on_error"]!.AsArray().Count);
+        Assert.Equal(0, goBackOverride["Global.RecoverToHomePage"]!["on_error"]!.AsArray().Count);
 
         // Pre-entry budget max_runs guard blocks battle entry immediately
         var cappedBudget = new BudgetV1Document("budget.v1", "ac-cap", "dig", false, 50, 1, 0, 0, 0, true, false, now);
@@ -546,6 +617,14 @@ internal static class Wave3ActionTests
         var optSwitchBox = new MaaRect(180, 340, 50, 36);
         var optBackBox = new MaaRect(1080, 95, 90, 40);
         var optCompleted = false;
+        optCtx.OnRunAction = act =>
+        {
+            if (act == "UtilsSwipe")
+            {
+                optCtx.Frames.Clear();
+                optCtx.Frames.Add(dimFrame);
+            }
+        };
         optCtx.OnRunRecognition = (entry, frame, ov) =>
         {
             var switchClicks = optCtx.ClickedBoxes.Count(b => b == optSwitchBox);
@@ -596,7 +675,246 @@ internal static class Wave3ActionTests
         Assert.True(optAction.Run(optCtx, new MaaActionParam(5, "Global.AutoCombat.OptRetry", "AutoCombat", "options_retry_unit.json", 0, default)));
         Assert.Equal(2, optCtx.ClickedBoxes.Count(b => b == optSwitchBox));
         Assert.True(optCtx.Sleeps.Sum() >= 1500 && optCtx.Sleeps.Sum() < 10000, $"Expected retry after ~1.5s cooldown well before 10s deadline, elapsed={optCtx.Sleeps.Sum()}ms.");
+        Assert.True(sessions.GetSnapshot("ac-opt").CombatSet, "Expected CombatSet=true when settings opened and options were configured.");
 
+        // 9. Fast MENU brightness/patch polling: skips MENU OCR on bright unchanged frames, triggers OCR immediately on dim or changed patch
+        sessions.BeginRun("ac-fast", Path.Combine(tmp.Root, "ac_fast.session.json"));
+        sessions.Update("ac-fast", s => { s.CombatSet = true; s.AutoCombatMode = true; s.StageApCost = 25; s.Counter = 1; });
+        var fastCtx = new ScriptedWave2ActionContext { SessionKey = "ac-fast" };
+        var fastTicks = 0;
+        var fastMenuOcrCalls = 0;
+        var fastTouchOcrCalls = 0;
+        var fastAction = new AutoCombatAction(tmp.Root, sessions, stateStore, tinyOcr: null, guard, () => now, msg => logs.Add(msg));
+        // Build a bright frame with different luma inside MENU box to verify pixel-patch change detection too
+        var changedBrightFrame = new MaaBgrFrame(new byte[1280 * 720 * 3], 1280, 720, 3);
+        for (var y = 0; y < 66; y++)
+        {
+            for (var x = 0; x < 160; x++)
+            {
+                var idx = (y * 1280 + x) * 3;
+                changedBrightFrame.Data[idx] = 255;
+                changedBrightFrame.Data[idx + 1] = 255;
+                changedBrightFrame.Data[idx + 2] = 255;
+            }
+        }
+        // Pre-fill 24 bright unchanged frames, then 1 dim frame -> total 25 ticks
+        for (var f = 0; f < 24; f++)
+            fastCtx.Frames.Add(brightFrame);
+        fastCtx.Frames.Add(dimFrame);
+        fastCtx.OnRunRecognition = (entry, frame, ov) =>
+        {
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                fastMenuOcrCalls++;
+                fastTicks++;
+                if (ReferenceEquals(frame, dimFrame))
+                    return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[424,", StringComparison.Ordinal))
+            {
+                fastTouchOcrCalls++;
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(500, 645, 220, 40), "{}", [new MaaOcrItem("TOUCH SCREEN", new MaaRect(500, 645, 220, 40), 0.98)], []);
+            }
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.True(fastAction.Run(fastCtx, new MaaActionParam(6, "Global.AutoCombat.FastPoll", "AutoCombat", "", 0, default)));
+        // 24 bright frames = tick 0 (OCR) + 20 fast hits (0 OCR) + tick 21 (OCR refresh) + 2 fast hits (0 OCR), then dim frame (OCR) = 3 MENU OCR calls total!
+        Assert.Equal(3, fastMenuOcrCalls, $"Expected 3 MENU OCR calls across 24 bright frames + 1 dim frame, got {fastMenuOcrCalls}.");
+        Assert.Equal(1, fastTouchOcrCalls);
+
+        // Also verify pixel-patch change on a bright non-MENU frame (luma diff > 28) triggers OCR immediately without waiting 20 hits
+        sessions.BeginRun("ac-patch", Path.Combine(tmp.Root, "ac_patch.session.json"));
+        sessions.Update("ac-patch", s => { s.CombatSet = true; s.AutoCombatMode = true; s.StageApCost = 25; s.Counter = 1; });
+        var patchCtx = new ScriptedWave2ActionContext { SessionKey = "ac-patch" };
+        patchCtx.Frames.Add(brightFrame);
+        patchCtx.Frames.Add(brightFrame);
+        patchCtx.Frames.Add(changedBrightFrame);
+        var patchMenuOcrCalls = 0;
+        patchCtx.OnRunRecognition = (entry, frame, ov) =>
+        {
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                patchMenuOcrCalls++;
+                if (ReferenceEquals(frame, changedBrightFrame))
+                    return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[424,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(500, 645, 220, 40), "{}", [new MaaOcrItem("TOUCH SCREEN", new MaaRect(500, 645, 220, 40), 0.98)], []);
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.True(fastAction.Run(patchCtx, new MaaActionParam(7, "Global.AutoCombat.PatchDiff", "AutoCombat", "", 0, default)));
+        Assert.Equal(2, patchMenuOcrCalls, $"Expected 2 MENU OCR calls (frame 0 + changed bright frame 2), got {patchMenuOcrCalls}.");
+
+        // P2-5a: Uniform bright frame (no dark glyph contrast) MUST NOT match cached MENU patch -> falls back to OCR
+        var uniformBrightFrame = CreateBrightMenuFrame(includeDarkGlyphs: false);
+        sessions.BeginRun("ac-uniform", Path.Combine(tmp.Root, "ac_uniform.session.json"));
+        sessions.Update("ac-uniform", s => { s.CombatSet = true; s.AutoCombatMode = true; s.StageApCost = 25; s.Counter = 1; });
+        var uniformCtx = new ScriptedWave2ActionContext { SessionKey = "ac-uniform" };
+        uniformCtx.Frames.Add(brightFrame);
+        uniformCtx.Frames.Add(brightFrame);
+        uniformCtx.Frames.Add(uniformBrightFrame);
+        var uniformMenuOcrCalls = 0;
+        uniformCtx.OnRunRecognition = (entry, frame, ov) =>
+        {
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                uniformMenuOcrCalls++;
+                if (ReferenceEquals(frame, uniformBrightFrame))
+                    return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[424,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(500, 645, 220, 40), "{}", [new MaaOcrItem("TOUCH SCREEN", new MaaRect(500, 645, 220, 40), 0.98)], []);
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.True(fastAction.Run(uniformCtx, new MaaActionParam(71, "Global.AutoCombat.UniformBright", "AutoCombat", "", 0, default)));
+        Assert.Equal(2, uniformMenuOcrCalls, $"Expected uniform bright frame to bypass fast-path and trigger OCR, got {uniformMenuOcrCalls} calls.");
+
+        // P2-5b: Resolution change invalidates cached MENU patch and falls back to OCR
+        var smallBrightFrame = CreateBrightMenuFrame(width: 640, height: 360);
+        sessions.BeginRun("ac-res", Path.Combine(tmp.Root, "ac_res.session.json"));
+        sessions.Update("ac-res", s => { s.CombatSet = true; s.AutoCombatMode = true; s.StageApCost = 25; s.Counter = 1; });
+        var resCtx = new ScriptedWave2ActionContext { SessionKey = "ac-res" };
+        resCtx.Frames.Add(brightFrame);
+        resCtx.Frames.Add(smallBrightFrame);
+        var resMenuOcrCalls = 0;
+        resCtx.OnRunRecognition = (entry, frame, ov) =>
+        {
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                resMenuOcrCalls++;
+                if (ReferenceEquals(frame, smallBrightFrame))
+                    return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[424,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(500, 645, 220, 40), "{}", [new MaaOcrItem("TOUCH SCREEN", new MaaRect(500, 645, 220, 40), 0.98)], []);
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.True(fastAction.Run(resCtx, new MaaActionParam(72, "Global.AutoCombat.ResChange", "AutoCombat", "", 0, default)));
+        Assert.Equal(2, resMenuOcrCalls, $"Expected resolution change to invalidate MENU cache and trigger OCR, got {resMenuOcrCalls} calls.");
+
+        // 10. EnableOptions continues battle cleanly when MENU stays visible and settings never opens after >= 4 clicks,
+        //     respecting 1.5s click cooldown and NOT permanently setting CombatSet=true.
+        sessions.BeginRun("ac-noopt", Path.Combine(tmp.Root, "ac_noopt.session.json"));
+        sessions.Update("ac-noopt", s => { s.CombatSet = false; s.AutoCombatMode = true; s.StageApCost = 25; s.Counter = 1; });
+        var noOptLogs = new List<string>();
+        var noOptCtx = new ScriptedWave2ActionContext { SessionKey = "ac-noopt" };
+        noOptCtx.Frames.Add(brightFrame);
+        var noOptAction = new AutoCombatAction(
+            tmp.Root,
+            sessions,
+            stateStore,
+            tinyOcr: null,
+            timeoutGuard: null,
+            clock: () => now.AddMilliseconds(noOptCtx.Sleeps.Sum()),
+            log: msg => noOptLogs.Add(msg),
+            optionsDeadlineSec: 45.0);
+        var battleStarted = false;
+        var sleepsAtBattleStart = int.MaxValue;
+        noOptCtx.OnRunRecognition = (entry, frame, ov) =>
+        {
+            // MENU clicks >= 4 without settings opening -> transitions to battle completion after entering main loop
+            var menuClicks = noOptCtx.ClickedBoxes.Count(b => b == new MaaRect(20, 12, 80, 32));
+            if (menuClicks >= 4 && !battleStarted)
+            {
+                battleStarted = true;
+                sleepsAtBattleStart = noOptCtx.Sleeps.Count;
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                if (battleStarted && noOptCtx.Sleeps.Count >= sleepsAtBattleStart + 2)
+                    return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+            }
+            if (entry == "UtilsOCR" && ov.Contains("[424,", StringComparison.Ordinal) && battleStarted)
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(500, 645, 220, 40), "{}", [new MaaOcrItem("TOUCH SCREEN", new MaaRect(500, 645, 220, 40), 0.98)], []);
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.True(noOptAction.Run(noOptCtx, new MaaActionParam(8, "Global.AutoCombat.NoOpt", "AutoCombat", "", 0, default)));
+        Assert.Equal(4, noOptCtx.ClickedBoxes.Count(b => b == new MaaRect(20, 12, 80, 32)));
+        Assert.True(noOptCtx.Sleeps.Sum() >= 4500, $"Expected 1.5s cooldown between 4 MENU clicks (>= 4500ms), got {noOptCtx.Sleeps.Sum()}ms.");
+        Assert.False(sessions.GetSnapshot("ac-noopt").CombatSet,
+            "Grace exit when MENU never opened must NOT permanently set CombatSet=true.");
+        Assert.True(noOptLogs.Any(l => l.Contains("MENU did not open; continuing battle with current in-game options.", StringComparison.Ordinal)),
+            "Expected non-fatal continuation log when MENU does not open.");
+
+        // 10b. P1-2: EnableOptions grace exit checks DetectComplete so defeat on grace exit is NEVER swallowed
+        sessions.BeginRun("ac-noopt-defeat", Path.Combine(tmp.Root, "ac_noopt_defeat.session.json"));
+        sessions.Update("ac-noopt-defeat", s => { s.CombatSet = false; s.AutoCombatMode = true; });
+        var noOptDefeatCtx = new ScriptedWave2ActionContext { SessionKey = "ac-noopt-defeat" };
+        noOptDefeatCtx.Frames.Add(brightFrame);
+        var noOptDefeatAction = new AutoCombatAction(
+            tmp.Root,
+            sessions,
+            stateStore,
+            tinyOcr: null,
+            timeoutGuard: null,
+            clock: () => now.AddMilliseconds(noOptDefeatCtx.Sleeps.Sum()),
+            log: msg => noOptLogs.Add(msg),
+            optionsDeadlineSec: 45.0);
+        noOptDefeatCtx.OnRunRecognition = (entry, _, ov) =>
+        {
+            var menuClicks = noOptDefeatCtx.ClickedBoxes.Count(b => b == new MaaRect(20, 12, 80, 32));
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                if (menuClicks >= 4)
+                {
+                    noOptDefeatCtx.Frames.Clear();
+                    noOptDefeatCtx.Frames.Add(dimFrame);
+                    return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+                }
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+            }
+            if (menuClicks >= 4 && entry == "UtilsOCR" && ov.Contains("[120,", StringComparison.Ordinal))
+                return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(400, 180, 260, 40), "{}", [new MaaOcrItem("全队已被打倒", new MaaRect(400, 180, 260, 40), 0.97)], []);
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.False(noOptDefeatAction.Run(noOptDefeatCtx, new MaaActionParam(81, "Global.AutoCombat.NoOptDefeat", "AutoCombat", "", 0, default)),
+            "Grace exit must fail when DetectComplete detects defeat.");
+        Assert.False(sessions.GetSnapshot("ac-noopt-defeat").CombatSet);
+
+        // 10c. P1-2: EnableOptions deadline exit ONLY returns true when MENU is still confirmed visible (not on defeat/empty/settings screen)
+        sessions.BeginRun("ac-deadline-fail", Path.Combine(tmp.Root, "ac_deadline_fail.session.json"));
+        sessions.Update("ac-deadline-fail", s => { s.CombatSet = false; s.AutoCombatMode = true; });
+        var dlFailCtx = new ScriptedWave2ActionContext { SessionKey = "ac-deadline-fail" };
+        dlFailCtx.Frames.Add(brightFrame);
+        var dlAction = new AutoCombatAction(
+            tmp.Root,
+            sessions,
+            stateStore,
+            tinyOcr: null,
+            timeoutGuard: null,
+            clock: () => now.AddMilliseconds(dlFailCtx.Sleeps.Sum()),
+            log: msg => logs.Add(msg),
+            optionsDeadlineSec: 1.0);
+        var sawFirstMenu = false;
+        dlFailCtx.OnRunRecognition = (entry, _, ov) =>
+        {
+            if (entry == "UtilsOCR" && ov.Contains("[0,", StringComparison.Ordinal))
+            {
+                if (!sawFirstMenu)
+                {
+                    sawFirstMenu = true;
+                    return new MaaRecognitionDetail(1, entry, "OCR", true, new MaaRect(20, 12, 80, 32), "{}", [new MaaOcrItem("MENU", new MaaRect(20, 12, 80, 32), 0.99)], []);
+                }
+                // MENU disappears before deadline -> deadline exit must return false!
+                return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+            }
+            return new MaaRecognitionDetail(1, entry, "OCR", false, null, "{}", [], []);
+        };
+        Assert.False(dlAction.Run(dlFailCtx, new MaaActionParam(82, "Global.AutoCombat.DeadlineNoMenu", "AutoCombat", "", 0, default)),
+            "Deadline exit must return false when MENU is no longer confirmed visible.");
+
+        sessions.EndRun("ac-deadline-fail");
+        sessions.EndRun("ac-noopt-defeat");
+        sessions.EndRun("ac-res");
+        sessions.EndRun("ac-uniform");
+        sessions.EndRun("ac-noopt");
+        sessions.EndRun("ac-patch");
+        sessions.EndRun("ac-fast");
         sessions.EndRun("ac-opt");
         sessions.EndRun("ac-clk");
         sessions.EndRun("ac-cap");

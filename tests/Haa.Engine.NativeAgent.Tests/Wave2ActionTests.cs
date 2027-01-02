@@ -38,8 +38,10 @@ internal sealed class ScriptedWave2ActionContext : IMaaActionContext
     public List<(int X, int Y)> ClickedPoints { get; } = [];
     public List<string> ExecutedActions { get; } = [];
     public List<string> ExecutedTasks { get; } = [];
+    public List<(string Entry, string OverrideJson)> ExecutedTaskCalls { get; } = [];
     public List<int> Sleeps { get; } = [];
     public Func<string, MaaBgrFrame, string, MaaRecognitionDetail?>? OnRunRecognition { get; set; }
+    public Action<string>? OnRunAction { get; set; }
 
     public static MaaBgrFrame CreateFrame(string preset)
     {
@@ -75,6 +77,7 @@ internal sealed class ScriptedWave2ActionContext : IMaaActionContext
     public bool RunTask(string entry, string pipelineOverrideJson = "{}")
     {
         ExecutedTasks.Add(entry);
+        ExecutedTaskCalls.Add((entry, pipelineOverrideJson));
         return TaskResults.TryGetValue(entry, out var result) ? result : true;
     }
 
@@ -109,6 +112,7 @@ internal sealed class ScriptedWave2ActionContext : IMaaActionContext
         ExecutedActions.Add(entry);
         if (string.Equals(entry, "UtilsClick", StringComparison.Ordinal))
             ClickedBoxes.Add(box);
+        OnRunAction?.Invoke(entry);
         return ActionResults.TryGetValue(entry, out var result) ? result : true;
     }
 

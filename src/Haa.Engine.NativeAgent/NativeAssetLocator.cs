@@ -76,6 +76,7 @@ public sealed class NativeAssetLocator
         if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
         {
             Add(Path.Combine(WorkspaceRoot, "assets", "model", "ocr_tiny"));
+            Add(Path.Combine(WorkspaceRoot, "game", "model", "ocr_tiny"));
             Add(Path.Combine(WorkspaceRoot, "src", "native", "ocr_text", "build"));
             Add(Path.Combine(WorkspaceRoot, "src", "native", "ocr_tiny", "build"));
             Add(Path.Combine(WorkspaceRoot, "native", "ocr_text"));
@@ -85,6 +86,7 @@ public sealed class NativeAssetLocator
         if (baseDir is not null)
         {
             Add(Path.Combine(baseDir, "assets", "model", "ocr_tiny"));
+            Add(Path.Combine(baseDir, "game", "model", "ocr_tiny"));
             Add(Path.Combine(baseDir, "model", "ocr_tiny"));
             Add(baseDir);
         }
@@ -175,6 +177,7 @@ public sealed class NativeAssetLocator
         if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
         {
             AddPair(Path.Combine(WorkspaceRoot, "assets", "index"));
+            AddPair(Path.Combine(WorkspaceRoot, "game", "index"));
             AddPair(Path.Combine(WorkspaceRoot, "resource", "index"));
             AddPair(Path.Combine(WorkspaceRoot, "index"));
         }
@@ -183,6 +186,7 @@ public sealed class NativeAssetLocator
         if (baseDir is not null)
         {
             AddPair(Path.Combine(baseDir, "assets", "index"));
+            AddPair(Path.Combine(baseDir, "game", "index"));
             AddPair(Path.Combine(baseDir, "resource", "index"));
             AddPair(Path.Combine(baseDir, "index"));
             AddPair(baseDir);
@@ -219,6 +223,7 @@ public sealed class NativeAssetLocator
         if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
         {
             AddCandidate(Path.Combine(WorkspaceRoot, "assets", "index"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "game", "index"));
             AddCandidate(Path.Combine(WorkspaceRoot, "resource", "index"));
             AddCandidate(Path.Combine(WorkspaceRoot, "index"));
         }
@@ -227,6 +232,7 @@ public sealed class NativeAssetLocator
         if (baseDir is not null)
         {
             AddCandidate(Path.Combine(baseDir, "assets", "index"));
+            AddCandidate(Path.Combine(baseDir, "game", "index"));
             AddCandidate(Path.Combine(baseDir, "resource", "index"));
             AddCandidate(Path.Combine(baseDir, "index"));
         }
@@ -271,16 +277,20 @@ public sealed class NativeAssetLocator
         {
             AddCandidate(Path.Combine(WorkspaceRoot, "resource", "base", "image"));
             AddCandidate(Path.Combine(WorkspaceRoot, "assets", "resource", "base", "image"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "game", "resource", "base", "image"));
             AddCandidate(Path.Combine(WorkspaceRoot, "resource", "image"));
             AddCandidate(Path.Combine(WorkspaceRoot, "assets", "resource", "image"));
+            AddCandidate(Path.Combine(WorkspaceRoot, "game", "resource", "image"));
         }
 
         var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
         if (baseDir is not null)
         {
             AddCandidate(Path.Combine(baseDir, "assets", "resource", "base", "image"));
+            AddCandidate(Path.Combine(baseDir, "game", "resource", "base", "image"));
             AddCandidate(Path.Combine(baseDir, "resource", "base", "image"));
             AddCandidate(Path.Combine(baseDir, "assets", "resource", "image"));
+            AddCandidate(Path.Combine(baseDir, "game", "resource", "image"));
             AddCandidate(Path.Combine(baseDir, "resource", "image"));
         }
 
@@ -329,12 +339,16 @@ public sealed class NativeAssetLocator
             AddRoot(Path.Combine(AssetsDirectory, "data", "auto_combat"));
 
         if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+        {
             AddRoot(Path.Combine(WorkspaceRoot, "assets", "data", "auto_combat"));
+            AddRoot(Path.Combine(WorkspaceRoot, "game", "data", "auto_combat"));
+        }
 
         var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
         if (baseDir is not null)
         {
             AddRoot(Path.Combine(baseDir, "assets", "data", "auto_combat"));
+            AddRoot(Path.Combine(baseDir, "game", "data", "auto_combat"));
             AddRoot(Path.Combine(baseDir, "data", "auto_combat"));
         }
 
@@ -359,6 +373,17 @@ public sealed class NativeAssetLocator
             var assetsLayout = Path.Combine(AssetsDirectory, "data", LayoutConfigFileName);
             if (File.Exists(assetsLayout))
                 return Path.GetFullPath(assetsLayout);
+        }
+
+        if (!string.IsNullOrWhiteSpace(WorkspaceRoot))
+        {
+            var wsAssetsLayout = Path.Combine(WorkspaceRoot, "assets", "data", LayoutConfigFileName);
+            if (File.Exists(wsAssetsLayout))
+                return Path.GetFullPath(wsAssetsLayout);
+
+            var wsGameLayout = Path.Combine(WorkspaceRoot, "game", "data", LayoutConfigFileName);
+            if (File.Exists(wsGameLayout))
+                return Path.GetFullPath(wsGameLayout);
         }
 
         return null;

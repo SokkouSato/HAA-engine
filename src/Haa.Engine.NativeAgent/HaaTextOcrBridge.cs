@@ -102,7 +102,7 @@ internal unsafe struct NativeHaaResult
 /// <summary>
 /// Direct NativeAOT-safe P/Invoke bridge to haa_text.dll + multi.bin (HAA32-multi).
 /// Provides single-pass 5-head OCR (UI, General, Japanese, Digits, Wide) with 258 built-in
-/// 4-language UI lexicon entries, AVX2/FMA/F16C SIMD CPU execution, and opt-in CUDA support.
+/// 4-language UI lexicon entries, default CUDA execution, and automatic AVX2/FMA/F16C SIMD CPU fallback.
 /// </summary>
 public sealed class HaaTextOcrBridge : IHaaTextOcrEngine
 {
@@ -177,8 +177,12 @@ public sealed class HaaTextOcrBridge : IHaaTextOcrEngine
             var wantCuda = preferCuda ?? IsCudaEnvEnabled();
             var infoBuf = new byte[512];
             var readerHandle = TryOpenReader(AssetPaths.WeightsPath, wantCuda, infoBuf, out var openMessage);
+            string? cudaFallbackReason = null;
             if (readerHandle == nint.Zero && wantCuda)
             {
+                cudaFallbackReason = string.IsNullOrWhiteSpace(openMessage)
+                    ? "CUDA initialization returned null handle"
+                    : openMessage;
                 Array.Clear(infoBuf);
                 readerHandle = TryOpenReader(AssetPaths.WeightsPath, useCuda: false, infoBuf, out openMessage);
             }
@@ -189,9 +193,12 @@ public sealed class HaaTextOcrBridge : IHaaTextOcrEngine
                 ClearFunctionPointers();
                 IsAvailable = false;
                 DeviceInfo = "open-failed";
-                StatusDetail = string.IsNullOrWhiteSpace(openMessage)
+                var reasonDetail = cudaFallbackReason is not null
+                    ? $"cuda='{cudaFallbackReason}', cpu='{openMessage}'"
+                    : openMessage;
+                StatusDetail = string.IsNullOrWhiteSpace(reasonDetail)
                     ? $"haa_text_open failed for '{AssetPaths.WeightsPath}'."
-                    : $"haa_text_open failed: {openMessage}";
+                    : $"haa_text_open failed: {reasonDetail}";
                 return;
             }
 
@@ -203,7 +210,10 @@ public sealed class HaaTextOcrBridge : IHaaTextOcrEngine
 
             DeviceInfo = string.IsNullOrWhiteSpace(openMessage) ? "CPU AVX2/FMA" : openMessage;
             IsAvailable = true;
-            StatusDetail = $"Loaded {AssetPaths.DllPath} (variant={TinyOcrBridge.VariantHaa32Multi}, model={Path.GetFileName(AssetPaths.WeightsPath)}, device={DeviceInfo}).";
+            var fallbackNote = cudaFallbackReason is not null
+                ? $", cuda_fallback={cudaFallbackReason}"
+                : "";
+            StatusDetail = $"Loaded {AssetPaths.DllPath} (variant={TinyOcrBridge.VariantHaa32Multi}, model={Path.GetFileName(AssetPaths.WeightsPath)}, device={DeviceInfo}{fallbackNote}).";
         }
         catch (Exception ex)
         {
@@ -219,10 +229,9 @@ public sealed class HaaTextOcrBridge : IHaaTextOcrEngine
     {
         var raw = Environment.GetEnvironmentVariable(CudaEnvVar);
         if (string.IsNullOrWhiteSpace(raw))
-            return false;
-        var trimmed = raw.Trim();
-        return string.Equals(trimmed, "1", StringComparison.Ordinal) ||
-               string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase);
+            return true;
+        var trimmed = raw.Trim().ToLowerInvariant();
+        return trimmed is not ("0" or "false" or "off" or "no" or "cpu");
     }
 
     public static HaaTextLanguage MapLanguage(string? code)
