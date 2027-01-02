@@ -15,19 +15,44 @@ public sealed record StrictCompileResult(
     IReadOnlyList<CompileIssue> Warnings);
 
 /// <summary>
+/// Composable task-draft projection hook allowing upper domain layers (such as Housamo)
+/// to enforce game-specific required inputs, virtual keys, and pipeline budget overrides
+/// without leaking game concepts into the generic execution kernel.
+/// </summary>
+public interface ITaskDraftProjectionHook
+{
+    bool IsRequiredInputField(CatalogDocument document, string optionName, string fieldName) => false;
+
+    void OnCompileTask(
+        CatalogDocument document,
+        CatalogTaskSpec task,
+        TaskCapabilitySpec capability,
+        TaskDraft draft,
+        IReadOnlyDictionary<string, OptionValue> rootValues,
+        HashSet<string> consumedRootKeys,
+        JsonObject pipelineOverride,
+        SortedDictionary<string, string> resolvedSelections,
+        List<CompileIssue> errors,
+        List<CompileIssue> warnings)
+    {
+    }
+
+    void OnApplyTaskBudget(
+        CatalogDocument document,
+        TaskDraft taskDraft,
+        RunBudget effectiveBudget,
+        JsonObject pipelineOverride)
+    {
+    }
+}
+
+/// <summary>
 /// Strict zero-drift compiler for task options against CatalogDocument.
 /// Rejects unknown tasks, unknown option keys, unknown option case values,
 /// invalid input fields, and unconsumed/misplaced keys.
 /// </summary>
 public static class StrictOptionCompiler
 {
-    public const string CombatFormationEnabledOptionKey = "haa_formation_enabled";
-    public const string CombatFormationPresetOptionKey = "haa_formation_preset";
-    public const string CombatSupportEnabledOptionKey = "haa_support_enabled";
-    public const string CombatSupportPresetOptionKey = "haa_support_preset";
-    public const string CombatScriptEnabledOptionKey = "haa_combat_script_enabled";
-    public const string CombatScriptOptionKey = "haa_combat_script";
-
     private static readonly JsonSerializerOptions CanonicalJsonOptions = new()
     {
         WriteIndented = false,
@@ -37,7 +62,10 @@ public static class StrictOptionCompiler
     public static string ToCanonicalJson(JsonNode node)
         => SortJsonNode(node).ToJsonString(CanonicalJsonOptions);
 
-    public static StrictCompileResult CompileTask(CatalogDocument document, TaskDraft draft)
+    public static StrictCompileResult CompileTask(
+        CatalogDocument document,
+        TaskDraft draft,
+        ITaskDraftProjectionHook? projectionHook = null)
     {
         var merged = new JsonObject();
         var errors = new List<CompileIssue>();
@@ -108,11 +136,21 @@ public static class StrictOptionCompiler
                 errors,
                 warnings,
                 visited,
-                replacedHidden);
+                replacedHidden,
+                projectionHook);
         }
 
-        // Handle capability-declared virtual options only when declared by task_capabilities.json.
-        CompileCapabilityOptions(task, capability, rootValues, consumedRootKeys, merged, resolved, errors);
+        projectionHook?.OnCompileTask(
+            document,
+            task,
+            capability,
+            draft,
+            rootValues,
+            consumedRootKeys,
+            merged,
+            resolved,
+            errors,
+            warnings);
 
         // Verify ZERO unconsumed or unknown top-level keys remain!
         // This explicitly catches misplaced keys such as top-level `challenge_goal_value=50`.
@@ -189,90 +227,6 @@ public static class StrictOptionCompiler
         return false;
     }
 
-    private static void CompileCapabilityOptions(
-        CatalogTaskSpec task,
-        TaskCapabilitySpec capability,
-        IReadOnlyDictionary<string, OptionValue> rootValues,
-        HashSet<string> consumedRootKeys,
-        JsonObject merged,
-        SortedDictionary<string, string> resolved,
-        List<CompileIssue> errors)
-    {
-        if (capability.SupportsFormation && !string.IsNullOrWhiteSpace(capability.FormationTargetNode))
-        {
-            var hasEnabled = rootValues.TryGetValue(CombatFormationEnabledOptionKey, out var enabledOpt);
-            var hasPreset = rootValues.TryGetValue(CombatFormationPresetOptionKey, out var presetOpt);
-            if (hasEnabled) consumedRootKeys.Add(CombatFormationEnabledOptionKey);
-            if (hasPreset) consumedRootKeys.Add(CombatFormationPresetOptionKey);
-
-            var enabled = ParseStrictOptionalBool(task.Entry, CombatFormationEnabledOptionKey, enabledOpt, defaultValue: true, errors);
-            if (enabled && hasPreset && !string.IsNullOrWhiteSpace(presetOpt?.Value))
-            {
-                var val = presetOpt.Value.Trim();
-                DeepMerge(merged, BuildCustomActionParamOverride(capability.FormationTargetNode, val));
-                resolved[CombatFormationPresetOptionKey] = val;
-            }
-        }
-
-        if (capability.SupportsFormation && !string.IsNullOrWhiteSpace(capability.SupportTargetNode))
-        {
-            var hasEnabled = rootValues.TryGetValue(CombatSupportEnabledOptionKey, out var enabledOpt);
-            var hasPreset = rootValues.TryGetValue(CombatSupportPresetOptionKey, out var presetOpt);
-            if (hasEnabled) consumedRootKeys.Add(CombatSupportEnabledOptionKey);
-            if (hasPreset) consumedRootKeys.Add(CombatSupportPresetOptionKey);
-
-            var enabled = ParseStrictOptionalBool(task.Entry, CombatSupportEnabledOptionKey, enabledOpt, defaultValue: true, errors);
-            if (enabled && hasPreset && !string.IsNullOrWhiteSpace(presetOpt?.Value))
-            {
-                var val = presetOpt.Value.Trim();
-                DeepMerge(merged, BuildCustomActionParamOverride(capability.SupportTargetNode, val));
-                resolved[CombatSupportPresetOptionKey] = val;
-            }
-        }
-
-        if (capability.SupportsCombatScript && !string.IsNullOrWhiteSpace(capability.CombatScriptTargetNode))
-        {
-            var hasEnabled = rootValues.TryGetValue(CombatScriptEnabledOptionKey, out var enabledOpt);
-            var hasScript = rootValues.TryGetValue(CombatScriptOptionKey, out var scriptOpt);
-            if (hasEnabled) consumedRootKeys.Add(CombatScriptEnabledOptionKey);
-            if (hasScript) consumedRootKeys.Add(CombatScriptOptionKey);
-
-            var enabled = ParseStrictOptionalBool(task.Entry, CombatScriptEnabledOptionKey, enabledOpt, defaultValue: true, errors);
-            if (enabled && hasScript && !string.IsNullOrWhiteSpace(scriptOpt?.Value))
-            {
-                var val = scriptOpt.Value.Trim();
-                var paramVal = string.Equals(val, "__official__", StringComparison.Ordinal) ? "" : val;
-                DeepMerge(merged, BuildCustomActionParamOverride(capability.CombatScriptTargetNode, paramVal));
-                resolved[CombatScriptOptionKey] = val;
-            }
-        }
-    }
-
-    private static bool ParseStrictOptionalBool(
-        string taskEntry,
-        string key,
-        OptionValue? opt,
-        bool defaultValue,
-        List<CompileIssue> errors)
-    {
-        if (opt is null || string.IsNullOrWhiteSpace(opt.Value))
-            return defaultValue;
-        var raw = opt.Value.Trim();
-        if (string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        errors.Add(new CompileIssue(
-            Code: "INVALID_OPTION_VALUE",
-            Severity: CompileIssueSeverity.Error,
-            TaskEntry: taskEntry,
-            OptionName: key,
-            FieldName: null,
-            Message: $"Option '{key}' expects boolean string 'true' or 'false', got '{raw}'."));
-        return defaultValue;
-    }
-
     private static void CompileOption(
         CatalogDocument document,
         CatalogTaskSpec task,
@@ -285,7 +239,8 @@ public static class StrictOptionCompiler
         List<CompileIssue> errors,
         List<CompileIssue> warnings,
         HashSet<string> visited,
-        HashSet<string> replacedHidden)
+        HashSet<string> replacedHidden,
+        ITaskDraftProjectionHook? projectionHook)
     {
         if (replacedHidden.Contains(optName) || !visited.Add(optName))
             return;
@@ -394,7 +349,8 @@ public static class StrictOptionCompiler
                             errors,
                             warnings,
                             visited,
-                            replacedHidden);
+                            replacedHidden,
+                            projectionHook);
                     }
                     break;
                 }
@@ -464,7 +420,8 @@ public static class StrictOptionCompiler
                                 errors,
                                 warnings,
                                 visited,
-                                replacedHidden);
+                                replacedHidden,
+                                projectionHook);
                         }
                     }
                     break;
@@ -524,7 +481,8 @@ public static class StrictOptionCompiler
                             }
                         }
 
-                        if (string.IsNullOrWhiteSpace(raw) && IsRequiredInputField(optName, field.Name))
+                        if (string.IsNullOrWhiteSpace(raw) &&
+                            (projectionHook?.IsRequiredInputField(document, optName, field.Name) ?? false))
                         {
                             errors.Add(new CompileIssue(
                                 Code: "MISSING_REQUIRED_INPUT",
@@ -611,14 +569,6 @@ public static class StrictOptionCompiler
         return null;
     }
 
-    private static bool IsRequiredInputField(string optName, string fieldName) => (optName, fieldName) switch
-    {
-        ("custom_stage_dungeon", "自定义关卡") => true,
-        ("custom_stage_AP", "关卡名称关键词") => true,
-        ("custom_stage_Activity", "兑换物种类") => true,
-        _ => false
-    };
-
     private static bool IsInputValueValid(CatalogInputField field, string? value)
     {
         var raw = value ?? "";
@@ -671,7 +621,7 @@ public static class StrictOptionCompiler
         => (s.Length == 1 && s[0] is >= '1' and <= '9') ||
            (s.Length == 2 && s[0] == '1' && s[1] is >= '0' and <= '5');
 
-    private static JsonObject BuildCustomActionParamOverride(string targetNode, string paramVal) => new()
+    public static JsonObject BuildCustomActionParamOverride(string targetNode, JsonNode? paramVal) => new()
     {
         [targetNode] = new JsonObject
         {

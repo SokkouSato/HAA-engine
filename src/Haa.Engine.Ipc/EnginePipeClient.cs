@@ -33,16 +33,19 @@ public sealed class EnginePipeClient
 
     public string PipeName => _pipeName;
 
+    public Task<PingResult> PingAsync(CancellationToken cancellationToken = default)
+        => CallAsync<object?, PingResult>(
+            "host.ping",
+            null,
+            null,
+            EngineIpcJsonContext.Default.PingResult,
+            cancellationToken);
+
     public async Task<bool> TryPingAsync(CancellationToken cancellationToken = default)
     {
         try
         {
-            var res = await CallAsync<object?, PingResult>(
-                "host.ping",
-                null,
-                null,
-                EngineIpcJsonContext.Default.PingResult,
-                cancellationToken).ConfigureAwait(false);
+            var res = await PingAsync(cancellationToken).ConfigureAwait(false);
             return res.Ok;
         }
         catch

@@ -15,7 +15,7 @@ public sealed class DiagnosticsService
     private readonly string _pipeName;
     private readonly CatalogLoader _catalogLoader;
     private readonly AppStateReader _stateReader;
-    private readonly InventoryStore _inventoryStore;
+    private readonly Func<InventoryStore> _inventoryStoreProvider;
     private readonly ExecutionLedger _ledger;
     private readonly IDeviceProvider _deviceProvider;
     private readonly Func<CancellationToken, Task<IReadOnlyList<DiagnosticCheck>>>? _backendProbeAsync;
@@ -29,6 +29,27 @@ public sealed class DiagnosticsService
         ExecutionLedger ledger,
         IDeviceProvider deviceProvider,
         Func<CancellationToken, Task<IReadOnlyList<DiagnosticCheck>>>? backendProbeAsync = null)
+        : this(
+            rootDirectory,
+            assetsDirectory,
+            catalogLoader,
+            stateReader,
+            () => inventoryStore,
+            ledger,
+            deviceProvider,
+            backendProbeAsync)
+    {
+    }
+
+    public DiagnosticsService(
+        string rootDirectory,
+        string assetsDirectory,
+        CatalogLoader catalogLoader,
+        AppStateReader stateReader,
+        Func<InventoryStore> inventoryStoreProvider,
+        ExecutionLedger ledger,
+        IDeviceProvider deviceProvider,
+        Func<CancellationToken, Task<IReadOnlyList<DiagnosticCheck>>>? backendProbeAsync = null)
     {
         _rootDirectory = Path.GetFullPath(rootDirectory);
         _assetsDirectory = Path.GetFullPath(assetsDirectory);
@@ -36,7 +57,7 @@ public sealed class DiagnosticsService
         _pipeName = PathHashing.BuildEnginePipeName(_rootDirectory);
         _catalogLoader = catalogLoader;
         _stateReader = stateReader;
-        _inventoryStore = inventoryStore;
+        _inventoryStoreProvider = inventoryStoreProvider;
         _ledger = ledger;
         _deviceProvider = deviceProvider;
         _backendProbeAsync = backendProbeAsync;
@@ -165,7 +186,7 @@ public sealed class DiagnosticsService
         }
 
         // 3. Inventory summary
-        var inventory = _inventoryStore.GetSummary();
+        var inventory = _inventoryStoreProvider().GetSummary();
         var latestCapture = inventory.PlayerSpaces
             .Where(s => s.LastCapturedAtUtc.HasValue)
             .Select(s => s.LastCapturedAtUtc!.Value)

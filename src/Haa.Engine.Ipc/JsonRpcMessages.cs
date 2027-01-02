@@ -27,7 +27,11 @@ public sealed record PingResult(
     bool Ok,
     string PipeName,
     string InstallHash,
-    DateTimeOffset ServerTimeUtc);
+    DateTimeOffset ServerTimeUtc,
+    string? BackendMode = null,
+    bool? HasRunnerLease = null,
+    string? RootDirectory = null,
+    string? AssetsDirectory = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

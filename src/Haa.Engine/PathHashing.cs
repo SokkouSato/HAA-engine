@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -48,67 +49,124 @@ public static class AtomicFileWriter
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
-    public static void WriteAllTextAtomic(string targetPath, string content)
+    public static void WriteAllTextAtomic(
+        string targetPath,
+        string content,
+        bool createBackup = true,
+        int maxAttempts = 6,
+        TimeSpan? initialRetryDelay = null,
+        TimeSpan? maxRetryDelay = null)
     {
+        if (maxAttempts < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxAttempts));
+
         var fullTarget = Path.GetFullPath(targetPath);
         var directory = Path.GetDirectoryName(fullTarget)
             ?? throw new InvalidOperationException($"Cannot determine directory for '{targetPath}'.");
         Directory.CreateDirectory(directory);
 
         var fileName = Path.GetFileName(fullTarget);
-        var tmpPath = Path.Combine(directory, $".{fileName}.{Guid.NewGuid():N}.tmp");
-        var bakPath = Path.Combine(directory, $"{fileName}.bak");
+        var bakPath = createBackup ? Path.Combine(directory, $"{fileName}.bak") : null;
+        var bytes = Utf8NoBom.GetBytes(content);
+        var delayMs = (initialRetryDelay ?? TimeSpan.FromMilliseconds(15)).TotalMilliseconds;
+        var maxDelayMs = (maxRetryDelay ?? TimeSpan.FromMilliseconds(100)).TotalMilliseconds;
+        if (maxDelayMs < delayMs)
+            maxDelayMs = delayMs;
 
-        try
+        for (var attempt = 1; ; attempt++)
         {
-            var bytes = Utf8NoBom.GetBytes(content);
-            using (var fs = new FileStream(
-                tmpPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 4096,
-                FileOptions.WriteThrough))
+            var tmpPath = Path.Combine(directory, $".{fileName}.{Guid.NewGuid():N}.tmp");
+            try
             {
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(flushToDisk: true);
-            }
-
-            const int maxReplaceAttempts = 5;
-            for (var attempt = 1; ; attempt++)
-            {
-                try
+                using (var fs = new FileStream(
+                    tmpPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 4096,
+                    FileOptions.WriteThrough))
                 {
-                    if (File.Exists(fullTarget))
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                if (File.Exists(fullTarget))
+                {
+                    try
                     {
                         File.Replace(tmpPath, fullTarget, bakPath, ignoreMetadataErrors: true);
                     }
-                    else
+                    catch (PlatformNotSupportedException)
                     {
                         File.Move(tmpPath, fullTarget, overwrite: true);
                     }
-                    break;
+                    catch (FileNotFoundException) when (File.Exists(tmpPath) && !File.Exists(fullTarget))
+                    {
+                        File.Move(tmpPath, fullTarget, overwrite: true);
+                    }
                 }
-                catch (Exception ex) when (
-                    attempt < maxReplaceAttempts &&
-                    (ex is IOException or UnauthorizedAccessException))
+                else
                 {
-                    Thread.Sleep(15 * attempt);
+                    File.Move(tmpPath, fullTarget, overwrite: true);
+                }
+                return;
+            }
+            catch (Exception ex) when (
+                attempt < maxAttempts &&
+                ((ex is IOException && ex is not DirectoryNotFoundException && ex is not FileNotFoundException) ||
+                 ex is UnauthorizedAccessException))
+            {
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tmpPath))
+                        File.Delete(tmpPath);
+                }
+                catch
+                {
+                    // Best-effort cleanup of temp file.
                 }
             }
         }
-        catch
+    }
+
+    public static void DeleteWithRetry(
+        string path,
+        int maxAttempts = 6,
+        TimeSpan? initialRetryDelay = null,
+        TimeSpan? maxRetryDelay = null,
+        Action<string>? onError = null)
+    {
+        if (maxAttempts < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxAttempts));
+
+        var delayMs = (initialRetryDelay ?? TimeSpan.FromMilliseconds(10)).TotalMilliseconds;
+        var maxDelayMs = (maxRetryDelay ?? TimeSpan.FromMilliseconds(100)).TotalMilliseconds;
+        if (maxDelayMs < delayMs)
+            maxDelayMs = delayMs;
+
+        for (var attempt = 1; ; attempt++)
         {
             try
             {
-                if (File.Exists(tmpPath))
-                    File.Delete(tmpPath);
+                if (File.Exists(path))
+                    File.Delete(path);
+                return;
             }
-            catch
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < maxAttempts)
             {
-                // Best-effort cleanup of temp file.
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
             }
-            throw;
+            catch (Exception ex)
+            {
+                onError?.Invoke(ex.Message);
+                return;
+            }
         }
     }
 }
@@ -119,7 +177,12 @@ public sealed class WorkspaceFileLock : IDisposable
 
     private WorkspaceFileLock(FileStream stream) => _stream = stream;
 
-    public static WorkspaceFileLock Acquire(string lockPath, TimeSpan? timeout = null)
+    public static WorkspaceFileLock Acquire(
+        string lockPath,
+        TimeSpan? timeout = null,
+        TimeSpan? initialRetryDelay = null,
+        TimeSpan? maxRetryDelay = null,
+        Action<string>? onTimeoutLog = null)
     {
         var fullPath = Path.GetFullPath(lockPath);
         var dir = Path.GetDirectoryName(fullPath);
@@ -127,19 +190,50 @@ public sealed class WorkspaceFileLock : IDisposable
             Directory.CreateDirectory(dir);
 
         var limit = timeout ?? TimeSpan.FromSeconds(5);
-        var deadline = Environment.TickCount64 + Math.Max(1, (long)limit.TotalMilliseconds);
+        if (limit < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Lock timeout must be non-negative.");
 
+        var sw = Stopwatch.StartNew();
+        var useJitter = initialRetryDelay is null;
+        var delayMs = (initialRetryDelay ?? TimeSpan.FromMilliseconds(10)).TotalMilliseconds;
+        var maxDelayMs = (maxRetryDelay ?? TimeSpan.FromMilliseconds(100)).TotalMilliseconds;
+        if (maxDelayMs < delayMs)
+            maxDelayMs = delayMs;
+
+        Exception? lastError = null;
         while (true)
         {
             try
             {
+                // Keep lock file on disk across releases to avoid POSIX unlink-inode lock races.
                 var fs = new FileStream(fullPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 return new WorkspaceFileLock(fs);
             }
-            catch (IOException) when (Environment.TickCount64 < deadline)
+            catch (IOException ex)
             {
-                Thread.Sleep(Random.Shared.Next(5, 26));
+                lastError = ex;
             }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+
+            var remaining = limit - sw.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                var msg = $"Timed out after {limit.TotalMilliseconds:F0}ms acquiring cross-process lock '{fullPath}'.";
+                onTimeoutLog?.Invoke(msg);
+                throw new IOException(msg, lastError);
+            }
+
+            var sleepMs = useJitter
+                ? Math.Min(Random.Shared.Next(5, 26), Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds)))
+                : Math.Min(delayMs, remaining.TotalMilliseconds);
+            if (sleepMs > 0)
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(sleepMs)));
+
+            if (!useJitter)
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
         }
     }
 
@@ -149,6 +243,114 @@ public sealed class WorkspaceFileLock : IDisposable
 public static class AtomicFileReader
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    public static string? ReadTextWithRetry(
+        string filePath,
+        int maxAttempts = 6,
+        TimeSpan? initialRetryDelay = null,
+        TimeSpan? maxRetryDelay = null,
+        bool throwIfEmpty = false)
+    {
+        if (maxAttempts < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxAttempts));
+        if (!File.Exists(filePath))
+            return null;
+
+        var delayMs = (initialRetryDelay ?? TimeSpan.FromMilliseconds(10)).TotalMilliseconds;
+        var maxDelayMs = (maxRetryDelay ?? TimeSpan.FromMilliseconds(100)).TotalMilliseconds;
+        if (maxDelayMs < delayMs)
+            maxDelayMs = delayMs;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                string raw;
+                using (var fs = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                {
+                    raw = sr.ReadToEnd();
+                }
+
+                if (throwIfEmpty && string.IsNullOrWhiteSpace(raw))
+                {
+                    throw new InvalidDataException($"Existing file '{filePath}' is empty; refusing to overwrite.");
+                }
+
+                return raw;
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception ex) when (
+                attempt < maxAttempts &&
+                ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+            }
+        }
+    }
+
+    public static T ReadWithRetry<T>(
+        string filePath,
+        Func<string, T> parseAndValidate,
+        int maxAttempts = 6,
+        TimeSpan? initialRetryDelay = null,
+        TimeSpan? maxRetryDelay = null,
+        bool throwIfEmpty = true)
+    {
+        ArgumentNullException.ThrowIfNull(parseAndValidate);
+        if (maxAttempts < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxAttempts));
+
+        var delayMs = (initialRetryDelay ?? TimeSpan.FromMilliseconds(10)).TotalMilliseconds;
+        var maxDelayMs = (maxRetryDelay ?? TimeSpan.FromMilliseconds(100)).TotalMilliseconds;
+        if (maxDelayMs < delayMs)
+            maxDelayMs = delayMs;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                string raw;
+                using (var fs = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                {
+                    raw = sr.ReadToEnd();
+                }
+
+                if (throwIfEmpty && string.IsNullOrWhiteSpace(raw))
+                {
+                    throw new InvalidDataException($"Existing file '{filePath}' is empty; refusing to overwrite.");
+                }
+
+                return parseAndValidate(raw);
+            }
+            catch (Exception ex) when (
+                attempt < maxAttempts &&
+                ex is not FileNotFoundException &&
+                ex is not DirectoryNotFoundException &&
+                ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
+                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
+            }
+        }
+    }
 
     public static T? ReadJsonWithBackupFallback<T>(string primaryPath, JsonTypeInfo<T> typeInfo)
     {

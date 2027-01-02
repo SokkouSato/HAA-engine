@@ -1679,11 +1679,15 @@ public sealed class MaaExecutionBackend : IExecutionBackend, IDisposable
                     return new BackendExecutionResult(false, true, "STOPPED_GRACEFULLY", "Execution stopped gracefully before next task.");
                 }
 
-                var overrideWithBudget = MaaBudgetPayloadBuilder.EnsurePipelineBudgetOverride(task.PipelineOverrideJson, commitment.Budget);
+                // Single compilation truth: RunPreviewService (plus optional domain projection)
+                // already compiled task.PipelineOverrideJson; adapter consumes it directly.
+                var pipelineOverride = string.IsNullOrWhiteSpace(task.PipelineOverrideJson)
+                    ? "{}"
+                    : task.PipelineOverrideJson;
                 Emit("maa.task_started", "running", "TASK_STARTED", $"Starting task '{task.Entry}' ({task.Name}).");
 
                 using var runLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(gracefulCancellationToken, handle.ForceStopCts.Token);
-                var runTask = session.RunTaskAsync(task.Entry, overrideWithBudget, runLinkedCts.Token);
+                var runTask = session.RunTaskAsync(task.Entry, pipelineOverride, runLinkedCts.Token);
                 var winner = await Task.WhenAny(runTask, handle.ForceStopSignal.Task).ConfigureAwait(false);
                 if (winner == handle.ForceStopSignal.Task || Volatile.Read(ref handle.ForceStopFlag) != 0)
                 {

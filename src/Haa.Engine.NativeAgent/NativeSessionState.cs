@@ -33,6 +33,11 @@ public sealed class NativeSessionState
     public List<int> LeaderPos { get; set; } = [];
     public Dictionary<string, int> DrinkTimes { get; set; } = CreateDefaultDrinkTimes();
 
+    // Session-wide budget accumulators preserved across per-task ResetBattleState() calls.
+    public int SessionCompletedRuns { get; set; }
+    public int SessionConsumedAp { get; set; }
+    public Dictionary<string, int> SessionDrinkTimes { get; set; } = CreateDefaultDrinkTimes();
+
     public static Dictionary<string, int> CreateDefaultDrinkTimes() => new(StringComparer.Ordinal)
     {
         ["All"] = 0,
@@ -62,6 +67,9 @@ public sealed class NativeSessionState
     public void ResetAll()
     {
         ResetBattleState();
+        SessionCompletedRuns = 0;
+        SessionConsumedAp = 0;
+        SessionDrinkTimes = CreateDefaultDrinkTimes();
         SelectSupportFast = false;
         CurrentLang = "";
         CurrentQuestName = "";
@@ -88,7 +96,10 @@ public sealed class NativeSessionState
         ChallengeGoalMode = ChallengeGoalMode,
         ChallengeGoalValue = ChallengeGoalValue,
         LeaderPos = [.. LeaderPos],
-        DrinkTimes = new Dictionary<string, int>(DrinkTimes, StringComparer.Ordinal)
+        DrinkTimes = new Dictionary<string, int>(DrinkTimes, StringComparer.Ordinal),
+        SessionCompletedRuns = SessionCompletedRuns,
+        SessionConsumedAp = SessionConsumedAp,
+        SessionDrinkTimes = new Dictionary<string, int>(SessionDrinkTimes, StringComparer.Ordinal)
     };
 
     public JsonObject ToJsonObject()
@@ -100,6 +111,10 @@ public sealed class NativeSessionState
         var drinkObj = new JsonObject();
         foreach (var (k, v) in DrinkTimes)
             drinkObj[k] = v;
+
+        var sessionDrinkObj = new JsonObject();
+        foreach (var (k, v) in SessionDrinkTimes)
+            sessionDrinkObj[k] = v;
 
         return new JsonObject
         {
@@ -121,7 +136,10 @@ public sealed class NativeSessionState
             ["challenge_goal_mode"] = ChallengeGoalMode,
             ["challenge_goal_value"] = ChallengeGoalValue,
             ["leader_pos"] = leaderArr,
-            ["drink_times"] = drinkObj
+            ["drink_times"] = drinkObj,
+            ["session_completed_runs"] = SessionCompletedRuns,
+            ["session_consumed_ap"] = SessionConsumedAp,
+            ["session_drink_times"] = sessionDrinkObj
         };
     }
 
@@ -175,6 +193,21 @@ public sealed class NativeSessionState
                     drinks[dk] = cnt;
             }
             DrinkTimes = drinks;
+        }
+
+        if (TryGetInt(obj["session_completed_runs"], out var sessionCompletedRuns))
+            SessionCompletedRuns = sessionCompletedRuns;
+        if (TryGetInt(obj["session_consumed_ap"], out var sessionConsumedAp))
+            SessionConsumedAp = sessionConsumedAp;
+        if (obj["session_drink_times"] is JsonObject sessionDrinkObj)
+        {
+            var sDrinks = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (dk, dv) in sessionDrinkObj)
+            {
+                if (TryGetInt(dv, out var cnt))
+                    sDrinks[dk] = cnt;
+            }
+            SessionDrinkTimes = sDrinks;
         }
     }
 
@@ -585,52 +618,15 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
         return false;
     }
 
-    private FileStream AcquireCrossProcessLock(string sessionFilePath)
+    private WorkspaceFileLock AcquireCrossProcessLock(string sessionFilePath)
     {
         var lockFilePath = GetLockFilePath(sessionFilePath);
-        var dir = Path.GetDirectoryName(lockFilePath);
-        if (!string.IsNullOrWhiteSpace(dir))
-            Directory.CreateDirectory(dir);
-
-        var sw = Stopwatch.StartNew();
-        var delayMs = _initialRetryDelay.TotalMilliseconds;
-        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
-        Exception? lastError = null;
-
-        while (true)
-        {
-            try
-            {
-                // Keep lock file on disk across releases to avoid POSIX unlink-inode lock races.
-                return new FileStream(
-                    lockFilePath,
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None);
-            }
-            catch (IOException ex)
-            {
-                lastError = ex;
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                lastError = ex;
-            }
-
-            var remaining = _lockTimeout - sw.Elapsed;
-            if (remaining <= TimeSpan.Zero)
-            {
-                var msg = $"Timed out after {_lockTimeout.TotalMilliseconds:F0}ms acquiring cross-process session lock '{lockFilePath}'.";
-                _log?.Invoke($"[NativeSessionStore] {msg}");
-                throw new IOException(msg, lastError);
-            }
-
-            var sleepMs = Math.Min(delayMs, remaining.TotalMilliseconds);
-            if (sleepMs > 0)
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(sleepMs)));
-
-            delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-        }
+        return WorkspaceFileLock.Acquire(
+            lockFilePath,
+            _lockTimeout,
+            _initialRetryDelay,
+            _maxRetryDelay,
+            msg => _log?.Invoke($"[NativeSessionStore] {msg}"));
     }
 
     private void LoadFromFileUnsafe(string filePath, NativeSessionState target)
@@ -638,168 +634,80 @@ public sealed class NativeSessionStore : IMaaRunSessionLifecycle
         if (!File.Exists(filePath))
             return;
 
-        var delayMs = _initialRetryDelay.TotalMilliseconds;
-        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
-
-        for (var attempt = 0; ; attempt++)
+        try
         {
-            try
-            {
-                string raw;
-                using (var fs = new FileStream(
-                    filePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
-                using (var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+            var obj = AtomicFileReader.ReadWithRetry(
+                filePath,
+                raw =>
                 {
-                    raw = sr.ReadToEnd();
-                }
+                    JsonNode? parsed;
+                    try
+                    {
+                        parsed = JsonNode.Parse(raw);
+                    }
+                    catch (JsonException ex)
+                    {
+                        throw new InvalidDataException(
+                            $"Session state file '{filePath}' contains malformed JSON; refusing to silently fall back.",
+                            ex);
+                    }
 
-                if (string.IsNullOrWhiteSpace(raw))
-                {
-                    throw new InvalidDataException(
-                        $"Session state file '{filePath}' is empty; refusing to silently fall back.");
-                }
+                    if (parsed is not JsonObject jsonObj)
+                    {
+                        throw new InvalidDataException(
+                            $"Session state file '{filePath}' root is not a JSON object; refusing to silently fall back.");
+                    }
 
-                JsonNode? parsed;
-                try
-                {
-                    parsed = JsonNode.Parse(raw);
-                }
-                catch (JsonException ex)
-                {
-                    throw new InvalidDataException(
-                        $"Session state file '{filePath}' contains malformed JSON; refusing to silently fall back.",
-                        ex);
-                }
+                    return jsonObj;
+                },
+                maxAttempts: _maxIoRetries + 1,
+                initialRetryDelay: _initialRetryDelay,
+                maxRetryDelay: _maxRetryDelay);
 
-                if (parsed is not JsonObject obj)
-                {
-                    throw new InvalidDataException(
-                        $"Session state file '{filePath}' root is not a JSON object; refusing to silently fall back.");
-                }
-
-                target.ApplyFromJsonObject(obj);
-                return;
-            }
-            catch (FileNotFoundException)
-            {
-                return;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return;
-            }
-            catch (Exception ex) when (IsRetryableReadException(ex) && attempt < _maxIoRetries)
-            {
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
-                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-            }
-            catch (Exception ex)
-            {
-                _log?.Invoke($"[NativeSessionStore] Failed to load session state '{filePath}': {ex.Message}");
-                throw;
-            }
+            target.ApplyFromJsonObject(obj);
+        }
+        catch (FileNotFoundException)
+        {
+            // File removed concurrently before read.
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Directory removed concurrently before read.
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[NativeSessionStore] Failed to load session state '{filePath}': {ex.Message}");
+            throw;
         }
     }
 
     private void PersistAtomicUnsafe(string filePath, NativeSessionState state)
     {
-        var dir = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrWhiteSpace(dir))
-            Directory.CreateDirectory(dir);
-
         var json = state.ToJsonObject().ToJsonString(WriteOptions);
-        var bytes = Utf8NoBom.GetBytes(json);
-        var delayMs = _initialRetryDelay.TotalMilliseconds;
-        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
-
-        for (var attempt = 0; ; attempt++)
+        try
         {
-            var tmpPath = Path.Combine(dir ?? ".", $".session.{Guid.NewGuid():N}.tmp");
-            try
-            {
-                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-                {
-                    fs.Write(bytes, 0, bytes.Length);
-                    fs.Flush(flushToDisk: true);
-                }
-
-                if (File.Exists(filePath))
-                {
-                    try
-                    {
-                        File.Replace(tmpPath, filePath, destinationBackupFileName: null, ignoreMetadataErrors: true);
-                    }
-                    catch (PlatformNotSupportedException)
-                    {
-                        File.Move(tmpPath, filePath, overwrite: true);
-                    }
-                    catch (FileNotFoundException) when (File.Exists(tmpPath) && !File.Exists(filePath))
-                    {
-                        File.Move(tmpPath, filePath, overwrite: true);
-                    }
-                }
-                else
-                {
-                    File.Move(tmpPath, filePath, overwrite: true);
-                }
-                return;
-            }
-            catch (Exception ex) when (IsRetryableWriteException(ex) && attempt < _maxIoRetries)
-            {
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
-                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-            }
-            catch (Exception ex)
-            {
-                _log?.Invoke($"[NativeSessionStore] Failed to persist session state '{filePath}': {ex.Message}");
-                throw;
-            }
-            finally
-            {
-                if (File.Exists(tmpPath))
-                {
-                    try { File.Delete(tmpPath); } catch { }
-                }
-            }
+            AtomicFileWriter.WriteAllTextAtomic(
+                filePath,
+                json,
+                createBackup: false,
+                maxAttempts: _maxIoRetries + 1,
+                initialRetryDelay: _initialRetryDelay,
+                maxRetryDelay: _maxRetryDelay);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[NativeSessionStore] Failed to persist session state '{filePath}': {ex.Message}");
+            throw;
         }
     }
-
-    private static bool IsRetryableReadException(Exception ex)
-        => ex is IOException
-           or UnauthorizedAccessException
-           or InvalidDataException;
-
-    private static bool IsRetryableWriteException(Exception ex)
-        => (ex is IOException && ex is not DirectoryNotFoundException && ex is not FileNotFoundException)
-           || ex is UnauthorizedAccessException;
 
     private void TryDeleteFile(string path)
-    {
-        var delayMs = _initialRetryDelay.TotalMilliseconds;
-        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
-        for (var attempt = 0; attempt <= _maxIoRetries; attempt++)
-        {
-            try
-            {
-                if (File.Exists(path))
-                    File.Delete(path);
-                return;
-            }
-            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < _maxIoRetries)
-            {
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
-                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-            }
-            catch (Exception ex)
-            {
-                _log?.Invoke($"[NativeSessionStore] Failed to delete session state '{path}': {ex.Message}");
-                return;
-            }
-        }
-    }
+        => AtomicFileWriter.DeleteWithRetry(
+            path,
+            maxAttempts: _maxIoRetries + 1,
+            initialRetryDelay: _initialRetryDelay,
+            maxRetryDelay: _maxRetryDelay,
+            onError: msg => _log?.Invoke($"[NativeSessionStore] Failed to delete session state '{path}': {msg}"));
 }
 
 /// <summary>

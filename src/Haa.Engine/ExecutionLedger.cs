@@ -413,7 +413,9 @@ public sealed class ExecutionLedger : IDisposable
         string eventType,
         string reasonCode,
         string message,
-        DateTimeOffset occurredAtUtc)
+        DateTimeOffset occurredAtUtc,
+        string? stage = null,
+        int? taskIndex = null)
     {
         lock (_lock)
         using (WorkspaceFileLock.Acquire(_ledgerLockPath))
@@ -426,7 +428,7 @@ public sealed class ExecutionLedger : IDisposable
             var current = _doc.Intents[idx];
             var evtType = string.IsNullOrWhiteSpace(eventType) ? "run.stage" : eventType.Trim();
             var reason = string.IsNullOrWhiteSpace(reasonCode) ? "STAGE_EVENT" : reasonCode.Trim();
-            AppendEventLocked(intentId, evtType, current.State, reason, message ?? "", occurredAtUtc);
+            AppendEventLocked(intentId, evtType, current.State, reason, message ?? "", occurredAtUtc, stage, taskIndex);
             return _events[^1];
         }
     }
@@ -489,7 +491,7 @@ public sealed class ExecutionLedger : IDisposable
     {
         var immediate = ReadEvents(afterSeq, limit, intentId);
         if (waitTimeoutMs <= 0 || immediate.Events.Count > 0 ||
-            (!string.IsNullOrWhiteSpace(intentId) && immediate.LatestReceipt is not null))
+            (!string.IsNullOrWhiteSpace(intentId) && !immediate.HasMore && immediate.LatestReceipt is not null))
         {
             return immediate;
         }
@@ -506,7 +508,7 @@ public sealed class ExecutionLedger : IDisposable
                 ReloadIfChangedLocked();
                 var check = ReadEventsLocked(afterSeq, limit, intentId);
                 if (check.Events.Count > 0 ||
-                    (!string.IsNullOrWhiteSpace(intentId) && check.LatestReceipt is not null))
+                    (!string.IsNullOrWhiteSpace(intentId) && !check.HasMore && check.LatestReceipt is not null))
                 {
                     return check;
                 }
@@ -564,19 +566,22 @@ public sealed class ExecutionLedger : IDisposable
         var nextSeq = matched.Count > 0 ? matched[^1].Seq : Math.Max(afterSeq, 0);
 
         RunReceipt? latestReceipt = null;
-        if (!string.IsNullOrWhiteSpace(intentId))
+        if (!hasMore)
         {
-            latestReceipt = _doc.Intents
-                .FirstOrDefault(i => string.Equals(i.IntentId, intentId, StringComparison.Ordinal))
-                ?.Receipt;
-        }
-        else
-        {
-            latestReceipt = _doc.Intents
-                .Where(i => i.Receipt is not null)
-                .OrderByDescending(i => i.Receipt!.FinishedAtUtc)
-                .FirstOrDefault()
-                ?.Receipt;
+            if (!string.IsNullOrWhiteSpace(intentId))
+            {
+                latestReceipt = _doc.Intents
+                    .FirstOrDefault(i => string.Equals(i.IntentId, intentId, StringComparison.Ordinal))
+                    ?.Receipt;
+            }
+            else
+            {
+                latestReceipt = _doc.Intents
+                    .Where(i => i.Receipt is not null)
+                    .OrderByDescending(i => i.Receipt!.FinishedAtUtc)
+                    .FirstOrDefault()
+                    ?.Receipt;
+            }
         }
 
         return new EventsReadResult(matched, nextSeq, hasMore, latestReceipt);
@@ -780,9 +785,12 @@ public sealed class ExecutionLedger : IDisposable
         RunState state,
         string reasonCode,
         string message,
-        DateTimeOffset occurredAtUtc)
+        DateTimeOffset occurredAtUtc,
+        string? stage = null,
+        int? taskIndex = null)
     {
         _doc.LastEventSeq++;
+        var normalizedStage = string.IsNullOrWhiteSpace(stage) ? null : stage.Trim();
         var evt = new RunEventRecord(
             Seq: _doc.LastEventSeq,
             IntentId: intentId,
@@ -790,7 +798,9 @@ public sealed class ExecutionLedger : IDisposable
             State: state,
             ReasonCode: reasonCode,
             Message: message,
-            OccurredAtUtc: occurredAtUtc);
+            OccurredAtUtc: occurredAtUtc,
+            Stage: normalizedStage,
+            TaskIndex: taskIndex);
 
         _events.Add(evt);
         if (_events.Count > _maxRetainedEvents)

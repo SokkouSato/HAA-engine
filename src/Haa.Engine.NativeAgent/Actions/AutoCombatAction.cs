@@ -695,20 +695,22 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                 _timeoutGuard.StopMonitoring(param.NodeName);
                 return false;
             }
-            if (budget.MaxRuns is int maxRuns && (maxRuns <= 0 || Math.Max(0, entrySnap.CompletedRuns) >= maxRuns))
+            var sessionRuns = Math.Max(0, Math.Max(entrySnap.SessionCompletedRuns, entrySnap.CompletedRuns));
+            if (budget.MaxRuns is int maxRuns && (maxRuns <= 0 || sessionRuns >= maxRuns))
             {
-                _log?.Invoke($"[AutoCombat] budget max_runs reached ({entrySnap.CompletedRuns}/{maxRuns}); refusing battle entry.");
+                _log?.Invoke($"[AutoCombat] budget max_runs reached ({sessionRuns}/{maxRuns}); refusing battle entry.");
                 _timeoutGuard.StopMonitoring(param.NodeName);
                 return false;
             }
             if (budget.MaxSpentAp is int maxSpent)
             {
+                var sessionConsumed = Math.Max(0, Math.Max(entrySnap.SessionConsumedAp, entrySnap.ConsumedAp));
                 if (CounterAction.ShouldStopConsumeAp(
                     maxSpent,
-                    Math.Max(0, entrySnap.ConsumedAp),
+                    sessionConsumed,
                     Math.Max(0, entrySnap.StageApCost)))
                 {
-                    _log?.Invoke($"[AutoCombat] budget max_spent_ap reached ({entrySnap.ConsumedAp}/{maxSpent}, cost={entrySnap.StageApCost}); refusing battle entry.");
+                    _log?.Invoke($"[AutoCombat] budget max_spent_ap reached ({sessionConsumed}/{maxSpent}, cost={entrySnap.StageApCost}); refusing battle entry.");
                     _timeoutGuard.StopMonitoring(param.NodeName);
                     return false;
                 }
@@ -764,11 +766,13 @@ public sealed class AutoCombatAction : IMaaCustomAction, IMaaCustomHandlerDepend
                     var prevRuns = Math.Max(0, s.CompletedRuns);
                     var runIndex = Math.Max(prevRuns + 1, Math.Max(1, s.Counter));
                     s.CompletedRuns = runIndex;
+                    s.SessionCompletedRuns = Math.Max(0, s.SessionCompletedRuns) + 1;
 
                     var cost = Math.Max(0, s.StageApCost);
                     if (cost > 0)
                     {
                         s.ConsumedAp = Math.Max(0, s.ConsumedAp) + cost;
+                        s.SessionConsumedAp = Math.Max(0, s.SessionConsumedAp) + cost;
                         if (s.RemainingAp.HasValue)
                             s.RemainingAp = Math.Max(0, s.RemainingAp.Value - cost);
                     }

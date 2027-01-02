@@ -167,7 +167,15 @@ public sealed class EnginePipeServer : IAsyncDisposable
             JsonNode? resultNode = req.Method switch
             {
                 "host.ping" => ToNode(
-                    new PingResult(true, _pipeName, _runtime.InstallHash, DateTimeOffset.UtcNow),
+                    new PingResult(
+                        Ok: true,
+                        PipeName: _pipeName,
+                        InstallHash: _runtime.InstallHash,
+                        ServerTimeUtc: DateTimeOffset.UtcNow,
+                        BackendMode: _runtime.BackendMode,
+                        HasRunnerLease: _runtime.Ledger.HasRunnerLease,
+                        RootDirectory: _runtime.RootDirectory,
+                        AssetsDirectory: _runtime.AssetsDirectory),
                     EngineIpcJsonContext.Default.PingResult),
 
                 "catalog.describe" => HandleCatalogDescribe(req.Params),

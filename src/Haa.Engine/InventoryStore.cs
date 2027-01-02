@@ -23,15 +23,10 @@ public sealed class InventoryStore
     public InventoryStore(string rootDirectory)
     {
         var invDir = Path.Combine(Path.GetFullPath(rootDirectory), "data", "inventory");
-        Directory.CreateDirectory(invDir);
         _storePath = Path.Combine(invDir, "inventory.json");
         _lockPath = Path.Combine(invDir, "inventory.lock");
-        lock (_lock)
-        using (WorkspaceFileLock.Acquire(_lockPath))
-        {
-            _doc = LoadOrInitialize();
-            _lastDiskStamp = GetFileStamp(_storePath);
-        }
+        _doc = new InventoryStoreDocument { SchemaVersion = SupportedSchemaVersion };
+        _lastDiskStamp = default;
     }
 
     public string StorePath => _storePath;
@@ -300,19 +295,29 @@ public sealed class InventoryStore
     public InventoryPlayerSpaceDocument? GetPlayerSpace(string playerSpaceId)
     {
         lock (_lock)
-        using (WorkspaceFileLock.Acquire(_lockPath))
         {
-            ReloadIfChangedLocked();
-            return _doc.Spaces.TryGetValue(playerSpaceId, out var space) ? space : null;
+            if (!File.Exists(_storePath))
+                return _doc.Spaces.TryGetValue(playerSpaceId, out var memSpace) ? memSpace : null;
+            using (WorkspaceFileLock.Acquire(_lockPath))
+            {
+                ReloadIfChangedLocked();
+                return _doc.Spaces.TryGetValue(playerSpaceId, out var space) ? space : null;
+            }
         }
     }
 
     public InventorySummary GetSummary()
     {
         lock (_lock)
-        using (WorkspaceFileLock.Acquire(_lockPath))
         {
-            ReloadIfChangedLocked();
+            if (File.Exists(_storePath))
+            {
+                using (WorkspaceFileLock.Acquire(_lockPath))
+                {
+                    ReloadIfChangedLocked();
+                }
+            }
+
             var spaces = _doc.Spaces.Values
                 .OrderBy(s => s.PlayerSpaceId, StringComparer.Ordinal)
                 .Select(s => new InventorySpaceSummary(
@@ -356,9 +361,14 @@ public sealed class InventoryStore
         var arIdFilter = string.IsNullOrWhiteSpace(req.ArId) ? null : req.ArId.Trim();
 
         lock (_lock)
-        using (WorkspaceFileLock.Acquire(_lockPath))
         {
-            ReloadIfChangedLocked();
+            if (File.Exists(_storePath))
+            {
+                using (WorkspaceFileLock.Acquire(_lockPath))
+                {
+                    ReloadIfChangedLocked();
+                }
+            }
             IEnumerable<InventoryPlayerSpaceDocument> candidateSpaces = _doc.Spaces.Values
                 .OrderBy(s => s.PlayerSpaceId, StringComparer.Ordinal);
 

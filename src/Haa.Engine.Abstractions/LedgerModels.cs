@@ -52,7 +52,9 @@ public sealed record RunEventRecord(
     RunState State,
     string ReasonCode,
     string Message,
-    DateTimeOffset OccurredAtUtc);
+    DateTimeOffset OccurredAtUtc,
+    string? Stage = null,
+    int? TaskIndex = null);
 
 public sealed class ExecutionLedgerDocument
 {

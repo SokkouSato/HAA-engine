@@ -73,7 +73,9 @@ public sealed class RunCoordinator : IAsyncDisposable
         _previewService.BindWorkspaceRoot(_rootDirectory);
         _ledger = ledger;
         _backend = backend ?? new DryRunExecutionBackend();
-        _workerTask = Task.Run(RunWorkerLoopAsync);
+        _workerTask = _ledger.HasRunnerLease
+            ? Task.Run(RunWorkerLoopAsync)
+            : Task.CompletedTask;
     }
 
     public ExecutionLedger Ledger => _ledger;
@@ -101,6 +103,47 @@ public sealed class RunCoordinator : IAsyncDisposable
         {
             var requestedDigest = request.PreviewDigest.Trim();
             var idempotencyKey = request.IdempotencyKey.Trim();
+
+            if (!_ledger.HasRunnerLease)
+            {
+                var existingWithoutLease = _ledger.FindByIdempotencyKey(idempotencyKey);
+                if (existingWithoutLease is not null)
+                {
+                    if (string.Equals(existingWithoutLease.ContentDigest, requestedDigest, StringComparison.Ordinal))
+                    {
+                        return new RunSubmitResult(
+                            Ok: true,
+                            ErrorCode: null,
+                            Message: "Idempotent replay of previously submitted run.",
+                            IntentId: existingWithoutLease.IntentId,
+                            State: existingWithoutLease.State,
+                            IdempotentReplay: true,
+                            ContentDigest: existingWithoutLease.ContentDigest,
+                            CreatedAtUtc: existingWithoutLease.CreatedAtUtc);
+                    }
+
+                    return new RunSubmitResult(
+                        Ok: false,
+                        ErrorCode: "IDEMPOTENCY_KEY_CONFLICT",
+                        Message: $"Idempotency key '{request.IdempotencyKey}' was already used with a different preview digest.",
+                        IntentId: existingWithoutLease.IntentId,
+                        State: existingWithoutLease.State,
+                        IdempotentReplay: false,
+                        ContentDigest: existingWithoutLease.ContentDigest,
+                        CreatedAtUtc: existingWithoutLease.CreatedAtUtc);
+                }
+
+                return new RunSubmitResult(
+                    Ok: false,
+                    ErrorCode: "RUNNER_LEASE_UNAVAILABLE",
+                    Message: "Execution host does not hold runner.lease; cannot accept new run intents without lease ownership.",
+                    IntentId: null,
+                    State: null,
+                    IdempotentReplay: false,
+                    ContentDigest: null,
+                    CreatedAtUtc: null);
+            }
+
             if (!_previewService.TryGetCommitment(requestedDigest, out var commitment))
             {
                 var existing = _ledger.FindByIdempotencyKey(idempotencyKey);
@@ -302,6 +345,7 @@ public sealed class RunCoordinator : IAsyncDisposable
         DateTimeOffset? deadline = timeout.HasValue && timeout.Value != Timeout.InfiniteTimeSpan
             ? DateTimeOffset.UtcNow + timeout.Value
             : null;
+        long afterSeq = 0;
 
         while (true)
         {
@@ -313,7 +357,24 @@ public sealed class RunCoordinator : IAsyncDisposable
                 return intent;
 
             cancellationToken.ThrowIfCancellationRequested();
-            await Task.Delay(15, cancellationToken).ConfigureAwait(false);
+
+            var waitMs = deadline.HasValue
+                ? (int)Math.Clamp(Math.Ceiling((deadline.Value - DateTimeOffset.UtcNow).TotalMilliseconds), 1, 5000)
+                : 5000;
+
+            var page = await _ledger
+                .ReadEventsAsync(afterSeq, limit: 100, intentId: intentId, waitTimeoutMs: waitMs, cancellationToken)
+                .ConfigureAwait(false);
+            afterSeq = page.NextAfterSeq;
+
+            while (page.HasMore)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                page = await _ledger
+                    .ReadEventsAsync(afterSeq, limit: 100, intentId: intentId, waitTimeoutMs: 0, cancellationToken)
+                    .ConfigureAwait(false);
+                afterSeq = page.NextAfterSeq;
+            }
         }
     }
 
@@ -334,25 +395,6 @@ public sealed class RunCoordinator : IAsyncDisposable
 
     private async Task ExecuteSingleIntentAsync(string intentId)
     {
-        var dispatched = _ledger.TryMarkDispatched(intentId, DateTimeOffset.UtcNow);
-        if (dispatched is null)
-            return;
-
-        // Re-verify commitment digest right before invoking backend.
-        var recomputed = RunPreviewService.ComputeCommitmentDigest(dispatched.Commitment);
-        if (!string.Equals(recomputed, dispatched.ContentDigest, StringComparison.Ordinal))
-        {
-            _ledger.CompleteTerminal(
-                intentId,
-                RunState.Failed,
-                "PLAN_STALE",
-                "Commitment digest verification failed immediately before execution.",
-                gracefulStopRequested: false,
-                forceStopInvoked: false,
-                DateTimeOffset.UtcNow);
-            return;
-        }
-
         using var gracefulCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
         lock (_activeLock)
         {
@@ -364,6 +406,49 @@ public sealed class RunCoordinator : IAsyncDisposable
 
         try
         {
+            var dispatched = _ledger.TryMarkDispatched(intentId, DateTimeOffset.UtcNow);
+            if (dispatched is null)
+                return;
+
+            // Re-verify commitment digest right before invoking backend.
+            var recomputed = RunPreviewService.ComputeCommitmentDigest(dispatched.Commitment);
+            if (!string.Equals(recomputed, dispatched.ContentDigest, StringComparison.Ordinal))
+            {
+                _ledger.CompleteTerminal(
+                    intentId,
+                    RunState.Failed,
+                    "PLAN_STALE",
+                    "Commitment digest verification failed immediately before execution.",
+                    gracefulStopRequested: false,
+                    forceStopInvoked: false,
+                    DateTimeOffset.UtcNow);
+                return;
+            }
+
+            if (_shutdownCts.IsCancellationRequested)
+                return;
+
+            bool preGraceful;
+            bool preForce;
+            lock (_activeLock)
+            {
+                preGraceful = _activeGracefulRequested;
+                preForce = _activeForceInvoked;
+            }
+
+            if (preGraceful || preForce || gracefulCts.IsCancellationRequested)
+            {
+                _ledger.CompleteTerminal(
+                    intentId,
+                    RunState.Stopped,
+                    preForce ? "FORCE_STOPPED" : "STOPPED_GRACEFULLY",
+                    preForce ? "Execution force-stopped before backend invocation." : "Execution stopped gracefully before backend invocation.",
+                    preGraceful,
+                    preForce,
+                    DateTimeOffset.UtcNow);
+                return;
+            }
+
             _ledger.TryMarkRunning(intentId, DateTimeOffset.UtcNow);
 
             var ctx = new ExecutionContextInfo(
@@ -375,7 +460,8 @@ public sealed class RunCoordinator : IAsyncDisposable
                     evt.EventType,
                     evt.ReasonCode,
                     evt.Message,
-                    evt.OccurredAtUtc));
+                    evt.OccurredAtUtc,
+                    evt.Stage));
             BackendExecutionResult result;
             try
             {

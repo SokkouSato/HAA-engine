@@ -190,121 +190,53 @@ public sealed class AtomicStateStore
            || (update.ApValue.HasValue && update.ApUpperLimit.HasValue)
            || update.DpValue.HasValue;
 
-    private FileStream AcquireCrossProcessLock()
-    {
-        var dir = Path.GetDirectoryName(LockFilePath)!;
-        Directory.CreateDirectory(dir);
-
-        var sw = Stopwatch.StartNew();
-        var delayMs = _initialRetryDelay.TotalMilliseconds;
-        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
-        Exception? lastError = null;
-
-        while (true)
-        {
-            try
-            {
-                // Keep lock file on disk across releases to avoid POSIX unlink-inode lock races.
-                return new FileStream(
-                    LockFilePath,
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None);
-            }
-            catch (IOException ex)
-            {
-                lastError = ex;
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                lastError = ex;
-            }
-
-            var remaining = _lockTimeout - sw.Elapsed;
-            if (remaining <= TimeSpan.Zero)
-            {
-                throw new IOException(
-                    $"Timed out after {_lockTimeout.TotalMilliseconds:F0}ms acquiring cross-process state lock '{LockFilePath}'.",
-                    lastError);
-            }
-
-            var sleepMs = Math.Min(delayMs, remaining.TotalMilliseconds);
-            if (sleepMs > 0)
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(sleepMs)));
-
-            delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-        }
-    }
+    private WorkspaceFileLock AcquireCrossProcessLock()
+        => WorkspaceFileLock.Acquire(LockFilePath, _lockTimeout, _initialRetryDelay, _maxRetryDelay);
 
     private JsonObject ReadRootUnsafe()
     {
         if (!File.Exists(StateFilePath))
             return new JsonObject();
 
-        var delayMs = _initialRetryDelay.TotalMilliseconds;
-        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
-
-        for (var attempt = 0; ; attempt++)
+        try
         {
-            try
-            {
-                string text;
-                using (var fs = new FileStream(
-                    StateFilePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
-                using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+            return AtomicFileReader.ReadWithRetry(
+                StateFilePath,
+                text =>
                 {
-                    text = reader.ReadToEnd();
-                }
+                    JsonNode? parsed;
+                    try
+                    {
+                        parsed = JsonNode.Parse(text);
+                    }
+                    catch (JsonException ex)
+                    {
+                        throw new InvalidDataException(
+                            $"Existing state file '{StateFilePath}' contains malformed JSON; refusing to overwrite.",
+                            ex);
+                    }
 
-                if (string.IsNullOrWhiteSpace(text))
-                {
-                    throw new InvalidDataException(
-                        $"Existing state file '{StateFilePath}' is empty; refusing to overwrite.");
-                }
+                    if (parsed is not JsonObject obj)
+                    {
+                        throw new InvalidDataException(
+                            $"Existing state file '{StateFilePath}' root is not a JSON object; refusing to overwrite.");
+                    }
 
-                JsonNode? parsed;
-                try
-                {
-                    parsed = JsonNode.Parse(text);
-                }
-                catch (JsonException ex)
-                {
-                    throw new InvalidDataException(
-                        $"Existing state file '{StateFilePath}' contains malformed JSON; refusing to overwrite.",
-                        ex);
-                }
-
-                if (parsed is not JsonObject obj)
-                {
-                    throw new InvalidDataException(
-                        $"Existing state file '{StateFilePath}' root is not a JSON object; refusing to overwrite.");
-                }
-
-                return obj;
-            }
-            catch (FileNotFoundException)
-            {
-                return new JsonObject();
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return new JsonObject();
-            }
-            catch (Exception ex) when (IsRetryableReadException(ex) && attempt < _maxIoRetries)
-            {
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
-                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-            }
+                    return obj;
+                },
+                maxAttempts: _maxIoRetries + 1,
+                initialRetryDelay: _initialRetryDelay,
+                maxRetryDelay: _maxRetryDelay);
+        }
+        catch (FileNotFoundException)
+        {
+            return new JsonObject();
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return new JsonObject();
         }
     }
-
-    private static bool IsRetryableReadException(Exception ex)
-        => ex is IOException
-           or UnauthorizedAccessException
-           or InvalidDataException;
 
     private static JsonObject GetOrCreateHaaSection(JsonObject root)
     {
@@ -337,71 +269,13 @@ public sealed class AtomicStateStore
 
     private void WriteAtomicUnsafe(JsonObject root)
     {
-        var dir = Path.GetDirectoryName(StateFilePath)!;
-        Directory.CreateDirectory(dir);
         var json = root.ToJsonString(WriteOptions);
-        var tmpPath = Path.Combine(dir, $".state.json.{Guid.NewGuid():N}.tmp");
-
-        try
-        {
-            using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-            {
-                var bytes = Utf8NoBom.GetBytes(json);
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(flushToDisk: true);
-            }
-
-            ReplaceStateFileWithRetry(tmpPath);
-        }
-        finally
-        {
-            if (File.Exists(tmpPath))
-            {
-                try { File.Delete(tmpPath); } catch { }
-            }
-        }
+        AtomicFileWriter.WriteAllTextAtomic(
+            StateFilePath,
+            json,
+            createBackup: false,
+            maxAttempts: _maxIoRetries + 1,
+            initialRetryDelay: _initialRetryDelay,
+            maxRetryDelay: _maxRetryDelay);
     }
-
-    private void ReplaceStateFileWithRetry(string tmpPath)
-    {
-        var delayMs = _initialRetryDelay.TotalMilliseconds;
-        var maxDelayMs = _maxRetryDelay.TotalMilliseconds;
-
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                if (File.Exists(StateFilePath))
-                {
-                    try
-                    {
-                        File.Replace(tmpPath, StateFilePath, destinationBackupFileName: null, ignoreMetadataErrors: true);
-                    }
-                    catch (PlatformNotSupportedException)
-                    {
-                        File.Move(tmpPath, StateFilePath, overwrite: true);
-                    }
-                    catch (FileNotFoundException) when (File.Exists(tmpPath) && !File.Exists(StateFilePath))
-                    {
-                        File.Move(tmpPath, StateFilePath, overwrite: true);
-                    }
-                }
-                else
-                {
-                    File.Move(tmpPath, StateFilePath, overwrite: true);
-                }
-
-                return;
-            }
-            catch (Exception ex) when (IsRetryableWriteException(ex) && attempt < _maxIoRetries)
-            {
-                Thread.Sleep(Math.Max(1, (int)Math.Ceiling(delayMs)));
-                delayMs = Math.Min(maxDelayMs, delayMs * 2.0);
-            }
-        }
-    }
-
-    private static bool IsRetryableWriteException(Exception ex)
-        => (ex is IOException && ex is not DirectoryNotFoundException && ex is not FileNotFoundException)
-           || ex is UnauthorizedAccessException;
 }

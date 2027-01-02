@@ -14,22 +14,28 @@ namespace Haa.Engine;
 /// </summary>
 public sealed class RunPreviewService
 {
+    private static readonly TimeSpan PruneMinInterval = TimeSpan.FromMinutes(1);
+
     private readonly CatalogLoader _catalogLoader;
     private readonly string _assetsDirectory;
     private readonly TimeSpan _previewTtl;
+    private readonly ITaskDraftProjectionHook? _taskProjectionHook;
     private readonly ConcurrentDictionary<string, CompiledCommitment> _previewsByDigest = new(StringComparer.Ordinal);
     private readonly object _diskLock = new();
     private string? _previewsDirectory;
+    private DateTimeOffset? _lastPruneUtc;
 
     public RunPreviewService(
         CatalogLoader catalogLoader,
         string assetsDirectory,
         TimeSpan? previewTtl = null,
-        string? rootDirectory = null)
+        string? rootDirectory = null,
+        ITaskDraftProjectionHook? taskProjectionHook = null)
     {
         _catalogLoader = catalogLoader;
         _assetsDirectory = Path.GetFullPath(assetsDirectory);
         _previewTtl = previewTtl ?? TimeSpan.FromMinutes(30);
+        _taskProjectionHook = taskProjectionHook;
         if (!string.IsNullOrWhiteSpace(rootDirectory))
         {
             _previewsDirectory = Path.Combine(Path.GetFullPath(rootDirectory), "data", "execution", "previews");
@@ -94,15 +100,14 @@ public sealed class RunPreviewService
         foreach (var taskDraft in draft.Tasks)
         {
             ValidateTaskDraftBudget(taskDraft, errors);
-            var compiled = StrictOptionCompiler.CompileTask(doc, taskDraft);
+            var compiled = StrictOptionCompiler.CompileTask(doc, taskDraft, _taskProjectionHook);
             errors.AddRange(compiled.Errors);
             warnings.AddRange(compiled.Warnings);
 
             if (compiled.Ok && compiled.Task is not null)
             {
                 var effectiveTaskBudget = ResolveEffectiveTaskBudget(budget, taskDraft);
-                ApplyTaskBudgetOverrides(taskDraft, effectiveTaskBudget, compiled.PipelineOverride);
-                InjectBudgetOverride(compiled.PipelineOverride, effectiveTaskBudget);
+                _taskProjectionHook?.OnApplyTaskBudget(doc, taskDraft, effectiveTaskBudget, compiled.PipelineOverride);
                 var canonicalOverride = StrictOptionCompiler.ToCanonicalJson(compiled.PipelineOverride);
 
                 compiledTasks.Add(new CompiledTaskCommitment(
@@ -179,8 +184,6 @@ public sealed class RunPreviewService
                     loaded = null;
                 }
             }
-
-            PruneExpiredPreviewsLocked(DateTimeOffset.UtcNow, excludeFilePath: filePath);
         }
 
         if (loaded is null)
@@ -206,7 +209,7 @@ public sealed class RunPreviewService
     {
         lock (_diskLock)
         {
-            return PruneExpiredPreviewsLocked(nowUtc ?? DateTimeOffset.UtcNow, excludeFilePath: null);
+            return PruneExpiredPreviewsLocked(nowUtc ?? DateTimeOffset.UtcNow, excludeFilePath: null, force: true);
         }
     }
 
@@ -219,7 +222,7 @@ public sealed class RunPreviewService
         {
             var json = JsonSerializer.Serialize(commitment, EngineJsonContext.Default.CompiledCommitment);
             AtomicFileWriter.WriteAllTextAtomic(filePath, json);
-            PruneExpiredPreviewsLocked(nowUtc, excludeFilePath: filePath);
+            PruneExpiredPreviewsLocked(nowUtc, excludeFilePath: filePath, force: false);
         }
     }
 
@@ -249,11 +252,20 @@ public sealed class RunPreviewService
         return true;
     }
 
-    private int PruneExpiredPreviewsLocked(DateTimeOffset nowUtc, string? excludeFilePath)
+    private int PruneExpiredPreviewsLocked(DateTimeOffset nowUtc, string? excludeFilePath, bool force)
     {
         var dir = _previewsDirectory;
         if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
             return 0;
+
+        if (!force &&
+            _lastPruneUtc.HasValue &&
+            nowUtc >= _lastPruneUtc.Value &&
+            (nowUtc - _lastPruneUtc.Value) < PruneMinInterval)
+        {
+            return 0;
+        }
+        _lastPruneUtc = nowUtc;
 
         string? normalizedExclude = string.IsNullOrWhiteSpace(excludeFilePath)
             ? null
@@ -468,106 +480,4 @@ public sealed class RunPreviewService
             (null, int b) => b,
             (null, null) => null
         };
-
-    private static void ApplyTaskBudgetOverrides(
-        TaskDraft taskDraft,
-        RunBudget effectiveBudget,
-        JsonObject pipelineOverride)
-    {
-        if (!taskDraft.MaxRuns.HasValue && !taskDraft.MaxSpentAp.HasValue)
-            return;
-
-        if (taskDraft.Options is not null &&
-            (taskDraft.Options.ContainsKey("challenge_goal") || taskDraft.Options.ContainsKey("挑战次数")))
-        {
-            return;
-        }
-
-        if (taskDraft.MaxRuns.HasValue && effectiveBudget.MaxRuns.HasValue)
-        {
-            var runLimit = effectiveBudget.MaxRuns.Value;
-            SetCustomActionParam(pipelineOverride, "Global.AutoCombat.Count", JsonValue.Create(runLimit));
-            SetCustomActionParam(
-                pipelineOverride,
-                "Global.AutoCombat.PreDrink",
-                new JsonObject
-                {
-                    ["challenge_goal_mode"] = "challenge_count",
-                    ["challenge_goal_value"] = runLimit
-                });
-            SetCustomActionParam(
-                pipelineOverride,
-                "Global.AutoCombat.Drink1",
-                new JsonObject
-                {
-                    ["challenge_goal_mode"] = "challenge_count",
-                    ["challenge_goal_value"] = runLimit
-                });
-        }
-        else if (taskDraft.MaxSpentAp.HasValue && effectiveBudget.MaxSpentAp.HasValue)
-        {
-            var apLimit = effectiveBudget.MaxSpentAp.Value;
-            SetCustomActionParam(
-                pipelineOverride,
-                "Global.AutoCombat.PreDrink",
-                new JsonObject
-                {
-                    ["challenge_goal_mode"] = "consume_ap",
-                    ["challenge_goal_value"] = apLimit,
-                    ["target_ap"] = apLimit
-                });
-            SetCustomActionParam(
-                pipelineOverride,
-                "Global.AutoCombat.Drink1",
-                new JsonObject
-                {
-                    ["challenge_goal_mode"] = "consume_ap",
-                    ["challenge_goal_value"] = apLimit,
-                    ["target_ap"] = apLimit
-                });
-        }
-    }
-
-    private static void SetCustomActionParam(JsonObject pipelineOverride, string nodeName, JsonNode paramValue)
-    {
-        if (pipelineOverride[nodeName] is not JsonObject nodeObj)
-            return;
-        var actionObj = nodeObj["action"] as JsonObject ?? new JsonObject();
-        nodeObj["action"] = actionObj;
-        var paramObj = actionObj["param"] as JsonObject ?? new JsonObject();
-        actionObj["param"] = paramObj;
-        paramObj["custom_action_param"] = paramValue;
-    }
-
-    private static void InjectBudgetOverride(JsonObject pipelineOverride, RunBudget budget)
-    {
-        var budgetNode = new JsonObject
-        {
-            ["schema"] = "budget.v1",
-            ["allow_premium"] = false,
-            ["max_mini_potions"] = budget.MaxMiniPotions,
-            ["max_half_potions"] = budget.MaxHalfPotions,
-            ["max_full_potions"] = budget.MaxFullPotions
-        };
-        if (budget.MaxSpentAp.HasValue)
-            budgetNode["max_spent_ap"] = budget.MaxSpentAp.Value;
-        if (budget.MaxRuns.HasValue)
-            budgetNode["max_runs"] = budget.MaxRuns.Value;
-
-        var patch = new JsonObject
-        {
-            ["Global.AutoCombat.Budget"] = new JsonObject
-            {
-                ["action"] = new JsonObject
-                {
-                    ["param"] = new JsonObject
-                    {
-                        ["custom_action_param"] = budgetNode
-                    }
-                }
-            }
-        };
-
-        StrictOptionCompiler.DeepMerge(pipelineOverride, patch);
-    }
 }

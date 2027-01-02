@@ -8,20 +8,25 @@ namespace Haa.Engine;
 /// </summary>
 public sealed class EngineRuntime : IAsyncDisposable
 {
+    private readonly Lazy<InventoryStore> _inventory;
+    private readonly Lazy<HaaConfigStore> _configStore;
+    private readonly Lazy<ProfileDraftBridge> _profileBridge;
+
     public string RootDirectory { get; }
     public string AssetsDirectory { get; }
     public string InstallHash { get; }
+    public string BackendMode { get; }
 
     public CatalogLoader CatalogLoader { get; }
     public RunPreviewService PreviewService { get; }
     public ExecutionLedger Ledger { get; }
     public RunCoordinator Coordinator { get; }
     public AppStateReader StateReader { get; }
-    public InventoryStore Inventory { get; }
+    public InventoryStore Inventory => _inventory.Value;
     public IDeviceProvider Devices { get; }
     public DiagnosticsService Diagnostics { get; }
-    public HaaConfigStore ConfigStore { get; }
-    public ProfileDraftBridge ProfileBridge { get; }
+    public HaaConfigStore ConfigStore => _configStore.Value;
+    public ProfileDraftBridge ProfileBridge => _profileBridge.Value;
 
     public EngineRuntime(
         string rootDirectory,
@@ -29,7 +34,9 @@ public sealed class EngineRuntime : IAsyncDisposable
         IExecutionBackend? backend = null,
         IDeviceProvider? deviceProvider = null,
         Func<CancellationToken, Task<IReadOnlyList<DiagnosticCheck>>>? diagnosticProbeAsync = null,
-        bool enableExecutionHost = true)
+        bool enableExecutionHost = true,
+        ITaskDraftProjectionHook? taskProjectionHook = null,
+        string backendMode = "dry-run")
     {
         RootDirectory = Path.GetFullPath(rootDirectory);
         Directory.CreateDirectory(RootDirectory);
@@ -39,24 +46,28 @@ public sealed class EngineRuntime : IAsyncDisposable
             : Path.GetFullPath(assetsDirectory);
 
         InstallHash = PathHashing.ComputeInstallPathHash(RootDirectory);
+        BackendMode = string.IsNullOrWhiteSpace(backendMode) ? "dry-run" : backendMode.Trim().ToLowerInvariant();
         CatalogLoader = new CatalogLoader(RootDirectory);
-        PreviewService = new RunPreviewService(CatalogLoader, AssetsDirectory);
+        PreviewService = new RunPreviewService(
+            CatalogLoader,
+            AssetsDirectory,
+            taskProjectionHook: taskProjectionHook);
         Ledger = new ExecutionLedger(RootDirectory, recoverOnStartup: enableExecutionHost);
         Coordinator = new RunCoordinator(RootDirectory, PreviewService, Ledger, backend);
         StateReader = new AppStateReader();
-        Inventory = new InventoryStore(RootDirectory);
+        _inventory = new Lazy<InventoryStore>(() => new InventoryStore(RootDirectory));
         Devices = deviceProvider ?? new DeviceService();
         Diagnostics = new DiagnosticsService(
             RootDirectory,
             AssetsDirectory,
             CatalogLoader,
             StateReader,
-            Inventory,
+            () => Inventory,
             Ledger,
             Devices,
             diagnosticProbeAsync);
-        ConfigStore = new HaaConfigStore(RootDirectory);
-        ProfileBridge = new ProfileDraftBridge(ConfigStore, PreviewService);
+        _configStore = new Lazy<HaaConfigStore>(() => new HaaConfigStore(RootDirectory));
+        _profileBridge = new Lazy<ProfileDraftBridge>(() => new ProfileDraftBridge(ConfigStore, PreviewService));
     }
 
     public Task<DiagnosticReport> InspectDiagnosticsAsync(

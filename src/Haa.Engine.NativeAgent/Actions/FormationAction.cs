@@ -1110,7 +1110,7 @@ public sealed class FormationAction : IMaaCustomAction, IMaaCustomHandlerDepende
                norm.Contains("selected", StringComparison.OrdinalIgnoreCase);
     }
 
-    private MaaRect? FindActiveModalRowBox(IMaaActionContext context, MaaBgrFrame image, string lang)
+    internal MaaRect? FindActiveModalRowBox(IMaaActionContext context, MaaBgrFrame image, string lang)
     {
         if (image.IsStandard720pBgr && IsRealNonBlankImage(image))
         {

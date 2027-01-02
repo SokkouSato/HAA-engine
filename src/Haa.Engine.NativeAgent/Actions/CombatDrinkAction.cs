@@ -895,11 +895,33 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         var snapshot = _sessions.GetSnapshot(context.SessionKey);
         var restored = GetRestoredAp(snapshot);
         var consumed = Math.Max(0, snapshot.ConsumedAp);
-        var completed = GetCompletedRuns(snapshot);
+        var sessionConsumed = GetEffectiveSessionConsumedAp(snapshot);
+        var sessionCompleted = GetEffectiveSessionCompletedRuns(snapshot);
 
         var effectiveTargetAp = targetAp;
         if (budget?.MaxSpentAp is int maxSpent)
-            effectiveTargetAp = effectiveTargetAp > 0 ? Math.Min(effectiveTargetAp, maxSpent) : 0;
+        {
+            if (maxSpent <= 0 || sessionConsumed >= maxSpent)
+            {
+                _log?.Invoke($"[CombatDrink] budget max_spent_ap reached ({sessionConsumed}/{maxSpent}); refusing to drink.");
+                ClosePopup(context, markers, isPreDrink);
+                return false;
+            }
+            if (stageApCost <= 0)
+            {
+                _log?.Invoke($"[CombatDrink] hard budget max_spent_ap={maxSpent} active with unknown stage_ap_cost (0); failing closed.");
+                ClosePopup(context, markers, isPreDrink);
+                return false;
+            }
+            if (sessionConsumed + stageApCost > maxSpent)
+            {
+                _log?.Invoke($"[CombatDrink] budget max_spent_ap cap ({sessionConsumed}+{stageApCost}>{maxSpent}); refusing to drink.");
+                ClosePopup(context, markers, isPreDrink);
+                return false;
+            }
+            var remainingCap = maxSpent - sessionConsumed;
+            effectiveTargetAp = effectiveTargetAp > 0 ? Math.Min(effectiveTargetAp, consumed + remainingCap) : 0;
+        }
 
         if (effectiveTargetAp <= 0)
         {
@@ -908,9 +930,9 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
             return false;
         }
 
-        if (budget?.MaxRuns is int maxRuns && (maxRuns <= 0 || completed >= maxRuns))
+        if (budget?.MaxRuns is int maxRuns && (maxRuns <= 0 || sessionCompleted >= maxRuns))
         {
-            _log?.Invoke($"[CombatDrink] budget max_runs reached ({completed}/{maxRuns}); refusing to drink.");
+            _log?.Invoke($"[CombatDrink] budget max_runs reached ({sessionCompleted}/{maxRuns}); refusing to drink.");
             ClosePopup(context, markers, isPreDrink);
             return false;
         }
@@ -1005,13 +1027,19 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
 
         var snapshot = _sessions.GetSnapshot(context.SessionKey);
         var completed = GetCompletedRuns(snapshot);
-        var effectiveTargetCount = budget?.MaxRuns is int maxRuns
-            ? Math.Min(targetCount, Math.Max(0, maxRuns))
-            : targetCount;
+        var sessionCompleted = GetEffectiveSessionCompletedRuns(snapshot);
+        var effectiveTargetCount = targetCount;
 
         if (effectiveTargetCount <= 0 || completed >= effectiveTargetCount)
         {
             _log?.Invoke($"[CombatDrink] challenge_count target reached ({completed}/{effectiveTargetCount}); stopping.");
+            ClosePopup(context, markers, isPreDrink);
+            return false;
+        }
+
+        if (budget?.MaxRuns is int maxRuns && (maxRuns <= 0 || sessionCompleted >= maxRuns))
+        {
+            _log?.Invoke($"[CombatDrink] budget max_runs reached ({sessionCompleted}/{maxRuns}); refusing to drink.");
             ClosePopup(context, markers, isPreDrink);
             return false;
         }
@@ -1102,8 +1130,8 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
 
         if (budget?.MaxRuns is int maxRuns)
         {
-            var completed = _sessions.Read(context.SessionKey, GetCompletedRuns);
-            if (maxRuns <= 0 || completed >= maxRuns)
+            var sessionCompleted = _sessions.Read(context.SessionKey, GetEffectiveSessionCompletedRuns);
+            if (maxRuns <= 0 || sessionCompleted >= maxRuns)
             {
                 ClosePopup(context, markers, isPreDrink);
                 return false;
@@ -1405,7 +1433,7 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
         if (budget.AllowPremium)
             return false;
 
-        var used = GetDrinkCount(context, item);
+        var used = GetSessionDrinkCount(context, item);
         return item switch
         {
             ItemMini => used < Math.Max(0, budget.MaxMiniPotions),
@@ -1423,20 +1451,20 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
             return true;
 
         var snap = _sessions.GetSnapshot(context.SessionKey);
-        var completed = GetCompletedRuns(snap);
-        var consumed = Math.Max(0, snap.ConsumedAp);
-        var restored = GetRestoredAp(snap);
+        var sessionCompleted = GetEffectiveSessionCompletedRuns(snap);
+        var sessionConsumed = GetEffectiveSessionConsumedAp(snap);
 
-        if (budget.MaxRuns is int maxRuns && (maxRuns <= 0 || completed >= maxRuns))
+        if (budget.MaxRuns is int maxRuns && (maxRuns <= 0 || sessionCompleted >= maxRuns))
             return true;
 
         if (budget.MaxSpentAp is int maxSpent)
         {
-            if (maxSpent <= 0 || consumed >= maxSpent)
+            if (maxSpent <= 0 || sessionConsumed >= maxSpent)
                 return true;
-            if (stageApCost > 0 && consumed + stageApCost > maxSpent)
+            // Fail closed under hard AP cap when stage AP cost is unknown.
+            if (stageApCost <= 0)
                 return true;
-            if (stageApCost == 0 && Math.Max(consumed, restored) >= maxSpent)
+            if (sessionConsumed + stageApCost > maxSpent)
                 return true;
         }
 
@@ -1458,15 +1486,26 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
     private int GetDrinkCount(IMaaActionContext context, string item)
         => _sessions.Read(context.SessionKey, s => s.DrinkTimes.TryGetValue(item, out var v) && v > 0 ? v : 0);
 
+    private int GetSessionDrinkCount(IMaaActionContext context, string item)
+        => _sessions.Read(context.SessionKey, s =>
+        {
+            var taskVal = s.DrinkTimes.TryGetValue(item, out var tv) && tv > 0 ? tv : 0;
+            var sessionVal = s.SessionDrinkTimes.TryGetValue(item, out var sv) && sv > 0 ? sv : 0;
+            return Math.Max(sessionVal, taskVal);
+        });
+
     private void RecordUse(IMaaActionContext context, string item, int? restoreAp)
     {
         _sessions.Update(context.SessionKey, s =>
         {
             s.DrinkTimes[item] = s.DrinkTimes.TryGetValue(item, out var cur) && cur > 0 ? cur + 1 : 1;
+            s.SessionDrinkTimes[item] = s.SessionDrinkTimes.TryGetValue(item, out var scur) && scur > 0 ? scur + 1 : 1;
             if (restoreAp is > 0)
             {
                 var prevRestored = s.DrinkTimes.TryGetValue(RestoredApKey, out var r) && r > 0 ? r : 0;
                 s.DrinkTimes[RestoredApKey] = prevRestored + restoreAp.Value;
+                var prevSessionRestored = s.SessionDrinkTimes.TryGetValue(RestoredApKey, out var sr) && sr > 0 ? sr : 0;
+                s.SessionDrinkTimes[RestoredApKey] = prevSessionRestored + restoreAp.Value;
                 if (s.RemainingAp.HasValue)
                     s.RemainingAp = Math.Max(0, s.RemainingAp.Value) + restoreAp.Value;
             }
@@ -1478,6 +1517,12 @@ public sealed partial class CombatDrinkAction : IMaaCustomAction, IMaaCustomHand
 
     private static int GetCompletedRuns(NativeSessionState s)
         => Math.Max(Math.Max(0, s.CompletedRuns), Math.Max(0, s.Counter - 1));
+
+    private static int GetEffectiveSessionCompletedRuns(NativeSessionState s)
+        => Math.Max(Math.Max(0, s.SessionCompletedRuns), GetCompletedRuns(s));
+
+    private static int GetEffectiveSessionConsumedAp(NativeSessionState s)
+        => Math.Max(0, Math.Max(s.SessionConsumedAp, s.ConsumedAp));
 
     private static bool IsRanpoilEmptyOcr(MaaRecognitionDetail ocrRes)
     {

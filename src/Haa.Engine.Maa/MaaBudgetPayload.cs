@@ -108,7 +108,7 @@ public static class MaaBudgetPayloadBuilder
             existingAction["param"] is JsonObject existingParam &&
             existingParam["custom_action_param"] is JsonObject existingCap)
         {
-            if (TryReadInt(existingCap["max_runs"], out var taskMaxRuns) && taskMaxRuns > 0)
+            if (TryReadInt(existingCap["max_runs"], out var taskMaxRuns) && taskMaxRuns >= 0)
             {
                 effectiveMaxRuns = effectiveMaxRuns.HasValue
                     ? Math.Min(effectiveMaxRuns.Value, taskMaxRuns)

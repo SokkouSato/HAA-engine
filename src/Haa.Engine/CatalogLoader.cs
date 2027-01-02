@@ -49,7 +49,8 @@ public sealed class CatalogLoader
         string assetsDirectory,
         string languageCode = "zh_cn",
         bool bypassCache = false,
-        string? workspaceRoot = null)
+        string? workspaceRoot = null,
+        bool warnIfCapabilitiesMissing = false)
     {
         var fullAssets = Path.GetFullPath(assetsDirectory);
         var lang = string.IsNullOrWhiteSpace(languageCode) ? "zh_cn" : languageCode.Trim().ToLowerInvariant();
@@ -57,7 +58,7 @@ public sealed class CatalogLoader
             ? _defaultWorkspaceRoot
             : Path.GetFullPath(workspaceRoot);
         var overrideFiles = ResolveOverridePatchFiles(effectiveWorkspaceRoot, out var overrideStamp);
-        var cacheKey = $"{fullAssets}|{lang}|{effectiveWorkspaceRoot ?? ""}|{overrideStamp}";
+        var cacheKey = $"{fullAssets}|{lang}|{effectiveWorkspaceRoot ?? ""}|{overrideStamp}|capwarn:{warnIfCapabilitiesMissing}";
 
         if (!bypassCache && _cache.TryGetValue(cacheKey, out var cached))
             return cached;
@@ -233,7 +234,7 @@ public sealed class CatalogLoader
             }
         }
 
-        var capabilities = LoadTaskCapabilities(fullAssets, tasks, options);
+        var capabilities = LoadTaskCapabilities(fullAssets, tasks, options, warnIfCapabilitiesMissing);
 
         var doc = new CatalogDocument(
             InterfaceVersion: root["interface_version"]?.GetValue<int>() ?? 2,
@@ -382,7 +383,8 @@ public sealed class CatalogLoader
     private static TaskCapabilityCatalog LoadTaskCapabilities(
         string assetsDir,
         IReadOnlyList<CatalogTaskSpec> tasks,
-        IReadOnlyDictionary<string, CatalogOptionSpec> options)
+        IReadOnlyDictionary<string, CatalogOptionSpec> options,
+        bool warnIfCapabilitiesMissing)
     {
         var diagnostics = new List<TaskCapabilityDiagnostic>();
         var parsedTasks = new Dictionary<string, TaskCapabilitySpec>(StringComparer.Ordinal);
@@ -390,12 +392,15 @@ public sealed class CatalogLoader
 
         if (!File.Exists(capPath))
         {
-            diagnostics.Add(new TaskCapabilityDiagnostic(
-                Code: "CapabilityFileMissing",
-                Severity: TaskCapabilityDiagnosticSeverity.Warning,
-                TaskEntry: null,
-                PropertyName: null,
-                Message: $"Task capability metadata file not found: '{capPath}'."));
+            if (warnIfCapabilitiesMissing)
+            {
+                diagnostics.Add(new TaskCapabilityDiagnostic(
+                    Code: "CapabilityFileMissing",
+                    Severity: TaskCapabilityDiagnosticSeverity.Warning,
+                    TaskEntry: null,
+                    PropertyName: null,
+                    Message: $"Task capability metadata file not found: '{capPath}'."));
+            }
             return new TaskCapabilityCatalog(SupportedCapabilitySchemaVersion, parsedTasks, diagnostics);
         }
 
